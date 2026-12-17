@@ -1,9 +1,8 @@
 /**
  * Registry of built-in harness adapters and Sandcastle `AgentProvider` bridge.
  *
- * New harness adapters (such as OpenCode in #8) register alongside
- * `claude-code`, `codex`, and `antigravity` via the shared `HarnessAdapter`
- * contract.
+ * Registers all four first-class built-in adapters (`claude-code`, `codex`,
+ * `antigravity`, and `opencode`) behind the shared `HarnessAdapter` contract.
  */
 import type { AgentProvider } from "@ai-hero/sandcastle";
 import type { HarnessId } from "../core/harness-registry.ts";
@@ -18,12 +17,14 @@ import {
 import { antigravityAdapter } from "./antigravity.ts";
 import { claudeCodeAdapter } from "./claude-code.ts";
 import { codexAdapter } from "./codex.ts";
+import { opencodeAdapter } from "./opencode.ts";
 
 /** Built-in first-class harness adapters shipped with `sandcastle-runner`. */
-export const BUILTIN_HARNESS_ADAPTERS: Readonly<Partial<Record<HarnessId, HarnessAdapter>>> = {
+export const BUILTIN_HARNESS_ADAPTERS: Readonly<Record<HarnessId, HarnessAdapter>> = {
   "claude-code": claudeCodeAdapter,
   codex: codexAdapter,
   antigravity: antigravityAdapter,
+  opencode: opencodeAdapter,
 };
 
 /** Looks up a built-in harness adapter by ID. */
