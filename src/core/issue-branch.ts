@@ -8,8 +8,7 @@
  * commit, detached from its recorded parent, rewritten, or drifted.
  */
 import { shortSha } from "./primitives.ts";
-
-export const DEFAULT_BRANCH_PREFIX = "factory/issue-";
+import { DEFAULT_BRANCH_PREFIX } from "./pull-evidence.ts";
 
 export const factoryBranch = (issue: number, prefix: string = DEFAULT_BRANCH_PREFIX): string => `${prefix}${String(issue)}`;
 

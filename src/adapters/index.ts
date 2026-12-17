@@ -7,3 +7,5 @@ export * from "./branch-recovery.ts";
 export * from "./check-container.ts";
 export * from "./git-workspace.ts";
 export * from "./temp-project.ts";
+export * from "./github-http.ts";
+export * from "./github-issues-tracker.ts";
