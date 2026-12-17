@@ -1,0 +1,34 @@
+{
+  "$comment": "Skill instructions copied unchanged from mattpocock/skills (MIT, see LICENSE) at the pinned commit below. Prompts embed these instructions so every harness receives the same guidance on clean runners. Tests verify every file against its SHA-256 checksum.",
+  "source": "https://github.com/mattpocock/skills",
+  "commit": "0cf239c83ccd814b53e8d526dd7bef0e9a49aca3",
+  "upstreamRoot": "skills/engineering",
+  "skills": [
+    {
+      "name": "implement",
+      "files": [
+        {
+          "path": "implement/SKILL.md",
+          "sha256": "8985000d99a4634448f5c82000ef67e65aee9502355a9b90d0b4bc45207b3edb"
+        }
+      ]
+    },
+    {
+      "name": "tdd",
+      "files": [
+        {
+          "path": "tdd/SKILL.md",
+          "sha256": "b180fc844c93498d5b159496f6b6a8c70c91fcf758119b3a1d3137d67c3c55de"
+        },
+        {
+          "path": "tdd/tests.md",
+          "sha256": "859f9e592c188fda4fc7277dd180e4ce9c7a2e13f6efe1f6f29eccc9d28c106a"
+        },
+        {
+          "path": "tdd/mocking.md",
+          "sha256": "3ceb807fdf4a47d6a93d4d9a891e5ba6d362a6247bd08adc451feebfc17361ef"
+        }
+      ]
+    }
+  ]
+}

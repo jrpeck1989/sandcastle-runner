@@ -1,0 +1,13 @@
+# Generated paths: keep in sync with generated-paths.json (a test enforces this).
+node_modules/
+dist/
+.sandcastle/worktrees/
+.sandcastle/logs/
+.sandcastle/patches/
+coverage/
+
+# Sandbox and local environment files must never be committed.
+.sandcastle/.env
+.env
+.env.*
+!.env.example
