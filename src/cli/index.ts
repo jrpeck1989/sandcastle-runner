@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
  * CLI entrypoint for `sandcastle-runner`.
- * Supports `validate`, read-only `preview`, and `preflight` (simulated & live);
- * additional subcommands (`init`, `doctor`, `simulate`, `run`) plug into this
- * dispatcher in subsequent milestones.
+ * Supports `validate`, read-only `preview`, `preflight` (simulated & live),
+ * and end-to-end `simulate`; additional subcommands (`init`, `doctor`, `run`)
+ * plug into this dispatcher in subsequent milestones.
  */
 import { pathToFileURL } from "node:url";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
@@ -11,6 +11,7 @@ import { runPreflightCommand, type PreflightRunnerBackend } from "../adapters/pr
 import type { RunMode } from "../core/claim-gate.ts";
 import type { ExecutionProfile } from "../core/live-preflight.ts";
 import { runPreviewCommand, type PreviewCliOptions } from "./preview.ts";
+import { runSimulateCommand } from "./simulate.ts";
 
 export interface CliResult {
   readonly exitCode: number;
@@ -34,6 +35,7 @@ const USAGE = [
   "  sandcastle-runner preflight [--mode simulated|live] [--scenario <name>] [--check live|missing-access|unavailable-model]",
   "                              [--runner process|docker|podman] [--profile ci|local] [--config <path>]",
   "                              [--confirm <text>] [--require-verified-models] [--json]",
+  "  sandcastle-runner simulate [--scenario <name|all>] [--list] [--keep] [--config <path>] [--json]",
   "  sandcastle-runner --help",
 ].join("\n");
 
@@ -72,6 +74,10 @@ export const runCli = async (
 
   if (command === "preview") {
     return runPreviewCommand(args.slice(1), { cwd, env });
+  }
+
+  if (command === "simulate") {
+    return runSimulateCommand(args.slice(1), { cwd, env });
   }
 
   if (command === "preflight") {
@@ -123,6 +129,9 @@ export const runCliAsync = async (args: readonly string[], options: CliRunOption
   const command = args[0];
   if (command === "preview") {
     return runPreviewCommand(args.slice(1), options);
+  }
+  if (command === "simulate") {
+    return runSimulateCommand(args.slice(1), options);
   }
   return runCli(args, options.cwd, options.env);
 };

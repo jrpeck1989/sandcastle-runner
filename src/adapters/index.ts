@@ -29,3 +29,5 @@ export {
 } from "./sandcastle-sandbox.ts";
 export * from "./preflight-probes.ts";
 export * from "./preflight-runner.ts";
+export * from "./checkpoint-store.ts";
+export * from "./simulated-factory.ts";

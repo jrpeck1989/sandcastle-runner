@@ -6,11 +6,18 @@
  * container, and process adapters live under `src/adapters/`.
  */
 import type { CheckOutcome, ProcessResult } from "./check-outcome.ts";
+import type { ExecutionLimits, ResolvedRoleAssignment } from "./harness-registry.ts";
+import type { HarnessInvocationMode } from "./harness-runner.ts";
 import type { BaseRef, BranchFacts, BranchPlan } from "./issue-branch.ts";
 import type { PublishResult } from "./publish-plan.ts";
 
 export interface AgentRunRequest {
   readonly prompt: string;
+  readonly assignment?: ResolvedRoleAssignment;
+  /** Isolated per-role container environment variables (exclusively this role's credential). */
+  readonly env?: Readonly<Record<string, string>>;
+  readonly limits?: ExecutionLimits;
+  readonly mode?: HarnessInvocationMode;
 }
 
 export type AgentRunResult = ProcessResult;
