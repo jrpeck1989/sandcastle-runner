@@ -1,0 +1,481 @@
+/**
+ * Stateful in-memory GitHub REST API HTTP double for adapter, contract, and CLI
+ * tests. Serves paginated responses (`Link: rel="next"`), simulates HTTP errors,
+ * dependency count mismatches, direction mismatches, and records every read and
+ * write HTTP request separately so tests can assert zero mutations during preview.
+ */
+import type { GitHubHttpClient, GitHubMutationMethod, GitHubResponse } from "../../src/adapters/github-http.ts";
+
+export const TEST_REPO = "example-org/example-repo";
+export const TEST_MAIN_SHA = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
+const API = "https://api.github.com";
+const repoUrl = (repo: string): string => `${API}/repos/${repo}`;
+
+export interface FixtureComment {
+  readonly id?: number;
+  readonly login: string;
+  readonly type?: "User" | "Bot";
+  readonly association?: string;
+  readonly body: string;
+  readonly createdAt?: string;
+}
+
+export interface FixtureIssue {
+  readonly number: number;
+  readonly title?: string;
+  readonly body?: string;
+  readonly state?: "open" | "closed";
+  readonly labels?: readonly string[];
+  readonly parent?: number | null;
+  readonly subIssues?: number;
+  readonly pullRequest?: boolean;
+  /** Same-repo blocker numbers, or `{ repo, number }` for external blockers. */
+  readonly blockedBy?: readonly (number | { readonly repo: string; readonly number: number })[];
+  /** Optional explicit override of `blocking` list (for testing direction mismatches). */
+  readonly blockingOverride?: readonly number[];
+  /** Overrides `issue_dependencies_summary.total_blocked_by` to simulate truncated reads. */
+  readonly totalBlockedBy?: number;
+  readonly totalBlocking?: number;
+  /** Makes dependency reads for this issue return this HTTP status. */
+  readonly dependencyStatus?: number;
+  readonly comments?: readonly FixtureComment[];
+}
+
+export interface FixtureCheck {
+  readonly id?: number;
+  readonly name: string;
+  readonly conclusion: string | null;
+  readonly app?: string;
+  readonly externalId?: string;
+  readonly headSha?: string;
+}
+
+export interface FixtureReview {
+  readonly id: number;
+  readonly state: string;
+  readonly commit: string;
+  readonly login?: string;
+  readonly type?: "User" | "Bot";
+  readonly association?: string;
+}
+
+export interface FixturePull {
+  readonly number: number;
+  readonly issue: number;
+  readonly branchPrefix?: string;
+  readonly state?: "open" | "closed";
+  readonly merged?: boolean;
+  readonly draft?: boolean;
+  readonly headSha: string;
+  readonly headRepo?: string;
+  readonly baseRef?: string;
+  readonly baseSha?: string;
+  readonly createdAt?: string;
+  readonly stack?: { readonly number: number; readonly position: number; readonly size: number };
+  readonly reviews?: readonly FixtureReview[];
+  readonly checks?: readonly FixtureCheck[];
+  readonly status?: { readonly state: string; readonly total: number };
+  readonly reviewsStatus?: number;
+  readonly checkTotal?: number;
+}
+
+export interface FixtureStack {
+  readonly number: number;
+  readonly createdAt?: string;
+  readonly pulls: readonly number[];
+}
+
+export interface FakeGitHubOptions {
+  readonly repo?: string;
+  readonly defaultBranch?: string;
+  readonly defaultBranchSha?: string;
+  readonly pageSize?: number;
+  readonly duplicateInListing?: readonly number[];
+  readonly external?: readonly { readonly repo: string; readonly number: number; readonly state: "open" | "closed" }[];
+  readonly listingStatus?: number;
+  readonly pulls?: readonly FixturePull[];
+  readonly stacks?: readonly FixtureStack[];
+  readonly stacksStatus?: number;
+  readonly pullsStatus?: number;
+}
+
+export interface RecordedRequest {
+  readonly method: "GET" | GitHubMutationMethod;
+  readonly url: string;
+  readonly body?: unknown;
+}
+
+export interface FakeGitHub {
+  readonly repo: string;
+  readonly client: GitHubHttpClient;
+  readonly requests: readonly RecordedRequest[];
+  readonly mutations: readonly RecordedRequest[];
+  readonly fetchFn: typeof fetch;
+}
+
+interface MutableIssue {
+  readonly number: number;
+  readonly title: string;
+  readonly body: string;
+  readonly state: "open" | "closed";
+  labels: string[];
+  readonly parent: number | null;
+  readonly subIssues: number;
+  readonly pullRequest: boolean;
+  readonly blockedBy: readonly (number | { readonly repo: string; readonly number: number })[];
+  readonly blockingOverride?: readonly number[];
+  readonly totalBlockedBy?: number;
+  readonly totalBlocking?: number;
+  readonly dependencyStatus?: number;
+  readonly comments: {
+    id: number;
+    login: string;
+    type: "User" | "Bot";
+    association: string;
+    body: string;
+    createdAt: string;
+  }[];
+}
+
+export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: FakeGitHubOptions = {}): FakeGitHub => {
+  const repo = options.repo ?? TEST_REPO;
+  const defaultBranch = options.defaultBranch ?? "main";
+  const defaultBranchSha = options.defaultBranchSha ?? TEST_MAIN_SHA;
+  const pageSize = options.pageSize ?? 2;
+  const requests: RecordedRequest[] = [];
+  const mutations: RecordedRequest[] = [];
+  let nextCommentId = 1000;
+
+  const issues: MutableIssue[] = issuesInput.map((item) => ({
+    number: item.number,
+    title: item.title ?? `Issue ${item.number}`,
+    body: item.body ?? "",
+    state: item.state ?? "open",
+    labels: [...(item.labels ?? [])],
+    parent: item.parent ?? null,
+    subIssues: item.subIssues ?? 0,
+    pullRequest: item.pullRequest === true,
+    blockedBy: item.blockedBy ?? [],
+    ...(item.blockingOverride !== undefined ? { blockingOverride: item.blockingOverride } : {}),
+    ...(item.totalBlockedBy !== undefined ? { totalBlockedBy: item.totalBlockedBy } : {}),
+    ...(item.totalBlocking !== undefined ? { totalBlocking: item.totalBlocking } : {}),
+    ...(item.dependencyStatus !== undefined ? { dependencyStatus: item.dependencyStatus } : {}),
+    comments: (item.comments ?? []).map((c, index) => ({
+      id: c.id ?? index + 1,
+      login: c.login,
+      type: c.type ?? "User",
+      association: c.association ?? "MEMBER",
+      body: c.body,
+      createdAt: c.createdAt ?? `2026-12-01T00:00:${String(index + 1).padStart(2, "0")}Z`,
+    })),
+  }));
+
+  const byNumber = new Map(issues.map((issue) => [issue.number, issue]));
+
+  const stateOf = (targetRepo: string, number: number): "open" | "closed" =>
+    targetRepo === repo
+      ? (byNumber.get(number)?.state ?? "open")
+      : (options.external?.find((e) => e.repo === targetRepo && e.number === number)?.state ?? "open");
+
+  const blockerRefs = (issue: MutableIssue) =>
+    issue.blockedBy.map((b) => (typeof b === "number" ? { repo, number: b } : b));
+
+  const dependantsOf = (issue: MutableIssue): readonly { readonly repo: string; readonly number: number }[] => {
+    if (issue.blockingOverride !== undefined) {
+      return issue.blockingOverride.map((n) => ({ repo, number: n }));
+    }
+    return issues
+      .filter((other) => blockerRefs(other).some((b) => b.repo === repo && b.number === issue.number))
+      .map((other) => ({ repo, number: other.number }));
+  };
+
+  const summaryRef = (targetRepo: string, number: number) => ({
+    number,
+    state: stateOf(targetRepo, number),
+    repository_url: repoUrl(targetRepo),
+    labels: [],
+    title: `Issue ${number}`,
+  });
+
+  const toGitHubIssue = (issue: MutableIssue) => {
+    const blockers = blockerRefs(issue);
+    const blocking = dependantsOf(issue);
+    return {
+      number: issue.number,
+      title: issue.title,
+      body: issue.body,
+      state: issue.state,
+      html_url: `https://github.com/${repo}/issues/${issue.number}`,
+      labels: issue.labels.map((name) => ({ name, color: "ffffff" })),
+      repository_url: repoUrl(repo),
+      parent_issue_url: issue.parent === null ? null : `${repoUrl(repo)}/issues/${issue.parent}`,
+      sub_issues_summary: { total: issue.subIssues, completed: 0, percent_completed: 0 },
+      issue_dependencies_summary: {
+        blocked_by: blockers.filter((b) => stateOf(b.repo, b.number) === "open").length,
+        total_blocked_by: issue.totalBlockedBy ?? blockers.length,
+        blocking: blocking.filter((d) => stateOf(d.repo, d.number) === "open").length,
+        total_blocking: issue.totalBlocking ?? blocking.length,
+      },
+      ...(issue.pullRequest ? { pull_request: { url: `${repoUrl(repo)}/pulls/${issue.number}` } } : {}),
+    };
+  };
+
+  const page = (url: URL, items: unknown[]): GitHubResponse => {
+    const after = Number(url.searchParams.get("after") ?? "0");
+    const slice = items.slice(after, after + pageSize);
+    const headers: Record<string, string> = {};
+    if (after + pageSize < items.length) {
+      const next = new URL(url);
+      next.searchParams.set("after", String(after + pageSize));
+      headers.link = `<${next.toString()}>; rel="next", <${url.origin}${url.pathname}>; rel="first"`;
+    }
+    return { status: 200, headers, body: slice };
+  };
+
+  const pulls = options.pulls ?? [];
+  const pullByNumber = new Map(pulls.map((p) => [p.number, p]));
+  const branchOf = (p: FixturePull): string => `${p.branchPrefix ?? "factory/issue-"}${p.issue}`;
+  const pullJson = (p: FixturePull) => ({
+    number: p.number,
+    state: p.state ?? "open",
+    draft: p.draft === true,
+    merged_at: p.merged === true ? "2026-12-02T00:00:00Z" : null,
+    created_at: p.createdAt ?? `2026-12-01T00:00:${String(p.number % 60).padStart(2, "0")}Z`,
+    user: { login: "runner-app[bot]", type: "Bot" },
+    head: { ref: branchOf(p), sha: p.headSha, repo: { full_name: p.headRepo ?? repo } },
+    base: { ref: p.baseRef ?? defaultBranch, sha: p.baseSha ?? defaultBranchSha },
+    ...(p.stack === undefined
+      ? {}
+      : { stack: { id: 9000 + p.stack.number, ...p.stack, base: { ref: defaultBranch, sha: defaultBranchSha } } }),
+  });
+  const pullForSha = (headSha: string): FixturePull | undefined => pulls.find((p) => p.headSha === headSha);
+
+  const routeGet = (target: string): GitHubResponse => {
+    requests.push({ method: "GET", url: target });
+    const url = new URL(target);
+    const prefix = `/repos/${repo}`;
+    if (url.origin !== API || (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`))) {
+      return { status: 404, headers: {}, body: { message: "Not Found" } };
+    }
+    const path = url.pathname.slice(prefix.length);
+
+    if (path === "") return { status: 200, headers: {}, body: { full_name: repo, default_branch: defaultBranch } };
+    if (path === `/branches/${encodeURIComponent(defaultBranch)}`) {
+      return { status: 200, headers: {}, body: { name: defaultBranch, commit: { sha: defaultBranchSha } } };
+    }
+    if (path === "/issues") {
+      if (options.listingStatus !== undefined) {
+        return { status: options.listingStatus, headers: {}, body: { message: "Bad credentials" } };
+      }
+      const extras = (options.duplicateInListing ?? [])
+        .map((n) => byNumber.get(n))
+        .filter((item): item is MutableIssue => item !== undefined);
+      return page(url, [...issues, ...extras].map(toGitHubIssue));
+    }
+
+    const single = /^\/issues\/(\d+)$/.exec(path);
+    if (single !== null) {
+      const issue = byNumber.get(Number(single[1]));
+      return issue === undefined
+        ? { status: 404, headers: {}, body: { message: "Not Found" } }
+        : { status: 200, headers: {}, body: toGitHubIssue(issue) };
+    }
+
+    const commentsMatch = /^\/issues\/(\d+)\/comments$/.exec(path);
+    if (commentsMatch !== null) {
+      const issue = byNumber.get(Number(commentsMatch[1]));
+      if (issue === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
+      return page(
+        url,
+        issue.comments.map((c) => ({
+          id: c.id,
+          body: c.body,
+          created_at: c.createdAt,
+          author_association: c.association,
+          user: { login: c.login, type: c.type },
+        })),
+      );
+    }
+
+    const depsMatch = /^\/issues\/(\d+)\/dependencies\/(blocked_by|blocking)$/.exec(path);
+    if (depsMatch !== null) {
+      const issue = byNumber.get(Number(depsMatch[1]));
+      if (issue === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
+      if (issue.dependencyStatus !== undefined) {
+        return { status: issue.dependencyStatus, headers: {}, body: { message: "Forbidden" } };
+      }
+      const items =
+        depsMatch[2] === "blocked_by"
+          ? blockerRefs(issue).map((b) => summaryRef(b.repo, b.number))
+          : dependantsOf(issue).map((d) => summaryRef(d.repo, d.number));
+      return page(url, items);
+    }
+
+    if (path === "/pulls") {
+      if (options.pullsStatus !== undefined) return { status: options.pullsStatus, headers: {}, body: { message: "Forbidden" } };
+      return page(url, pulls.map(pullJson));
+    }
+
+    if (path === "/stacks") {
+      if (options.stacksStatus !== undefined) return { status: options.stacksStatus, headers: {}, body: { message: "Not Found" } };
+      const stackRows = (options.stacks ?? []).map((stack) => ({
+        id: 9000 + stack.number,
+        number: stack.number,
+        base: { ref: defaultBranch },
+        open: true,
+        created_at: stack.createdAt ?? "2026-12-01T00:00:00Z",
+        pull_requests: stack.pulls
+          .map((n) => pullByNumber.get(n))
+          .filter((p): p is FixturePull => p !== undefined)
+          .map((p) => ({
+            number: p.number,
+            state: p.state ?? "open",
+            draft: p.draft === true,
+            merged_at: null,
+            head: { ref: branchOf(p), sha: p.headSha },
+          })),
+      }));
+      return page(url, stackRows);
+    }
+
+    const reviewsMatch = /^\/pulls\/(\d+)\/reviews$/.exec(path);
+    if (reviewsMatch !== null) {
+      const p = pullByNumber.get(Number(reviewsMatch[1]));
+      if (p === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
+      if (p.reviewsStatus !== undefined) return { status: p.reviewsStatus, headers: {}, body: { message: "Forbidden" } };
+      return page(
+        url,
+        (p.reviews ?? []).map((r) => ({
+          id: r.id,
+          state: r.state,
+          commit_id: r.commit,
+          user: { login: r.login ?? "maintainer", type: r.type ?? "User" },
+          author_association: r.association ?? "MEMBER",
+        })),
+      );
+    }
+
+    const checksMatch = /^\/commits\/([0-9a-f]+)\/check-runs$/.exec(path);
+    if (checksMatch !== null) {
+      const sha = checksMatch[1] ?? "";
+      const p = pullForSha(sha);
+      const runs = (p?.checks ?? []).map((c, index) => ({
+        id: c.id ?? index + 1,
+        name: c.name,
+        external_id: c.externalId ?? null,
+        head_sha: c.headSha ?? sha,
+        status: c.conclusion === null ? "in_progress" : "completed",
+        conclusion: c.conclusion,
+        app: { slug: c.app ?? "github-actions" },
+      }));
+      const response = page(url, runs);
+      return { ...response, body: { total_count: p?.checkTotal ?? runs.length, check_runs: response.body } };
+    }
+
+    const statusMatch = /^\/commits\/([0-9a-f]+)\/status$/.exec(path);
+    if (statusMatch !== null) {
+      const sha = statusMatch[1] ?? "";
+      const s = pullForSha(sha)?.status ?? { state: "pending", total: 0 };
+      return { status: 200, headers: {}, body: { state: s.state, total_count: s.total, statuses: [] } };
+    }
+
+    return { status: 404, headers: {}, body: { message: "Not Found" } };
+  };
+
+  const routeMutation = (method: GitHubMutationMethod, target: string, body?: unknown): GitHubResponse => {
+    const rec: RecordedRequest = { method, url: target, ...(body !== undefined ? { body } : {}) };
+    requests.push(rec);
+    mutations.push(rec);
+    const url = new URL(target);
+    const prefix = `/repos/${repo}`;
+    if (url.origin !== API || !url.pathname.startsWith(`${prefix}/`)) {
+      return { status: 404, headers: {}, body: { message: "Not Found" } };
+    }
+    const path = url.pathname.slice(prefix.length);
+
+    const addLabels = /^\/issues\/(\d+)\/labels$/.exec(path);
+    if (method === "POST" && addLabels !== null) {
+      const issue = byNumber.get(Number(addLabels[1]));
+      if (issue === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
+      const labels =
+        typeof body === "object" && body !== null && "labels" in body && Array.isArray(body.labels)
+          ? body.labels.filter((l): l is string => typeof l === "string")
+          : [];
+      for (const label of labels) {
+        if (!issue.labels.includes(label)) issue.labels.push(label);
+      }
+      return { status: 200, headers: {}, body: issue.labels.map((name) => ({ name })) };
+    }
+
+    const deleteLabel = /^\/issues\/(\d+)\/labels\/(.+)$/.exec(path);
+    if (method === "DELETE" && deleteLabel !== null) {
+      const issue = byNumber.get(Number(deleteLabel[1]));
+      if (issue === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
+      const targetLabel = decodeURIComponent(deleteLabel[2] ?? "");
+      if (!issue.labels.includes(targetLabel)) {
+        return { status: 404, headers: {}, body: { message: "Label does not exist" } };
+      }
+      issue.labels = issue.labels.filter((label) => label !== targetLabel);
+      return { status: 200, headers: {}, body: issue.labels.map((name) => ({ name })) };
+    }
+
+    const postComment = /^\/issues\/(\d+)\/comments$/.exec(path);
+    if (method === "POST" && postComment !== null) {
+      const issue = byNumber.get(Number(postComment[1]));
+      if (issue === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
+      const commentBody =
+        typeof body === "object" && body !== null && "body" in body && typeof body.body === "string" ? body.body : "";
+      nextCommentId += 1;
+      const id = nextCommentId;
+      const createdAt = `2026-12-01T01:00:${String(id % 60).padStart(2, "0")}Z`;
+      issue.comments.push({
+        id,
+        login: "runner-app[bot]",
+        type: "Bot",
+        association: "NONE",
+        body: commentBody,
+        createdAt,
+      });
+      return {
+        status: 201,
+        headers: {},
+        body: {
+          id,
+          html_url: `https://github.com/${repo}/issues/${issue.number}#issuecomment-${id}`,
+          body: commentBody,
+          created_at: createdAt,
+        },
+      };
+    }
+
+    return { status: 404, headers: {}, body: { message: "Not Found" } };
+  };
+
+  const client: GitHubHttpClient = {
+    get: (url) => Promise.resolve(routeGet(url)),
+    request: (method, url, body) => Promise.resolve(routeMutation(method, url, body)),
+  };
+
+  const fetchFn: typeof fetch = (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const response =
+      method === "GET"
+        ? routeGet(url)
+        : routeMutation(
+            method as GitHubMutationMethod,
+            url,
+            typeof init?.body === "string" && init.body !== "" ? (JSON.parse(init.body) as unknown) : undefined,
+          );
+    const headers = new Headers();
+    if (response.headers.link !== undefined) headers.set("link", response.headers.link);
+    return Promise.resolve(
+      new Response(response.body === null ? "" : JSON.stringify(response.body), {
+        status: response.status,
+        headers,
+      }),
+    );
+  };
+
+  return { repo, client, requests, mutations, fetchFn };
+};
