@@ -1,7 +1,8 @@
 /**
  * Shared contract test suite verifying all built-in harness adapters
- * (`claude-code`, `codex`, `antigravity`) through the unified `HarnessRunner`
- * and `HarnessAdapter` seams against representative and captured CLI fixtures.
+ * (`claude-code`, `codex`, `antigravity`, `opencode`) through the unified
+ * `HarnessRunner` and `HarnessAdapter` seams against representative and
+ * captured CLI fixtures.
  */
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -9,8 +10,10 @@ import {
   getBuiltinHarnessAdapter,
   toSandcastleAgentProvider,
 } from "../src/adapters/harness-adapters.ts";
+import type { HarnessId } from "../src/core/harness-registry.ts";
 import {
   createHarnessRunner,
+  createMultiHarnessRunner,
   type HarnessCommandExecutor,
   type HarnessInvocation,
 } from "../src/core/harness-runner.ts";
@@ -26,12 +29,13 @@ const REVIEW_SCHEMA = {
 } as const;
 
 interface HarnessFixtureSpec {
-  readonly id: "claude-code" | "codex" | "antigravity";
+  readonly id: HarnessId;
   readonly modelId: string;
   readonly normalizedAnsweringModel: string;
   readonly substitutedModel: string;
   readonly apiKeyVar: string;
   readonly subscriptionVar?: string;
+  readonly expectedExtraEnvKeys?: readonly string[];
   readonly expectedMaxTurnsEnforcement: "client-flag" | "not-supported";
   readonly expectedMaxBudgetEnforcement: "client-flag" | "not-supported";
   readonly expectedTimeoutEnforcement: "orchestrator-abort" | "orchestrator-and-client-flag";
@@ -51,7 +55,7 @@ interface HarnessFixtureSpec {
   };
   readonly expectedProbeFlag: string;
   readonly expectedReviewReadOnlyFlag: string;
-  readonly expectedSchemaFlag: string;
+  readonly expectedSchemaFlag?: string;
   readonly expectedWorkFlag: string;
 }
 
@@ -267,6 +271,108 @@ const HARNESS_FIXTURES: readonly HarnessFixtureSpec[] = [
     expectedSchemaFlag: "--json-schema",
     expectedWorkFlag: "--mode auto",
   },
+  {
+    id: "opencode",
+    modelId: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+    normalizedAnsweringModel: "deepseek/deepseek-v4.1-flash-1017",
+    substitutedModel: "openrouter/qwen/qwen3-coder",
+    apiKeyVar: "OPENROUTER_API_KEY",
+    expectedExtraEnvKeys: ["OPENCODE_CONFIG_CONTENT", "OPENCODE_DISABLE_AUTOUPDATE"],
+    expectedMaxTurnsEnforcement: "not-supported",
+    expectedMaxBudgetEnforcement: "not-supported",
+    expectedTimeoutEnforcement: "orchestrator-abort",
+    successLines: (answeringModel, answerText) => [
+      JSON.stringify({
+        type: "step_start",
+        sessionID: "ses-oc-1",
+        version: "2.6.3",
+        part: { type: "step-start", messageID: "msg-1" },
+      }),
+      JSON.stringify({
+        type: "text",
+        sessionID: "ses-oc-1",
+        part: { type: "text", messageID: "msg-1", text: answerText },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        sessionID: "ses-oc-1",
+        part: {
+          type: "step-finish",
+          messageID: "msg-1",
+          reason: "stop",
+          model: answeringModel,
+          cost: 0.0042,
+          tokens: {
+            input: 500,
+            output: 120,
+            cache: { read: 300, write: 80 },
+          },
+        },
+      }),
+    ],
+    initOnlyLines: (requestedModel, answerText) => [
+      JSON.stringify({
+        type: "step_start",
+        sessionID: "ses-oc-1",
+        part: { type: "step-start", model: requestedModel },
+      }),
+      JSON.stringify({
+        type: "text",
+        sessionID: "ses-oc-1",
+        part: { type: "text", text: answerText },
+      }),
+      JSON.stringify({
+        type: "step_finish",
+        sessionID: "ses-oc-1",
+        part: { type: "step-finish", reason: "stop", cost: 0.001, tokens: { input: 10, output: 5 } },
+      }),
+    ],
+    authErrorLines: [
+      JSON.stringify({
+        type: "error",
+        sessionID: "ses-oc-1",
+        error: { name: "ProviderAuthError", data: { message: "Invalid OpenRouter API key", statusCode: 401 } },
+      }),
+    ],
+    modelUnavailableLines: [
+      JSON.stringify({
+        type: "error",
+        sessionID: "ses-oc-1",
+        error: {
+          name: "APIError",
+          data: {
+            message: "Not Found",
+            statusCode: 404,
+            responseBody: JSON.stringify({
+              error: { message: "No endpoints found matching your data policy (Zero Data Retention).", code: 404 },
+            }),
+          },
+        },
+      }),
+    ],
+    providerErrorLines: [
+      JSON.stringify({
+        type: "error",
+        sessionID: "ses-oc-1",
+        error: { name: "APIError", data: { message: "503 upstream provider overloaded", statusCode: 503 } },
+      }),
+    ],
+    malformedLines: [
+      JSON.stringify({ type: "step_start", sessionID: "ses-oc-1", part: { type: "step-start" } }),
+      '{"type":"step_finish","part":',
+    ],
+    expectedUsage: {
+      inputTokens: 500,
+      outputTokens: 120,
+      cacheReadInputTokens: 300,
+      cacheCreationInputTokens: 80,
+      totalTokens: 1000,
+      reportedCostUsd: 0.0042,
+    },
+    expectedProbeFlag: "--agent plan",
+    expectedReviewReadOnlyFlag: "--agent plan",
+    expectedWorkFlag: "--agent build",
+  },
 ];
 
 const invocationFor = (
@@ -323,7 +429,9 @@ describe.each(HARNESS_FIXTURES)("harness adapter contract: $id", (spec) => {
     expect(review.ok).toBe(true);
     if (review.ok) {
       expect(review.prepared.command).toContain(spec.expectedReviewReadOnlyFlag);
-      expect(review.prepared.command).toContain(spec.expectedSchemaFlag);
+      if (spec.expectedSchemaFlag !== undefined) {
+        expect(review.prepared.command).toContain(spec.expectedSchemaFlag);
+      }
       expect(review.prepared.command).not.toContain(spec.expectedWorkFlag);
     }
   });
@@ -484,7 +592,10 @@ describe.each(HARNESS_FIXTURES)("harness adapter contract: $id", (spec) => {
     if (!bridged.ok) return;
     expect(bridged.provider.name).toBe(spec.id);
     expect(bridged.provider.captureSessions).toBe(false);
-    expect(bridged.provider.env).toEqual({ [spec.apiKeyVar]: "SECRET_VALUE_NEVER_IN_ARGV" });
+    expect(bridged.provider.env).toMatchObject({ [spec.apiKeyVar]: "SECRET_VALUE_NEVER_IN_ARGV" });
+    expect(new Set(Object.keys(bridged.provider.env))).toEqual(
+      new Set([spec.apiKeyVar, ...(spec.expectedExtraEnvKeys ?? [])]),
+    );
 
     const built = bridged.provider.buildPrintCommand({ prompt: "probe prompt", dangerouslySkipPermissions: false });
     expect(built.stdin).toContain("probe prompt");
@@ -501,7 +612,7 @@ describe.each(HARNESS_FIXTURES)("harness adapter contract: $id", (spec) => {
 });
 
 describe("createDefaultMultiHarnessRunner", () => {
-  it("dispatches across all three built-in harnesses and cleanly rejects unregistered harnesses", async () => {
+  it("dispatches across all four built-in harnesses and cleanly rejects unregistered harnesses", async () => {
     const multi = createDefaultMultiHarnessRunner(async (prepared) => {
       const spec = HARNESS_FIXTURES.find((entry) => entry.id === prepared.harness);
       if (spec === undefined) {
@@ -520,7 +631,10 @@ describe("createDefaultMultiHarnessRunner", () => {
       if (res.ok) expect(res.output).toBe(`ok:${spec.id}`);
     }
 
-    const unregistered = await multi.run({
+    const partial = createMultiHarnessRunner({}, async () =>
+      Promise.resolve({ lines: [], exitCode: 0, timedOut: false }),
+    );
+    const unregistered = await partial.run({
       harness: "opencode",
       mode: "probe",
       modelId: "openrouter/deepseek/deepseek-v4.1-flash-1017",

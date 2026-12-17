@@ -168,8 +168,8 @@ describe("CLI scaffold", () => {
     }
   });
 
-  it("prints usage on --help and validates project configs via the validate subcommand", () => {
-    const help = runCli(["--help"]);
+  it("prints usage on --help and validates project configs via the validate subcommand", async () => {
+    const help = await runCli(["--help"]);
     expect(help.exitCode).toBe(0);
     expect(help.stdout).toContain("sandcastle-runner");
 
@@ -177,12 +177,12 @@ describe("CLI scaffold", () => {
     tempDirs.push(dir);
     writeFileSync(join(dir, "sandcastle-runner.config.json"), JSON.stringify({ schemaVersion: 1 }));
 
-    const valid = runCli(["validate"], dir);
+    const valid = await runCli(["validate"], dir);
     expect(valid.exitCode).toBe(0);
     expect(valid.stdout).toContain("Valid configuration");
 
     writeFileSync(join(dir, "sandcastle-runner.config.json"), JSON.stringify({ schemaVersion: 99 }));
-    const invalid = runCli(["validate"], dir);
+    const invalid = await runCli(["validate"], dir);
     expect(invalid.exitCode).toBe(1);
     expect(invalid.stderr).toContain("CONFIG_UNSUPPORTED_SCHEMA_VERSION");
   });
