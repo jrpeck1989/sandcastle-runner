@@ -8,6 +8,7 @@ import { DEFAULT_QUEUE_POLICY } from "../src/core/issue-tracker.ts";
 import { loaded } from "../src/core/pull-evidence.ts";
 import type { QueuePreview } from "../src/core/queue-preview.ts";
 import { createFakeGitHub, TEST_MAIN_SHA, TEST_REPO } from "./helpers/fake-github.ts";
+import { createFakeLinearServer } from "./helpers/fake-linear.ts";
 
 describe("CLI preview subcommand", () => {
   const tempDirs: string[] = [];
@@ -214,5 +215,143 @@ describe("CLI preview subcommand", () => {
     });
     expect(badRepo.exitCode).toBe(1);
     expect(badRepo.stderr).not.toContain(secretToken);
+  });
+
+  it("runs read-only preview against Linear in queue, targeted, and lightweight stack modes with zero mutations", async () => {
+    const dir = makeTempDir();
+    const apiKey = "test-linear-secret-key-54321";
+    writeFileSync(
+      join(dir, "sandcastle-runner.config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tracker: {
+          type: "linear",
+          teamKey: "ENG",
+          ticketFilter: "leaf",
+          labelPrefix: "sandcastle",
+          labels: { awaitingHuman: "sandcastle:awaiting-human-test" },
+          lightweightStack: true,
+        },
+        stack: { mode: "branch", maxStacks: 3, maxPullsPerStack: 4 },
+      }),
+    );
+
+    const fake = createFakeLinearServer(
+      [
+        {
+          id: "ENG-10",
+          title: "Base API",
+          labels: ["ready-for-agent", "sandcastle:run", "sandcastle:awaiting-human-test"],
+          branchName: "sandcastle/ENG-10",
+        },
+        {
+          id: "ENG-11",
+          title: "Stacked UI",
+          labels: ["ready-for-agent", "sandcastle:run"],
+          blockedBy: ["ENG-10"],
+        },
+        {
+          id: "ENG-99",
+          title: "Unrelated task",
+          labels: ["ready-for-agent", "sandcastle:run"],
+        },
+      ],
+      { apiKey, teamKey: "ENG" },
+    );
+
+    const queueRes = await runCliAsync(["preview", "--json"], {
+      cwd: dir,
+      env: { LINEAR_API_KEY: apiKey },
+      fetchFn: fake.fetchFn,
+    });
+    expect(queueRes.exitCode).toBe(0);
+    expect(fake.mutations).toEqual([]);
+    const queueParsed = JSON.parse(queueRes.stdout) as QueuePreview;
+    expect(queueParsed.next?.id).toBe("ENG-11");
+    expect(queueParsed.next?.action).toMatchObject({
+      kind: "start",
+      base: { branch: "sandcastle/ENG-10" },
+    });
+
+    const targetedRes = await runCliAsync(["preview", "--tickets", "ENG-11", "--json"], {
+      cwd: dir,
+      env: { LINEAR_API_KEY: apiKey },
+      fetchFn: fake.fetchFn,
+    });
+    expect(targetedRes.exitCode).toBe(0);
+    expect(fake.mutations).toEqual([]);
+    const targetedParsed = JSON.parse(targetedRes.stdout) as QueuePreview;
+    expect(targetedParsed.order.map((e) => e.id).sort()).toEqual(["ENG-10", "ENG-11"]);
+    expect(targetedParsed.next?.id).toBe("ENG-11");
+
+    const missingKey = await runCliAsync(["preview"], { cwd: dir, env: {} });
+    expect(missingKey.exitCode).toBe(1);
+    expect(missingKey.stderr).toContain("LINEAR_API_KEY");
+  });
+
+  it("runs read-only preview against local-markdown ticket files without modifying disk", async () => {
+    const dir = makeTempDir();
+    const ticketsDir = join(dir, "tickets");
+    writeFileSync(
+      join(dir, "sandcastle-runner.config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tracker: {
+          type: "local-markdown",
+          directory: "tickets",
+          ticketFilter: "leaf",
+          lightweightStack: true,
+        },
+        stack: { mode: "branch", maxStacks: 3, maxPullsPerStack: 4 },
+      }),
+    );
+
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(ticketsDir);
+    const t1Content = [
+      "---",
+      "id: LOCAL-1",
+      "title: Setup schema",
+      "labels: [ready-for-agent, factory:run, factory:awaiting-human]",
+      "branch: factory/issue-LOCAL-1",
+      "---",
+      "",
+      "Schema work.",
+      "",
+    ].join("\n");
+    const t2Content = [
+      "---",
+      "id: LOCAL-2",
+      "title: Wire endpoints",
+      "labels: [ready-for-agent, factory:run]",
+      "blockedBy: [LOCAL-1]",
+      "---",
+      "",
+      "Endpoint work.",
+      "",
+    ].join("\n");
+    writeFileSync(join(ticketsDir, "LOCAL-1.md"), t1Content);
+    writeFileSync(join(ticketsDir, "LOCAL-2.md"), t2Content);
+
+    const res = await runCliAsync(["preview", "--json"], { cwd: dir, env: {} });
+    expect(res.exitCode).toBe(0);
+    expect(res.stderr).toBe("");
+    const parsed = JSON.parse(res.stdout) as QueuePreview;
+    expect(parsed.next?.id).toBe("LOCAL-2");
+    expect(parsed.next?.action).toMatchObject({
+      kind: "start",
+      base: { branch: "factory/issue-LOCAL-1" },
+    });
+    // Strictly read-only: files on disk are byte-for-byte unchanged.
+    expect(readFileSync(join(ticketsDir, "LOCAL-1.md"), "utf8")).toBe(t1Content);
+    expect(readFileSync(join(ticketsDir, "LOCAL-2.md"), "utf8")).toBe(t2Content);
+
+    // Also works without a config file when --tracker and --dir flags are passed.
+    const flagRes = await runCliAsync(
+      ["preview", "--tracker", "local-markdown", "--dir", ticketsDir, "--lightweight-stack", "--json"],
+      { cwd: makeTempDir(), env: {} },
+    );
+    expect(flagRes.exitCode).toBe(0);
+    expect((JSON.parse(flagRes.stdout) as QueuePreview).next?.id).toBe("LOCAL-2");
   });
 });

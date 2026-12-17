@@ -20,6 +20,8 @@ export * from "./dependency-graph.ts";
 export * from "./ticket-constraints.ts";
 export * from "./pull-evidence.ts";
 export * from "./issue-tracker.ts";
+export * from "./linear-tracker.ts";
+export * from "./local-markdown.ts";
 export * from "./queue-preview.ts";
 export * from "./env-guard.ts";
 export * from "./credential-guard.ts";
