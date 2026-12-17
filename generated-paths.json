@@ -1,0 +1,11 @@
+{
+  "$comment": "Paths that hold temporary worktrees, logs, build artifacts, or generated output. .gitignore, ESLint, and Vitest must all exclude them; a test enforces this.",
+  "paths": [
+    "node_modules",
+    "dist",
+    ".sandcastle/worktrees",
+    ".sandcastle/logs",
+    ".sandcastle/patches",
+    "coverage"
+  ]
+}
