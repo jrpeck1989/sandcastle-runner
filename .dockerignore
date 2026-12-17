@@ -1,0 +1,10 @@
+.git
+.github
+.sandcastle
+node_modules
+dist
+coverage
+test
+docs
+*.md
+!src/data/harness-binaries.json
