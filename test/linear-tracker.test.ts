@@ -1,0 +1,277 @@
+import { describe, expect, it } from "vitest";
+import {
+  createLinearReadOnlyTransport,
+  createLinearTransport,
+  ensureLinearLabel,
+  fetchLinearBlockerRefs,
+  fetchLinearIssue,
+} from "../src/adapters/linear-http.ts";
+import {
+  createLinearIssueTracker,
+  createReadOnlyLinearIssueTracker,
+} from "../src/adapters/linear-tracker.ts";
+import { DEFAULT_QUEUE_POLICY, resolveLabelVocabulary, type QueuePolicy } from "../src/core/issue-tracker.ts";
+import { MAX_PARENT_DESCRIPTION_CHARS } from "../src/core/linear-tracker.ts";
+import { previewQueue } from "../src/core/queue-preview.ts";
+import { createFakeLinearServer } from "./helpers/fake-linear.ts";
+
+const API_KEY = "test-linear-api-key-99999";
+const MAIN_SHA = "1111222233334444555566667777888899990000";
+
+describe("Linear GraphQL client quirks", () => {
+  it("sends bare Authorization key without Bearer and checks res.ok before parsing JSON", async () => {
+    let seenAuth: string | null = null;
+    const htmlErrorFetch: typeof fetch = (_input, init) => {
+      seenAuth = new Headers(init?.headers).get("Authorization");
+      return Promise.resolve(
+        new Response("<html>502 Bad Gateway</html>", { status: 502, statusText: "Bad Gateway" }),
+      );
+    };
+
+    const transport = createLinearReadOnlyTransport(API_KEY, { fetchFn: htmlErrorFetch });
+    await expect(transport("query GetIssue($id: String!) { issue(id: $id) { id } }", { id: "ENG-1" })).rejects.toThrow(
+      /HTTP 502 Bad Gateway \(operation: GetIssue\)/,
+    );
+    expect(seenAuth).toBe(API_KEY);
+    expect(seenAuth).not.toMatch(/^Bearer\s/i);
+  });
+
+  it("refuses mutations on the read-only transport", async () => {
+    const server = createFakeLinearServer([], { apiKey: API_KEY });
+    const roTransport = createLinearReadOnlyTransport(API_KEY, { fetchFn: server.fetchFn });
+
+    await expect(
+      roTransport("mutation AddComment($issueId: String!, $body: String!) { commentCreate { success } }", {}),
+    ).rejects.toThrow(/read-only/i);
+    expect(server.requests).toHaveLength(0);
+  });
+
+  it("reads n.issue.identifier (not relatedIssue) from inverseRelations to prevent false self-blocking cycles", async () => {
+    const server = createFakeLinearServer(
+      [
+        { id: "ENG-10", title: "Blocker" },
+        { id: "ENG-11", title: "Dependant", blockedBy: ["ENG-10"] },
+      ],
+      { apiKey: API_KEY },
+    );
+    const transport = createLinearReadOnlyTransport(API_KEY, { fetchFn: server.fetchFn });
+    const blockers = await fetchLinearBlockerRefs(transport, "ENG-11");
+    expect(blockers.map((b) => b.id)).toEqual(["ENG-10"]);
+  });
+
+  it("falls back cleanly when parent selection fails and flags parentFetchFailed", async () => {
+    const server = createFakeLinearServer(
+      [
+        { id: "ENG-1", title: "Parent" },
+        { id: "ENG-2", title: "Child", parentId: "ENG-1" },
+      ],
+      { apiKey: API_KEY, failParentFor: ["ENG-2"] },
+    );
+    const transport = createLinearReadOnlyTransport(API_KEY, { fetchFn: server.fetchFn });
+    const issue = await fetchLinearIssue(transport, "ENG-2");
+    expect(issue).not.toBeNull();
+    expect(issue?.id).toBe("ENG-2");
+    expect(issue?.parent).toBeNull();
+    expect(issue?.parentFetchFailed).toBe(true);
+  });
+
+  it("handles concurrent ensureLabel races on both thrown error and null issueLabel responses", async () => {
+    const serverThrow = createFakeLinearServer([], { apiKey: API_KEY, labelCreateRaceMode: "throw-then-exists" });
+    const idFromThrow = await ensureLinearLabel(
+      createLinearTransport(API_KEY, { fetchFn: serverThrow.fetchFn }),
+      "team-uuid-0001",
+      "factory:implementing",
+      "#5e6ad2",
+    );
+    expect(idFromThrow).toMatch(/^label-uuid-/);
+
+    const serverNull = createFakeLinearServer([], { apiKey: API_KEY, labelCreateRaceMode: "null-then-exists" });
+    const idFromNull = await ensureLinearLabel(
+      createLinearTransport(API_KEY, { fetchFn: serverNull.fetchFn }),
+      "team-uuid-0001",
+      "factory:implementing",
+      "#5e6ad2",
+    );
+    expect(idFromNull).toMatch(/^label-uuid-/);
+
+    const serverFail = createFakeLinearServer([], { apiKey: API_KEY, labelCreateRaceMode: "always-fail" });
+    await expect(
+      ensureLinearLabel(
+        createLinearTransport(API_KEY, { fetchFn: serverFail.fetchFn }),
+        "team-uuid-0001",
+        "factory:implementing",
+        "#5e6ad2",
+      ),
+    ).rejects.toThrow(/Label limit reached/);
+  });
+});
+
+describe("Linear IssueTracker adapter", () => {
+  it("resolves transitive blockedBy in targeted mode, fetching each issue once even in diamonds, and preserves done precedence", async () => {
+    const server = createFakeLinearServer(
+      [
+        {
+          id: "ENG-1",
+          title: "Root done with stuck active label",
+          labels: ["ready-for-agent", "sandcastle:run", "sandcastle:in-progress", "sandcastle:done"],
+          state: "open",
+        },
+        {
+          id: "ENG-2",
+          title: "Mid left",
+          labels: ["ready-for-agent", "sandcastle:run"],
+          blockedBy: ["ENG-1"],
+        },
+        {
+          id: "ENG-3",
+          title: "Mid right",
+          labels: ["ready-for-agent", "sandcastle:run"],
+          blockedBy: ["ENG-1"],
+        },
+        {
+          id: "ENG-4",
+          title: "Target leaf",
+          labels: ["ready-for-agent", "sandcastle:run"],
+          blockedBy: ["ENG-2", "ENG-3"],
+        },
+        {
+          id: "ENG-99",
+          title: "Unrelated team issue",
+          labels: ["ready-for-agent", "sandcastle:run"],
+        },
+      ],
+      { apiKey: API_KEY, teamKey: "ENG" },
+    );
+
+    const vocab = resolveLabelVocabulary({
+      labelPrefix: "sandcastle",
+      labels: { implementing: "sandcastle:in-progress", awaitingHuman: "sandcastle:awaiting-human-test" },
+    });
+    const tracker = createReadOnlyLinearIssueTracker({
+      request: createLinearReadOnlyTransport(API_KEY, { fetchFn: server.fetchFn }),
+      defaultBranch: { name: "main", sha: MAIN_SHA },
+      doneLabel: "sandcastle:done",
+      policy: { ...DEFAULT_QUEUE_POLICY, ticketFilter: "leaf", labels: vocab },
+    });
+
+    const snapshot = await tracker.readQueueSnapshot({ targetTicketIds: ["ENG-4"] });
+    // ENG-99 must not be loaded in targeted mode; ENG-1 must be fetched only once despite diamond paths.
+    expect(snapshot.tickets.map((t) => t.id).sort()).toEqual(["ENG-1", "ENG-2", "ENG-3", "ENG-4"]);
+    const eng1Fetches = server.requests.filter((r) => r.operation === "GetIssue" && r.variables.id === "ENG-1");
+    expect(eng1Fetches).toHaveLength(1);
+    expect(server.mutations).toHaveLength(0);
+
+    // ENG-1 has sandcastle:done winning over stuck sandcastle:in-progress, so ENG-2 unblocks!
+    const preview = previewQueue(snapshot);
+    expect(preview.order.find((e) => e.id === "ENG-1")?.verdict).toMatchObject({ kind: "skip", code: "complete" });
+    expect(preview.next?.id).toBe("ENG-2");
+  });
+
+  it("supports optional lightweight stack mode where awaiting-human-test unblocks dependants onto the blocker branch", async () => {
+    const server = createFakeLinearServer(
+      [
+        {
+          id: "ENG-10",
+          title: "Base ticket",
+          labels: ["ready-for-agent", "sandcastle:run", "sandcastle:awaiting-human-test"],
+          branchName: "sandcastle/ENG-10",
+        },
+        {
+          id: "ENG-11",
+          title: "Stacked dependant",
+          labels: ["ready-for-agent", "sandcastle:run"],
+          blockedBy: ["ENG-10"],
+        },
+      ],
+      { apiKey: API_KEY, teamKey: "ENG" },
+    );
+
+    const vocab = resolveLabelVocabulary({
+      labelPrefix: "sandcastle",
+      labels: { awaitingHuman: "sandcastle:awaiting-human-test" },
+    });
+    const policy: QueuePolicy = {
+      ...DEFAULT_QUEUE_POLICY,
+      ticketFilter: "leaf",
+      stackMode: "branch",
+      branchPrefix: "sandcastle/",
+      labels: vocab,
+      lightweightStack: true,
+      approval: { checkName: "factory/independent-review", appSlug: null, required: false },
+    };
+
+    const tracker = createReadOnlyLinearIssueTracker({
+      teamKey: "ENG",
+      request: createLinearReadOnlyTransport(API_KEY, { fetchFn: server.fetchFn }),
+      defaultBranch: { name: "main", sha: MAIN_SHA },
+      policy,
+    });
+
+    const preview = previewQueue(await tracker.readQueueSnapshot());
+    expect(server.mutations).toHaveLength(0);
+    expect(preview.next?.id).toBe("ENG-11");
+    expect(preview.next?.action).toEqual({
+      kind: "start",
+      base: { branch: "sandcastle/ENG-10", sha: MAIN_SHA, stack: "sandcastle/ENG-10" },
+    });
+  });
+
+  it("uses internal UUID for mutations, preserves checkpoint/non-stage labels, refuses mutating done, and truncates long parent specs", async () => {
+    const longParentBody = "x".repeat(MAX_PARENT_DESCRIPTION_CHARS + 120);
+    const server = createFakeLinearServer(
+      [
+        { id: "ENG-1", title: "Huge Parent", description: longParentBody, subIssueCount: 2 },
+        {
+          id: "ENG-2",
+          uuid: "uuid-eng-2-real",
+          title: "Active Work",
+          parentId: "ENG-1",
+          labels: ["ready-for-agent", "sandcastle:run", "sandcastle:checkpoint", "backend"],
+        },
+        {
+          id: "ENG-3",
+          uuid: "uuid-eng-3-done",
+          title: "Completed Work",
+          labels: ["ready-for-agent", "sandcastle:run", "sandcastle:done"],
+        },
+      ],
+      { apiKey: API_KEY, teamKey: "ENG" },
+    );
+
+    const vocab = resolveLabelVocabulary({ labelPrefix: "sandcastle" });
+    const tracker = createLinearIssueTracker({
+      teamKey: "ENG",
+      request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
+      doneLabel: "sandcastle:done",
+      policy: { ...DEFAULT_QUEUE_POLICY, labels: vocab },
+    });
+
+    const parent = await tracker.readParentSpec("ENG-1");
+    expect(parent?.body.length).toBeLessThan(longParentBody.length);
+    expect(parent?.body).toContain(`[Parent description truncated at ${MAX_PARENT_DESCRIPTION_CHARS} characters.]`);
+
+    const transition = await tracker.setStage("ENG-2", "implementing");
+    expect(transition.changed).toBe(true);
+    expect(server.issuesById.get("ENG-2")?.labels.map((l) => l.name)).toEqual([
+      "ready-for-agent",
+      "sandcastle:run",
+      "sandcastle:checkpoint",
+      "backend",
+      "sandcastle:implementing",
+    ]);
+
+    // Verify UUID (not identifier) was sent to SetLabels mutation.
+    const setLabelsCall = server.mutations.find((m) => m.operation === "SetLabels");
+    expect(setLabelsCall?.variables.id).toBe("uuid-eng-2-real");
+
+    // Refuses to silently mutate a ticket marked done.
+    await expect(tracker.setStage("ENG-3", "implementing")).rejects.toThrow(/done/i);
+
+    // Handover uses UUID as issueId.
+    const handover = await tracker.postHandover("ENG-2", "Ready for human testing.");
+    expect(handover.ticketId).toBe("ENG-2");
+    expect(handover.commentId).toBeDefined();
+    const commentCall = server.mutations.find((m) => m.operation === "AddComment");
+    expect(commentCall?.variables.issueId).toBe("uuid-eng-2-real");
+  });
+});
