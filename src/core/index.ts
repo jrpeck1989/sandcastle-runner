@@ -36,3 +36,6 @@ export * from "./simulated-clients.ts";
 export * from "./preflight.ts";
 export * from "./live-preflight.ts";
 export * from "./preflight-scenarios.ts";
+export * from "./init-scaffold.ts";
+export * from "./workflow-audit.ts";
+export * from "./doctor.ts";

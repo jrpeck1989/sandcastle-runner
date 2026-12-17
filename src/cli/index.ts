@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 /**
  * CLI entrypoint for `sandcastle-runner`.
- * Supports `validate`, read-only `preview`, and `preflight` (simulated & live);
- * additional subcommands (`init`, `doctor`, `simulate`, `run`) plug into this
+ * Supports `init`, `doctor`, `validate`, read-only `preview`, and `preflight`
+ * (simulated & live); additional subcommands (`simulate`, `run`) plug into this
  * dispatcher in subsequent milestones.
  */
 import { pathToFileURL } from "node:url";
@@ -10,6 +10,8 @@ import { loadRunnerConfig } from "../adapters/config-loader.ts";
 import { runPreflightCommand, type PreflightRunnerBackend } from "../adapters/preflight-runner.ts";
 import type { RunMode } from "../core/claim-gate.ts";
 import type { ExecutionProfile } from "../core/live-preflight.ts";
+import { runDoctorCommand, type DoctorCliOptions } from "./doctor.ts";
+import { runInitCommand } from "./init.ts";
 import { runPreviewCommand, type PreviewCliOptions } from "./preview.ts";
 
 export interface CliResult {
@@ -18,12 +20,21 @@ export interface CliResult {
   readonly stderr: string;
 }
 
-export type CliRunOptions = PreviewCliOptions;
+export type CliRunOptions = PreviewCliOptions & DoctorCliOptions;
 
 const USAGE = [
   "sandcastle-runner — reusable multi-harness delivery platform",
   "",
   "Usage:",
+  "  sandcastle-runner init [--tracker <github-issues|linear|local-markdown>] [--team-key <key>]",
+  "                         [--implement-harness <harness>] [--review-harness <harness>]",
+  "                         [--check-command <cmd>] [--runtime <docker|podman>] [--image <ref>]",
+  "                         [--config <path>] [--workflow-path <path> | --no-workflow]",
+  "                         [--runner-repo <owner/name>] [--runner-ref <40-hex-sha>]",
+  "                         [--dockerfile] [--dockerfile-path <path>] [--base-image <ref>]",
+  "                         [--force] [--json]",
+  "  sandcastle-runner doctor [--config <path>] [--repo <owner/name>] [--profile <ci|local>]",
+  "                           [--offline] [--strict] [--json]",
   "  sandcastle-runner validate [--config <path>]",
   "  sandcastle-runner preview [--config <path>] [--repo <owner/name>] [--issue <id>] [--json]",
   "                            [--ticket-filter <leaf|child-only>] [--stack-mode <none|branch|github-native>]",
@@ -49,6 +60,14 @@ export const runCli = async (
   const command = args[0];
   if (command === undefined || command === "--help" || command === "-h" || command === "help") {
     return { exitCode: 0, stdout: `${USAGE}\n`, stderr: "" };
+  }
+
+  if (command === "init") {
+    return runInitCommand(args.slice(1), { cwd });
+  }
+
+  if (command === "doctor") {
+    return runDoctorCommand(args.slice(1), { cwd, env });
   }
 
   if (command === "validate") {
@@ -119,6 +138,12 @@ export const runCli = async (
 
 export const runCliAsync = async (args: readonly string[], options: CliRunOptions = {}): Promise<CliResult> => {
   const command = args[0];
+  if (command === "init") {
+    return runInitCommand(args.slice(1), options);
+  }
+  if (command === "doctor") {
+    return runDoctorCommand(args.slice(1), options);
+  }
   if (command === "preview") {
     return runPreviewCommand(args.slice(1), options);
   }
