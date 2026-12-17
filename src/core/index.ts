@@ -2,3 +2,8 @@ export * from "./primitives.ts";
 export * from "./pinned-skills.ts";
 export * from "./harness-registry.ts";
 export * from "./config-schema.ts";
+export * from "./dependency-graph.ts";
+export * from "./ticket-constraints.ts";
+export * from "./pull-evidence.ts";
+export * from "./issue-tracker.ts";
+export * from "./queue-preview.ts";
