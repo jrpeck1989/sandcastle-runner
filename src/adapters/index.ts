@@ -5,4 +5,5 @@ export * from "./github-issues-tracker.ts";
 export * from "./claude-code.ts";
 export * from "./codex.ts";
 export * from "./antigravity.ts";
+export * from "./opencode.ts";
 export * from "./harness-adapters.ts";
