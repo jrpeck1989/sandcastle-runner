@@ -47,9 +47,14 @@ const readLabelOverride = (labels: Readonly<Record<string, string>> | undefined,
   return undefined;
 };
 
+const normalizeLabelPrefix = (raw: string | undefined): string => {
+  const cleaned = raw?.trim().replace(/:+$/, "") ?? "";
+  return cleaned === "" ? DEFAULT_LABEL_PREFIX : cleaned;
+};
+
 /** Resolves a complete label vocabulary from optional `tracker.labelPrefix` and `tracker.labels` overrides. */
 export const resolveLabelVocabulary = (config?: Pick<TrackerConfig, "labelPrefix" | "labels">): LabelVocabulary => {
-  const prefix = config?.labelPrefix?.trim() || DEFAULT_LABEL_PREFIX;
+  const prefix = normalizeLabelPrefix(config?.labelPrefix);
   const overrides = config?.labels;
   const notReadyRaw = readLabelOverride(overrides, "notReady", "not-ready");
   const notReady =
@@ -71,6 +76,12 @@ export const resolveLabelVocabulary = (config?: Pick<TrackerConfig, "labelPrefix
     readyForHuman: readLabelOverride(overrides, "readyForHuman", "ready-for-human") ?? "ready-for-human",
     notReady,
   };
+};
+
+/** Resolves the completion/done label name (used by label-driven trackers such as Linear). */
+export const resolveDoneLabel = (config?: Pick<TrackerConfig, "labelPrefix" | "labels">): string => {
+  const prefix = normalizeLabelPrefix(config?.labelPrefix);
+  return readLabelOverride(config?.labels, "done") ?? `${prefix}:done`;
 };
 
 export const stageLabelFor = (stage: TicketStage, vocabulary: LabelVocabulary): string => {
@@ -199,6 +210,8 @@ export interface TrackedTicket extends GraphTicket {
   readonly blocking: DependencyList;
   /** Optional branch name associated with this ticket (useful for lightweight non-PR trackers). */
   readonly branchName?: string | null;
+  /** Optional head commit SHA for `branchName` when known by a lightweight tracker. */
+  readonly branchSha?: string | null;
   readonly url?: string | null;
 }
 
@@ -218,6 +231,14 @@ export interface QueuePolicy {
   readonly branchPrefix: string;
   readonly labels: LabelVocabulary;
   readonly approval: ApprovalConfig;
+  /**
+   * Optional lightweight branch stacking mode for trackers without GitHub PR evidence.
+   * When true and `stackMode === "branch"`, an open blocker carrying an unblock label
+   * (defaulting to `labels.awaitingHuman`) unblocks dependants onto its branch.
+   */
+  readonly lightweightStack?: boolean;
+  /** Labels that unblock dependants in lightweight stack mode. Defaults to `[labels.awaitingHuman]`. */
+  readonly lightweightUnblockLabels?: readonly string[];
 }
 
 export const DEFAULT_QUEUE_POLICY: QueuePolicy = {
@@ -238,6 +259,8 @@ export interface QueuePolicyOverrides {
   readonly branchPrefix?: string;
   readonly labels?: LabelVocabulary;
   readonly approval?: Partial<ApprovalConfig>;
+  readonly lightweightStack?: boolean;
+  readonly lightweightUnblockLabels?: readonly string[];
 }
 
 /** Builds a `QueuePolicy` from validated runner configuration plus optional runtime overrides. */
@@ -251,6 +274,7 @@ export const queuePolicyFromConfig = (
     appSlug: overrides.approval?.appSlug ?? null,
     required: overrides.approval?.required ?? true,
   };
+  const lightweightStack = overrides.lightweightStack ?? config.tracker.lightweightStack;
   return {
     ticketFilter: overrides.ticketFilter ?? config.tracker.ticketFilter,
     stackMode: overrides.stackMode ?? config.stack.mode,
@@ -259,6 +283,10 @@ export const queuePolicyFromConfig = (
     branchPrefix: overrides.branchPrefix ?? DEFAULT_BRANCH_PREFIX,
     labels: overrides.labels ?? baseLabels,
     approval,
+    ...(lightweightStack !== undefined ? { lightweightStack } : {}),
+    ...(overrides.lightweightUnblockLabels !== undefined
+      ? { lightweightUnblockLabels: overrides.lightweightUnblockLabels }
+      : {}),
   };
 };
 

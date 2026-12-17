@@ -35,6 +35,7 @@ import {
 import { shortSha } from "./primitives.ts";
 import {
   assessPullReadiness,
+  branchForTicket,
   buildStacks,
   changeRequests,
   ticketIdOfBranch,
@@ -217,6 +218,7 @@ const indexPulls = (
   const factoryOpen: PullRequestRecord[] = [];
   const conflictingTickets = new Set<TicketId>();
   const normalizedScope = scope.toLowerCase();
+  const isRepoSlugScope = /^[a-z0-9-]+\/[a-z0-9._-]+$/.test(normalizedScope);
 
   for (const pr of [...all.values()].sort((a, b) => a.number - b.number)) {
     const ticketId = ticketIdOfBranch(pr.headRef, branchPrefix);
@@ -227,7 +229,7 @@ const indexPulls = (
       }
       continue;
     }
-    if (pr.headRepo === null && normalizedScope.includes("/")) {
+    if (pr.headRepo === null && isRepoSlugScope) {
       if (pr.state === "open") {
         notes.push(`PR #${pr.number} uses the runner branch name ${pr.headRef} from an unknown repository and is ignored.`);
       }
@@ -264,6 +266,80 @@ interface EvaluationContext {
 const stageSummary = (ticket: TrackedTicket, vocab: LabelVocabulary): string => {
   const stages = stageLabelList(ticket, vocab);
   return stages.length === 0 ? "no stage label" : stages.join(", ");
+};
+
+const lightweightUnblockLabelsOf = (policy: QueuePolicy): readonly string[] =>
+  policy.lightweightUnblockLabels !== undefined && policy.lightweightUnblockLabels.length > 0
+    ? policy.lightweightUnblockLabels
+    : [policy.labels.awaitingHuman];
+
+const isLightweightUnblockReady = (ticket: TrackedTicket, ctx: EvaluationContext): boolean => {
+  if (ctx.policy.stackMode !== "branch" || ctx.policy.lightweightStack !== true) return false;
+  if (ticket.state !== "open" || ctx.conflicting.has(ticket.id)) return false;
+  const vocab = ctx.policy.labels;
+  const stages = stagesOfLabels(ticket.labels, vocab);
+  if (stages.length > 1) return false;
+  if (stages.some((stage) => stage === "blocked" || ACTIVE_TICKET_STAGES.includes(stage))) return false;
+  const unblockLabels = lightweightUnblockLabelsOf(ctx.policy);
+  return unblockLabels.some((label) => hasLabel(ticket, label));
+};
+
+const lightweightBranchOf = (ticket: TrackedTicket, policy: QueuePolicy): string =>
+  ticket.branchName !== undefined && ticket.branchName !== null && ticket.branchName.trim() !== ""
+    ? ticket.branchName.trim()
+    : branchForTicket(ticket.id, policy.branchPrefix);
+
+const lightweightAncestorsOf = (
+  ticket: TrackedTicket,
+  ctx: EvaluationContext,
+  seen: Set<TicketId> = new Set(),
+): { readonly linear: boolean; readonly chain: readonly TrackedTicket[] } => {
+  if (seen.has(ticket.id)) return { linear: false, chain: [] };
+  const nextSeen = new Set(seen);
+  nextSeen.add(ticket.id);
+  const openBlockers =
+    ticket.blockedBy.status === "loaded"
+      ? ticket.blockedBy.items.filter((b) => b.externalScope === null && b.state === "open")
+      : [];
+  if (openBlockers.length === 0) return { linear: true, chain: [ticket] };
+
+  const ancestorChains: (readonly TrackedTicket[])[] = [];
+  for (const blocker of openBlockers) {
+    const other = ctx.byId.get(blocker.id);
+    if (other === undefined || !isLightweightUnblockReady(other, ctx)) {
+      return { linear: false, chain: [] };
+    }
+    const sub = lightweightAncestorsOf(other, ctx, nextSeen);
+    if (!sub.linear) return { linear: false, chain: [] };
+    ancestorChains.push(sub.chain);
+  }
+  // All open blockers must lie on a single linear chain (the longest chain must contain all others).
+  const longest = [...ancestorChains].sort((a, b) => b.length - a.length)[0] ?? [];
+  const longestIds = new Set(longest.map((item) => item.id));
+  for (const chain of ancestorChains) {
+    if (chain.some((item) => !longestIds.has(item.id))) {
+      return { linear: false, chain: [] };
+    }
+  }
+  return { linear: true, chain: [...longest, ticket] };
+};
+
+const countLightweightStacks = (ctx: EvaluationContext): number => {
+  if (ctx.policy.stackMode !== "branch" || ctx.policy.lightweightStack !== true) return 0;
+  let roots = 0;
+  for (const ticket of ctx.byId.values()) {
+    if (!isLightweightUnblockReady(ticket, ctx)) continue;
+    if ((ctx.pulls?.openByTicket.get(ticket.id)?.length ?? 0) > 0) continue;
+    const hasOpenLightweightBlocker =
+      ticket.blockedBy.status === "loaded" &&
+      ticket.blockedBy.items.some((b) => {
+        if (b.externalScope !== null || b.state !== "open") return false;
+        const other = ctx.byId.get(b.id);
+        return other !== undefined && isLightweightUnblockReady(other, ctx);
+      });
+    if (!hasOpenLightweightBlocker) roots += 1;
+  }
+  return roots;
 };
 
 interface LayerProblem {
@@ -321,7 +397,12 @@ const evaluateAwaiting = (ticket: TrackedTicket, ctx: EvaluationContext): Ticket
     return skip("evidence-missing", "its runner PR changed while the preview read it; rerun the preview");
   }
   const prs = ctx.pulls.openByTicket.get(ticket.id) ?? [];
-  if (prs.length === 0) return skip("evidence-missing", `labelled ${vocab.awaitingHuman} but has no open runner PR`);
+  if (prs.length === 0) {
+    if (ctx.policy.lightweightStack === true) {
+      return skip("awaiting-human", `${lightweightBranchOf(ticket, ctx.policy)} awaits human testing/review`);
+    }
+    return skip("evidence-missing", `labelled ${vocab.awaitingHuman} but has no open runner PR`);
+  }
   if (prs.length > 1) {
     return skip("evidence-missing", `has ${prs.length} open runner PRs (${prs.map((p) => `#${p.number}`).join(", ")})`);
   }
@@ -429,6 +510,7 @@ const chooseBase = (ticket: TrackedTicket, ctx: EvaluationContext): TicketVerdic
 
   const waits: string[] = [];
   const prerequisitePulls: PullRequestRecord[] = [];
+  const lightweightBlockers: TrackedTicket[] = [];
   let evidenceMissing = false;
 
   for (const blocker of openBlockers) {
@@ -449,6 +531,18 @@ const chooseBase = (ticket: TrackedTicket, ctx: EvaluationContext): TicketVerdic
     if (other === undefined) {
       waits.push(`${label} was not in the tracker listing`);
       evidenceMissing = true;
+      continue;
+    }
+    if (
+      ctx.policy.lightweightStack === true &&
+      ctx.policy.stackMode === "branch" &&
+      (ctx.pulls?.openByTicket.get(blocker.id)?.length ?? 0) === 0
+    ) {
+      if (isLightweightUnblockReady(other, ctx)) {
+        lightweightBlockers.push(other);
+        continue;
+      }
+      waits.push(`${label} is not ready to stack on (${stageSummary(other, vocab)})`);
       continue;
     }
     if (hasLabel(other, vocab.readyForHuman) || !hasLabel(other, vocab.readyForAgent) || !hasLabel(other, vocab.run)) {
@@ -481,6 +575,45 @@ const chooseBase = (ticket: TrackedTicket, ctx: EvaluationContext): TicketVerdic
   }
 
   if (waits.length > 0) return skip(evidenceMissing ? "evidence-missing" : "waiting", waits.join("; "));
+  if (prerequisitePulls.length > 0 && lightweightBlockers.length > 0) {
+    return skip("waiting", "prerequisites mix PR-backed and lightweight branch blockers; wait for a merge");
+  }
+  if (lightweightBlockers.length > 0) {
+    const chains = lightweightBlockers.map((blocker) => lightweightAncestorsOf(blocker, ctx));
+    if (chains.some((entry) => !entry.linear)) {
+      return skip("waiting", "lightweight stack prerequisites are not on a single ready linear chain");
+    }
+    const longest = [...chains].sort((a, b) => b.chain.length - a.chain.length)[0]?.chain ?? [];
+    const longestIds = new Set(longest.map((item) => item.id));
+    if (chains.some((entry) => entry.chain.some((item) => !longestIds.has(item.id)))) {
+      const names = lightweightBlockers.map((b) => b.displayId).join(", ");
+      return skip("waiting", `prerequisites are not on one linear path (${names}); wait for a merge`);
+    }
+    if (longest.length >= ctx.policy.maxPullsPerStack) {
+      return skip(
+        "limit",
+        `lightweight stack already has ${longest.length} of ${ctx.policy.maxPullsPerStack} unmerged layers`,
+      );
+    }
+    const tip = longest.at(-1);
+    const root = longest[0];
+    if (tip === undefined || root === undefined) {
+      return skip("evidence-missing", "lightweight prerequisite branch could not be resolved");
+    }
+    if (ctx.defaultBranch.status === "missing") {
+      return skip("evidence-missing", `the default branch could not be read: ${ctx.defaultBranch.reason}`);
+    }
+    const tipBranch = lightweightBranchOf(tip, ctx.policy);
+    const rootBranch = lightweightBranchOf(root, ctx.policy);
+    const tipSha =
+      tip.branchSha !== undefined && tip.branchSha !== null && tip.branchSha.trim() !== ""
+        ? tip.branchSha.trim()
+        : ctx.defaultBranch.value.sha;
+    return {
+      kind: "eligible",
+      action: { kind: "start", base: { branch: tipBranch, sha: tipSha, stack: rootBranch } },
+    };
+  }
   if (ctx.pulls === null || ctx.stacks === null) {
     return skip("evidence-missing", `pull requests could not be read: ${ctx.pullsMissing ?? "unknown"}`);
   }
@@ -489,7 +622,7 @@ const chooseBase = (ticket: TrackedTicket, ctx: EvaluationContext): TicketVerdic
     if (ctx.defaultBranch.status === "missing") {
       return skip("evidence-missing", `the default branch could not be read: ${ctx.defaultBranch.reason}`);
     }
-    const count = ctx.stacks.stacks.length;
+    const count = ctx.stacks.stacks.length + countLightweightStacks(ctx);
     if (count >= ctx.policy.maxStacks) {
       return skip("limit", `${count} of ${ctx.policy.maxStacks} stacks are open; a new stack waits for a human merge`);
     }
@@ -717,7 +850,12 @@ export const previewQueue = (snapshot: QueueSnapshot): QueuePreview => {
   if (policy.stackMode === "github-native" && snapshot.stacks.status === "missing") {
     evidenceGaps.push(`Native stacks: ${snapshot.stacks.reason}. Stack extensions wait.`);
   }
-  if (policy.stackMode !== "none" && policy.approval.required !== false && policy.approval.appSlug === null) {
+  if (
+    policy.stackMode !== "none" &&
+    policy.lightweightStack !== true &&
+    policy.approval.required !== false &&
+    policy.approval.appSlug === null
+  ) {
     evidenceGaps.push(
       "Independent approvals: no review App is configured (--review-app / SANDCASTLE_REVIEW_APP), so no PR counts as approved and stacked work waits. New stacks from the default branch can still start.",
     );
@@ -748,7 +886,7 @@ export const previewQueue = (snapshot: QueueSnapshot): QueuePreview => {
           `${ticket.displayId} is open but its PR ${merged.map((p) => `#${p.number}`).join(", ")} merged; verify the merge reached the default branch and close it.`,
         );
       }
-      if (ticket.state === "open" && hasLabel(ticket, vocab.awaitingHuman) && open.length === 0) {
+      if (ticket.state === "open" && hasLabel(ticket, vocab.awaitingHuman) && open.length === 0 && policy.lightweightStack !== true) {
         reconciliation.push(`${ticket.displayId} is labelled ${vocab.awaitingHuman} but has no open runner PR.`);
       }
     }

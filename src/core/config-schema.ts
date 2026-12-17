@@ -102,6 +102,7 @@ export interface TrackerConfig {
   readonly directory?: string;
   readonly labelPrefix?: string;
   readonly labels?: Readonly<Record<string, string>>;
+  readonly lightweightStack?: boolean;
 }
 
 export type NotifierTarget =
@@ -1065,6 +1066,18 @@ const parseTracker = (raw: unknown, issues: ConfigIssue[]): TrackerConfig => {
       }
     }
   }
+  let lightweightStack: boolean | undefined;
+  if (raw.lightweightStack !== undefined) {
+    if (typeof raw.lightweightStack !== "boolean") {
+      issues.push({
+        code: "CONFIG_INVALID_TYPE",
+        path: "tracker.lightweightStack",
+        message: "tracker.lightweightStack must be a boolean.",
+      });
+    } else {
+      lightweightStack = raw.lightweightStack;
+    }
+  }
   return {
     type,
     ticketFilter,
@@ -1072,6 +1085,7 @@ const parseTracker = (raw: unknown, issues: ConfigIssue[]): TrackerConfig => {
     ...(directory !== undefined ? { directory } : {}),
     ...(labelPrefix !== undefined ? { labelPrefix } : {}),
     ...(labels !== undefined ? { labels } : {}),
+    ...(lightweightStack !== undefined ? { lightweightStack } : {}),
   };
 };
 
