@@ -8,6 +8,13 @@
  * path is verified), swapped Claude key/token prefixes, GitHub credentials,
  * and foreign provider/secret variables are all refused before any execution.
  */
+import { allProviderCredentialNames } from "./credential-guard.ts";
+import {
+  checkSandboxEnvFile,
+  GITHUB_APP_KEYS,
+  HOST_ONLY_KEYS,
+  isGitHubCredentialName,
+} from "./env-guard.ts";
 import {
   getDefaultRegistry,
   type CredentialMode,
@@ -15,34 +22,17 @@ import {
   type HarnessId,
   type HarnessRegistry,
 } from "./harness-registry.ts";
+import { SECRET_NAME, SECRET_NAME_ERE } from "./secret-names.ts";
 
-/** Environment variable names that look like they hold a secret. */
-export const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PAT\b|PAT_|PRIVATE/i;
-
-/** Equivalent POSIX ERE pattern for container-side isolation probes. */
-export const SECRET_NAME_ERE = "KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PAT$|PAT_|PRIVATE";
-
-/** Host-only CI / forge credentials that must never enter a model container. */
-export const HOST_ONLY_KEYS: readonly string[] = [
-  "GH_TOKEN",
-  "GITHUB_TOKEN",
-  "GH_ENTERPRISE_TOKEN",
-  "GITHUB_ENTERPRISE_TOKEN",
-  "ACTIONS_RUNTIME_TOKEN",
-  "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
-];
-
-/** GitHub App credentials that must remain exclusively on the trusted host. */
-export const GITHUB_APP_KEYS: readonly string[] = [
-  "SANDCASTLE_APP_CLIENT_ID",
-  "SANDCASTLE_APP_PRIVATE_KEY",
-  "SANDCASTLE_REVIEW_APP_CLIENT_ID",
-  "SANDCASTLE_REVIEW_APP_PRIVATE_KEY",
-  "FACTORY_APP_CLIENT_ID",
-  "FACTORY_APP_PRIVATE_KEY",
-  "FACTORY_REVIEW_APP_CLIENT_ID",
-  "FACTORY_REVIEW_APP_PRIVATE_KEY",
-];
+export {
+  allProviderCredentialNames,
+  checkSandboxEnvFile,
+  GITHUB_APP_KEYS,
+  HOST_ONLY_KEYS,
+  isGitHubCredentialName,
+  SECRET_NAME,
+  SECRET_NAME_ERE,
+};
 
 /** Known provider credential environment variable names across supported harnesses. */
 export const KNOWN_PROVIDER_CONTAINER_KEYS: readonly string[] = [
@@ -55,10 +45,6 @@ export const KNOWN_PROVIDER_CONTAINER_KEYS: readonly string[] = [
   "GOOGLE_API_KEY",
   "OPENROUTER_API_KEY",
 ];
-
-/** True when an environment variable name is a GitHub or CI-token credential. */
-export const isGitHubCredentialName = (name: string): boolean =>
-  HOST_ONLY_KEYS.includes(name) || GITHUB_APP_KEYS.includes(name) || /^(GH|GITHUB)_/i.test(name);
 
 const hasValue = (value: string | undefined): value is string => value !== undefined && value.trim() !== "";
 
@@ -82,18 +68,6 @@ export const containerVarsForHarness = (harness: HarnessDefinition): readonly st
     const slot = harness.credentials[mode];
     return slot === undefined ? [] : [slot.containerEnvVar];
   });
-
-/** All container and host credential variable names across a registry. */
-export const allProviderCredentialNames = (registry: HarnessRegistry = getDefaultRegistry()): readonly string[] => {
-  const names = new Set<string>(KNOWN_PROVIDER_CONTAINER_KEYS);
-  for (const harness of Object.values(registry.harnesses)) {
-    for (const slot of Object.values(harness.credentials)) {
-      names.add(slot.containerEnvVar);
-      names.add(slot.hostEnvVar);
-    }
-  }
-  return [...names];
-};
 
 export type HostCredentialResolution =
   | { readonly ok: true; readonly credentialMode: CredentialMode; readonly env: Readonly<Record<string, string>> }
@@ -264,36 +238,5 @@ export const validateContainerEnv = (
     }
   }
 
-  return problems;
-};
-
-const listedEnvKeys = (content: string): string[] =>
-  content
-    .split("\n")
-    .map((line) => line.trim())
-    .filter((line) => line !== "" && !line.startsWith("#") && line.includes("="))
-    .map((line) => line.slice(0, line.indexOf("=")).trim())
-    .map((key) => key.replace(/^export\s+/, ""));
-
-/**
- * Inspects `.sandcastle/.env` content to ensure no GitHub, provider, or
- * secret-like key names are listed (even with blank values).
- */
-export const checkSandboxEnvFile = (
-  content: string | undefined,
-  registry: HarnessRegistry = getDefaultRegistry(),
-): string[] => {
-  if (content === undefined) return [];
-  const providerVars = allProviderCredentialNames(registry);
-  const problems: string[] = [];
-  for (const key of listedEnvKeys(content)) {
-    if (isGitHubCredentialName(key)) {
-      problems.push(`${key} must not be listed in .sandcastle/.env: it would be forwarded into the sandbox.`);
-    } else if (providerVars.includes(key)) {
-      problems.push(`${key} must not be listed in .sandcastle/.env: provider credentials are injected per role.`);
-    } else if (SECRET_NAME.test(key)) {
-      problems.push(`${key} looks like a secret and must not be listed in .sandcastle/.env.`);
-    }
-  }
   return problems;
 };
