@@ -13,3 +13,14 @@ export * from "./claude-code.ts";
 export * from "./codex.ts";
 export * from "./antigravity.ts";
 export * from "./harness-adapters.ts";
+export * from "./container-runtime.ts";
+export {
+  createSandcastleSandboxRunner,
+  toSandcastleAgentProvider as sandboxSpecToSandcastleAgentProvider,
+  toSandcastleProviderOptions,
+  type SandcastleHandleLike,
+  type SandcastleSandboxDeps,
+  type SandcastleSandboxRunnerOptions,
+} from "./sandcastle-sandbox.ts";
+export * from "./preflight-probes.ts";
+export * from "./preflight-runner.ts";

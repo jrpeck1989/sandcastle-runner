@@ -4,11 +4,12 @@ import { runProcess } from "../src/adapters/process-run.ts";
 const cwd = new URL(".", import.meta.url).pathname;
 
 /**
- * Starts `sleep 6` in its own session (like `setsid`) inheriting stdout/stderr,
- * prints its PID, and runs `then`.
+ * Starts `sleep 30` in its own POSIX session (`detached: true`) with inherited
+ * stdio pipes and prints its PID so tests can deterministically verify whether
+ * `runProcess` settled via the grace-period path while the pipe holder is still alive.
  */
 const escapee = (then: string): string =>
-  `'${process.execPath}' -e 'const c = require("node:child_process").spawn("sleep", ["6"], { detached: true, stdio: "inherit" }); console.log(c.pid); c.unref(); ${then}'`;
+  `'${process.execPath}' -e 'const c = require("node:child_process").spawn("sleep", ["30"], { detached: true, stdio: "inherit" }); console.log(c.pid); c.unref(); ${then}'`;
 
 const alive = (pid: number): boolean => {
   try {
@@ -24,26 +25,27 @@ const stop = (pid: string | undefined): void => {
   try {
     process.kill(Number(pid), "SIGKILL");
   } catch {
-    // Already gone.
+    // Already exited.
   }
 };
 
-describe("runProcess", () => {
-  it("settles via the grace timer when a detached descendant keeps pipes open past timeout", async () => {
+describe("running a local process", () => {
+  it("deterministically proves the grace-period kill path when a detached child holds stdout open past timeoutMs", async () => {
     const result = await runProcess({
       cwd,
-      command: `echo started; ${escapee("setTimeout(() => {}, 6000);")}`,
-      timeoutMs: 300,
-      killGraceMs: 250,
+      command: `echo started; ${escapee("setTimeout(() => {}, 30000);")}`,
+      timeoutMs: 250,
+      killGraceMs: 150,
     });
     const escapeePid = result.lines[1];
     try {
       expect(result).toMatchObject({
         timedOut: true,
+        settlement: "grace",
         settledByGrace: true,
         lines: ["started", expect.stringMatching(/^\d+$/) as string],
       });
-      // Proves the grace path settled while the detached descendant was still alive holding the pipes.
+      // Proves runProcess genuinely settled via grace timer while the detached descendant was still alive holding the pipes.
       expect(escapeePid).toBeDefined();
       expect(alive(Number(escapeePid))).toBe(true);
     } finally {
@@ -51,14 +53,20 @@ describe("runProcess", () => {
     }
   });
 
-  it("reports the real exit code via the grace timer when a detached descendant holds pipes after normal exit", async () => {
-    const result = await runProcess({ cwd, command: `${escapee("")}; exit 3`, timeoutMs: 20_000, killGraceMs: 200 });
+  it("deterministically proves grace settlement with real exit code when a detached child holds stdout after normal exit", async () => {
+    const result = await runProcess({
+      cwd,
+      command: `${escapee("")}; exit 3`,
+      timeoutMs: 20_000,
+      killGraceMs: 150,
+    });
     const escapeePid = result.lines[0];
     try {
       expect(result).toEqual({
         lines: [expect.stringMatching(/^\d+$/) as string],
         exitCode: 3,
         timedOut: false,
+        settlement: "grace",
         settledByGrace: true,
       });
       expect(escapeePid).toBeDefined();
@@ -68,9 +76,9 @@ describe("runProcess", () => {
     }
   });
 
-  it("stops ordinary background children when the command exits normally without needing the grace path", async () => {
+  it("kills ordinary background children in the process group and settles via normal pipe close", async () => {
     const result = await runProcess({ cwd, command: "sleep 30 & echo $!", timeoutMs: 20_000 });
-    expect(result).toMatchObject({ exitCode: 0, timedOut: false, settledByGrace: false });
+    expect(result).toMatchObject({ exitCode: 0, timedOut: false, settlement: "close", settledByGrace: false });
     const pid = Number(result.lines[0]);
     try {
       await expect.poll(() => alive(pid), { timeout: 1_500, interval: 20 }).toBe(false);
@@ -79,39 +87,47 @@ describe("runProcess", () => {
     }
   });
 
-  it("waits for pipes to close normally when killing the process group terminates all children", async () => {
-    const result = await runProcess({ cwd, command: "(sleep 5; echo late) & wait", timeoutMs: 250 });
-    expect(result).toMatchObject({ timedOut: true, settledByGrace: false, lines: [] });
+  it("kills process-group sleepers on timeout and settles via close when every holder dies", async () => {
+    const result = await runProcess({ cwd, command: "(sleep 10; echo late) & wait", timeoutMs: 200, killGraceMs: 1_500 });
+    expect(result).toMatchObject({ timedOut: true, settlement: "close", settledByGrace: false, lines: [] });
   });
 
-  it("survives a command that exits without reading stdin", async () => {
+  it("survives a command that exits immediately without reading large stdin", async () => {
     const results = await Promise.all(
       Array.from({ length: 10 }, () =>
         runProcess({ cwd, command: "echo done", stdin: "x".repeat(1_000_000), timeoutMs: 20_000 }),
       ),
     );
     for (const result of results) {
-      expect(result).toEqual({ lines: ["done"], exitCode: 0, timedOut: false, settledByGrace: false });
+      expect(result).toEqual({
+        lines: ["done"],
+        exitCode: 0,
+        timedOut: false,
+        settlement: "close",
+        settledByGrace: false,
+      });
     }
   });
 
-  it("exposes only PATH, a throwaway HOME, and explicitly passed variables", async () => {
-    process.env.RUNNER_ORCHESTRATOR_ONLY = "orchestrator-secret";
+  it("clears host environment and provides only PATH, throwaway HOME, and explicit env", async () => {
+    process.env.SANDCASTLE_ORCHESTRATOR_ONLY = "orchestrator-secret";
     try {
       const result = await runProcess({ cwd, command: "env", env: { HANDED: "yes" }, timeoutMs: 20_000 });
       const names = result.lines.map((line) => line.split("=")[0]);
       expect(names).toEqual(expect.arrayContaining(["PATH", "HOME", "HANDED"]));
-      expect(names).not.toContain("RUNNER_ORCHESTRATOR_ONLY");
+      expect(names).not.toContain("SANDCASTLE_ORCHESTRATOR_ONLY");
     } finally {
-      delete process.env.RUNNER_ORCHESTRATOR_ONLY;
+      delete process.env.SANDCASTLE_ORCHESTRATOR_ONLY;
     }
   });
 
-  it("reports a command that could not start", async () => {
+  it("reports spawn errors with settlement error", async () => {
     const result = await runProcess({ cwd: "/no/such/directory/here", command: "true", timeoutMs: 5_000 });
     expect(result).toMatchObject({
       exitCode: undefined,
       timedOut: false,
+      settlement: "error",
+      settledByGrace: false,
       error: expect.stringContaining("ENOENT") as string,
     });
   });

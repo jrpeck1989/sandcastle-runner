@@ -1,7 +1,8 @@
 /**
- * The environment the orchestrator's git commands run with: a short POSIX
- * allow-list of host variables git needs, and nothing else. Credentials or
- * tokens held by the orchestrator never reach git unless passed explicitly.
+ * The environment orchestrator git commands run with: a strict allow-list of
+ * POSIX host variables git needs, and nothing else. Credentials held by the
+ * orchestrator never reach git or any subprocess git spawns unless passed
+ * explicitly.
  */
 
 /** Host variables git may see: program lookup, home/user, temp dir, locale, proxy, and SSH agent. */

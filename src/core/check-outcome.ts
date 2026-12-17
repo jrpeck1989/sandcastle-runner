@@ -7,17 +7,9 @@
  * reported as a distinct `tampered` outcome rather than a generic failure.
  */
 
-/** Captured result of running one command (in a container or local process). */
-export interface ProcessResult {
-  /** Non-blank lines from standard output and standard error, in arrival order. */
-  readonly lines: readonly string[];
-  readonly exitCode: number | undefined;
-  readonly timedOut: boolean;
-  /** Set when the process could not be started. */
-  readonly error?: string;
-  /** True when the process settled via the pipe-drain grace timer (e.g. a detached descendant held stdout/stderr open). */
-  readonly settledByGrace?: boolean;
-}
+import type { ProcessResult, ProcessSettlement } from "./process-result.ts";
+
+export type { ProcessResult, ProcessSettlement };
 
 export type CheckOutcome =
   | { readonly status: "passed" }

@@ -1,11 +1,15 @@
 #!/usr/bin/env node
 /**
  * CLI entrypoint for `sandcastle-runner`.
- * Supports `validate` and read-only `preview`; additional subcommands
- * (`init`, `doctor`, `simulate`, `preflight`, `run`) plug into this dispatcher.
+ * Supports `validate`, read-only `preview`, and `preflight` (simulated & live);
+ * additional subcommands (`init`, `doctor`, `simulate`, `run`) plug into this
+ * dispatcher in subsequent milestones.
  */
 import { pathToFileURL } from "node:url";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
+import { runPreflightCommand, type PreflightRunnerBackend } from "../adapters/preflight-runner.ts";
+import type { RunMode } from "../core/claim-gate.ts";
+import type { ExecutionProfile } from "../core/live-preflight.ts";
 import { runPreviewCommand, type PreviewCliOptions } from "./preview.ts";
 
 export interface CliResult {
@@ -25,17 +29,30 @@ const USAGE = [
   "                            [--ticket-filter <leaf|child-only>] [--stack-mode <none|branch|github-native>]",
   "                            [--max-stacks <n>] [--max-pulls-per-stack <n>]",
   "                            [--review-app <slug>] [--review-check <name>]",
+  "  sandcastle-runner preflight [--mode simulated|live] [--scenario <name>] [--check live|missing-access|unavailable-model]",
+  "                              [--runner process|docker|podman] [--profile ci|local] [--config <path>]",
+  "                              [--confirm <text>] [--require-verified-models] [--json]",
   "  sandcastle-runner --help",
 ].join("\n");
 
-export const runCli = (args: readonly string[], cwd: string = process.cwd()): CliResult => {
+const flagValue = (args: readonly string[], flag: string): string | undefined => {
+  const index = args.indexOf(flag);
+  if (index < 0) return undefined;
+  return args[index + 1];
+};
+
+export const runCli = async (
+  args: readonly string[],
+  cwd: string = process.cwd(),
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): Promise<CliResult> => {
   const command = args[0];
   if (command === undefined || command === "--help" || command === "-h" || command === "help") {
     return { exitCode: 0, stdout: `${USAGE}\n`, stderr: "" };
   }
+
   if (command === "validate") {
-    const configFlagIndex = args.indexOf("--config");
-    const configPath = configFlagIndex >= 0 ? args[configFlagIndex + 1] : undefined;
+    const configPath = flagValue(args, "--config");
     const loaded = loadRunnerConfig({
       rootDir: cwd,
       ...(configPath !== undefined ? { configPath } : {}),
@@ -50,6 +67,53 @@ export const runCli = (args: readonly string[], cwd: string = process.cwd()): Cl
       stderr: "",
     };
   }
+
+  if (command === "preview") {
+    return runPreviewCommand(args.slice(1), { cwd, env });
+  }
+
+  if (command === "preflight") {
+    const rawMode = flagValue(args, "--mode") ?? "simulated";
+    if (rawMode !== "simulated" && rawMode !== "live") {
+      return { exitCode: 1, stdout: "", stderr: `Invalid --mode "${rawMode}". Use "simulated" or "live".\n` };
+    }
+    const mode: RunMode = rawMode;
+
+    const rawRunner = flagValue(args, "--runner");
+    if (rawRunner !== undefined && rawRunner !== "process" && rawRunner !== "docker" && rawRunner !== "podman") {
+      return { exitCode: 1, stdout: "", stderr: `Invalid --runner "${rawRunner}". Use "process", "docker", or "podman".\n` };
+    }
+    const runnerBackend: PreflightRunnerBackend | undefined = rawRunner;
+
+    const rawProfile = flagValue(args, "--profile");
+    if (rawProfile !== undefined && rawProfile !== "ci" && rawProfile !== "local") {
+      return { exitCode: 1, stdout: "", stderr: `Invalid --profile "${rawProfile}". Use "ci" or "local".\n` };
+    }
+    const profile: ExecutionProfile | undefined = rawProfile;
+
+    const configPath = flagValue(args, "--config");
+    const scenario = flagValue(args, "--scenario");
+    const check = flagValue(args, "--check");
+    const confirmation = flagValue(args, "--confirm");
+    const json = args.includes("--json");
+    const requireVerifiedModels = args.includes("--require-verified-models") ? true : undefined;
+
+    const result = await runPreflightCommand({
+      cwd,
+      env,
+      mode,
+      ...(runnerBackend !== undefined ? { runnerBackend } : {}),
+      ...(profile !== undefined ? { profile } : {}),
+      ...(configPath !== undefined ? { configPath } : {}),
+      ...(scenario !== undefined ? { scenario } : {}),
+      ...(check !== undefined ? { check } : {}),
+      ...(confirmation !== undefined ? { confirmation } : {}),
+      ...(requireVerifiedModels !== undefined ? { requireVerifiedModels } : {}),
+      json,
+    });
+    return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+  }
+
   return { exitCode: 1, stdout: "", stderr: `Unknown command "${command}".\n\n${USAGE}\n` };
 };
 
@@ -58,18 +122,19 @@ export const runCliAsync = async (args: readonly string[], options: CliRunOption
   if (command === "preview") {
     return runPreviewCommand(args.slice(1), options);
   }
-  return Promise.resolve(runCli(args, options.cwd));
+  return runCli(args, options.cwd, options.env);
 };
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  runCliAsync(process.argv.slice(2))
-    .then((result) => {
+  runCliAsync(process.argv.slice(2)).then(
+    (result) => {
       if (result.stdout !== "") process.stdout.write(result.stdout);
       if (result.stderr !== "") process.stderr.write(result.stderr);
       process.exitCode = result.exitCode;
-    })
-    .catch((error: unknown) => {
+    },
+    (error: unknown) => {
       process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
       process.exitCode = 1;
-    });
+    },
+  );
 }

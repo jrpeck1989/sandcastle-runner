@@ -1,17 +1,21 @@
 /**
  * Runs one shell command as a local child process with a cleared environment
- * and a hard timeout. Only PATH, a throwaway HOME, and explicitly passed
- * variables are visible to the child.
+ * and a strict wall-clock limit. The child receives only PATH, a throwaway
+ * HOME, and explicitly passed variables — never host credentials.
  *
- * The command's process group is killed on exit or timeout. If a detached
- * descendant (`setsid`) keeps stdout/stderr pipes open, the promise settles
- * after `killGraceMs` with `settledByGrace: true`.
+ * The POSIX process group is SIGKILLed on exit or timeout so ordinary
+ * background children (`something &`) never outlive the command. If a process
+ * detached itself into a new session (`setsid`) and holds stdio pipes open,
+ * `killGraceMs` bounds the pipe-drain wait and settles with
+ * `settlement: "grace"` and `settledByGrace: true`.
  */
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ProcessResult } from "../core/check-outcome.ts";
+import type { ProcessResult, ProcessSettlement } from "../core/process-result.ts";
+
+export type { ProcessResult, ProcessSettlement };
 
 export interface ProcessOptions {
   readonly cwd: string;
@@ -19,7 +23,7 @@ export interface ProcessOptions {
   readonly stdin?: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
-  /** How long to wait for pipes to drain after killing the process group. Defaults to 2000 ms. */
+  /** How long to wait for output pipes to close after killing the process group. Defaults to 2s. */
   readonly killGraceMs?: number;
 }
 
@@ -45,7 +49,8 @@ export const runProcess = ({
     let timedOut = false;
     let settled = false;
     let grace: NodeJS.Timeout | undefined;
-    const finish = (exitCode: number | undefined, settledByGrace: boolean, error?: string) => {
+
+    const finish = (exitCode: number | undefined, settlement: ProcessSettlement, error?: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -56,11 +61,13 @@ export const runProcess = ({
         lines,
         exitCode,
         timedOut,
-        settledByGrace,
+        settlement,
+        settledByGrace: settlement === "grace",
         ...(error === undefined ? {} : { error }),
       });
     };
-    const kill = () => {
+
+    const killGroup = () => {
       if (process.platform === "win32" || child.pid === undefined) {
         child.kill("SIGKILL");
         return;
@@ -71,34 +78,42 @@ export const runProcess = ({
         if ((error as NodeJS.ErrnoException).code !== "ESRCH") child.kill("SIGKILL");
       }
     };
+
     const settleAfterGrace = (exitCode: () => number | undefined) => {
       grace = setTimeout(() => {
         child.stdout.destroy();
         child.stderr.destroy();
         child.stdin.destroy();
         child.unref();
-        finish(exitCode(), true);
+        finish(exitCode(), "grace");
       }, killGraceMs);
     };
+
     const timer = setTimeout(() => {
       timedOut = true;
-      kill();
+      killGroup();
       settleAfterGrace(() => child.exitCode ?? undefined);
     }, timeoutMs);
-    child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
-    child.stderr.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
+
+    child.stdout.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      out += chunk.toString("utf8");
+    });
     child.stdin.on("error", () => undefined);
     child.stdin.end(stdin ?? "");
+
     child.on("error", (error) => {
-      finish(undefined, false, error.message);
+      finish(undefined, "error", error.message);
     });
     child.on("exit", (code) => {
       if (timedOut || settled) return;
       clearTimeout(timer);
-      kill();
+      killGroup();
       settleAfterGrace(() => code ?? undefined);
     });
     child.on("close", (code) => {
-      finish(code ?? undefined, false);
+      finish(code ?? undefined, "close");
     });
   });

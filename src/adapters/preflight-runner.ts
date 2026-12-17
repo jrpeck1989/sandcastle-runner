@@ -1,0 +1,259 @@
+/**
+ * High-level preflight command orchestrator backing the `preflight` CLI
+ * subcommand in both simulated and live modes.
+ */
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { RunMode } from "../core/claim-gate.ts";
+import type { ContainerRuntime } from "../core/config-schema.ts";
+import { allProviderCredentialNames } from "../core/credential-guard.ts";
+import { checkSandboxEnvFile } from "../core/env-guard.ts";
+import {
+  DEFAULT_LIVE_CONFIRMATION,
+  liveHostEnvForHarnesses,
+  liveStartProblems,
+  parseLiveCheck,
+  withUnavailableModels,
+  type ExecutionProfile,
+  type LiveCheck,
+} from "../core/live-preflight.ts";
+import { createLiveProofAuthority, type LivePreflightProof } from "../core/live-proof.ts";
+import {
+  DEFAULT_PROBE_LIMITS,
+  formatPreflightDiagnostics,
+  renderPreflightSummary,
+  runPreflight,
+  type PreflightReport,
+} from "../core/preflight.ts";
+import {
+  evaluatePreflightScenario,
+  parsePreflightScenario,
+  preflightScenarioPlan,
+  simulatedHostEnvForConfig,
+} from "../core/preflight-scenarios.ts";
+import { sanitise, secretValuesFrom } from "../core/redaction.ts";
+import { loadRunnerConfig } from "./config-loader.ts";
+import {
+  createLiveSandboxProbe,
+  createSimulatedProcessProbe,
+  createSimulatedSandboxProbe,
+} from "./preflight-probes.ts";
+import { createSandcastleSandboxRunner } from "./sandcastle-sandbox.ts";
+
+export type PreflightRunnerBackend = "process" | ContainerRuntime;
+
+export interface PreflightCommandOptions {
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly mode: RunMode;
+  readonly runnerBackend?: PreflightRunnerBackend;
+  readonly profile?: ExecutionProfile;
+  readonly scenario?: string;
+  readonly check?: string;
+  readonly configPath?: string;
+  readonly confirmation?: string;
+  readonly requireVerifiedModels?: boolean;
+  readonly json?: boolean;
+}
+
+export interface PreflightCommandResult {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly report?: PreflightReport;
+  readonly liveProof?: LivePreflightProof;
+}
+
+const formatRefusal = (
+  mode: RunMode,
+  problems: readonly string[],
+  secrets: readonly string[],
+  asJson: boolean,
+): PreflightCommandResult => {
+  const safeProblems = problems.map((p) => sanitise(p, secrets, 500));
+  if (asJson) {
+    return {
+      exitCode: 1,
+      stdout: `${JSON.stringify({ ready: false, mode, stage: "startup", problems: safeProblems }, null, 2)}\n`,
+      stderr: "",
+    };
+  }
+  const markdown = [
+    `## Sandcastle preflight (${mode}): refused to start`,
+    "",
+    ...safeProblems.map((p) => `- ${p}`),
+    "",
+  ].join("\n");
+  return { exitCode: 1, stdout: markdown, stderr: "" };
+};
+
+export const runPreflightCommand = async (options: PreflightCommandOptions): Promise<PreflightCommandResult> => {
+  const secrets = secretValuesFrom(options.env);
+  const asJson = options.json === true;
+
+  const loaded = loadRunnerConfig({
+    rootDir: options.cwd,
+    ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
+  });
+  if (!loaded.ok) {
+    const problems = loaded.issues.map((issue) => `[${issue.code}] ${issue.path || "<root>"}: ${issue.message}`);
+    return formatRefusal(options.mode, problems, secrets, asJson);
+  }
+  const { config } = loaded;
+
+  const envFilePath = join(options.cwd, ".sandcastle", ".env");
+  const sandboxEnvFile = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : undefined;
+
+  if (options.mode === "simulated") {
+    const startupProblems: string[] = [];
+    const presentRealCreds = allProviderCredentialNames(config.registry).filter((name) => options.env[name] !== undefined);
+    if (presentRealCreds.length > 0) {
+      startupProblems.push(
+        `Unset ${presentRealCreds.join(", ")}: simulated preflight must run without real provider credentials.`,
+      );
+    }
+    startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile));
+    if (startupProblems.length > 0) {
+      return formatRefusal("simulated", startupProblems, secrets, asJson);
+    }
+
+    let scenario;
+    try {
+      scenario = parsePreflightScenario(options.scenario);
+    } catch (error) {
+      return formatRefusal("simulated", [error instanceof Error ? error.message : String(error)], secrets, asJson);
+    }
+    const plan = preflightScenarioPlan(scenario);
+    const backend: PreflightRunnerBackend = options.runnerBackend ?? "process";
+
+    const probe =
+      backend === "process"
+        ? createSimulatedProcessProbe({ repoDir: options.cwd, behaviours: plan.behaviours })
+        : createSimulatedSandboxProbe({
+            repoDir: options.cwd,
+            config,
+            runner: createSandcastleSandboxRunner({ runtime: backend }),
+            branchPrefix: `sandcastle-preflight/${scenario}-${Date.now()}`,
+            behaviours: plan.behaviours,
+            logDir: join(options.cwd, ".sandcastle", "logs"),
+          });
+
+    const report = await runPreflight({
+      mode: "simulated",
+      config,
+      hostEnv: simulatedHostEnvForConfig(config, plan),
+      probe,
+      probeLimits: plan.probeLimits,
+      requireVerifiedModels: options.requireVerifiedModels ?? false,
+    });
+
+    const evaluation = evaluatePreflightScenario(scenario, report);
+    const exitCode = evaluation.matched ? 0 : 1;
+
+    if (asJson) {
+      const payload = formatPreflightDiagnostics(report, secrets, {
+        scenario,
+        scenarioMatched: evaluation.matched,
+        mismatches: evaluation.mismatches,
+        runner: backend,
+      });
+      return { exitCode, stdout: `${JSON.stringify(payload, null, 2)}\n`, stderr: "", report };
+    }
+
+    const summary = renderPreflightSummary(report, secrets, `Sandcastle preflight (simulated: ${scenario})`);
+    return { exitCode, stdout: summary, stderr: "", report };
+  }
+
+  // Live preflight mode
+  let check: LiveCheck;
+  try {
+    check = parseLiveCheck(options.check);
+  } catch (error) {
+    return formatRefusal("live", [error instanceof Error ? error.message : String(error)], secrets, asJson);
+  }
+
+  const profile: ExecutionProfile = options.profile ?? (options.env.GITHUB_ACTIONS === "true" ? "ci" : "local");
+  const requireVerifiedModels =
+    options.requireVerifiedModels ?? (check === "unavailable-model" ? false : config.verifiedCapabilities.requireVerifiedModels);
+  const activeHarnesses = [
+    config.roles.implement.harness,
+    config.roles.review.harness,
+    config.roles.fix.harness,
+    ...(config.roles["pr-writer"] !== undefined ? [config.roles["pr-writer"].harness] : []),
+  ];
+
+  const startProblems = liveStartProblems({
+    profile,
+    env: options.env,
+    check,
+    requireVerifiedModels,
+    activeHarnesses,
+    registry: config.registry,
+    expectedConfirmation: DEFAULT_LIVE_CONFIRMATION,
+    ...(options.confirmation !== undefined ? { confirmationInput: options.confirmation } : {}),
+    ...(sandboxEnvFile !== undefined ? { sandboxEnvFile } : {}),
+  });
+  if (startProblems.length > 0) {
+    return formatRefusal("live", startProblems, secrets, asJson);
+  }
+
+  const runtime: ContainerRuntime =
+    options.runnerBackend === "docker" || options.runnerBackend === "podman"
+      ? options.runnerBackend
+      : config.container.runtime;
+
+  const effectiveConfig = check === "unavailable-model" ? withUnavailableModels(config) : config;
+  const hostEnv = liveHostEnvForHarnesses(options.env, activeHarnesses, config.registry);
+  // Strip live provider secrets from process.env once copied into hostEnv so child processes never inherit them.
+  if (options.env === process.env) {
+    for (const name of allProviderCredentialNames(config.registry)) {
+      Reflect.deleteProperty(process.env, name);
+    }
+  }
+  const authority = createLiveProofAuthority("live-sandbox-adapter");
+
+  const probe = createLiveSandboxProbe({
+    repoDir: options.cwd,
+    config: effectiveConfig,
+    runner: createSandcastleSandboxRunner({ runtime }),
+    branchPrefix: `sandcastle-live-preflight/${check}-${Date.now()}`,
+    authority,
+    logDir: join(options.cwd, ".sandcastle", "logs"),
+  });
+
+  const report = await runPreflight({
+    mode: "live",
+    config: effectiveConfig,
+    hostEnv,
+    probe,
+    probeLimits: DEFAULT_PROBE_LIMITS,
+    requireVerifiedModels,
+    verifyRoleProof: authority.verifyRoleProof,
+    mintPreflightProof: authority.mintPreflightProof,
+    ...(options.env.GITHUB_REPOSITORY !== undefined ? { repository: options.env.GITHUB_REPOSITORY } : {}),
+    ...(options.env.GITHUB_SHA !== undefined ? { commitSha: options.env.GITHUB_SHA } : {}),
+  });
+
+  const expectedPass = check === "live";
+  const exitCode = expectedPass ? (report.ready ? 0 : 1) : !report.ready ? 0 : 1;
+
+  if (asJson) {
+    const payload = formatPreflightDiagnostics(report, secrets, { check, profile, runner: runtime });
+    return {
+      exitCode,
+      stdout: `${JSON.stringify(payload, null, 2)}\n`,
+      stderr: "",
+      report,
+      ...(report.liveProof !== undefined ? { liveProof: report.liveProof } : {}),
+    };
+  }
+
+  const summary = renderPreflightSummary(report, secrets, `Sandcastle preflight (live: ${check})`);
+  return {
+    exitCode,
+    stdout: summary,
+    stderr: "",
+    report,
+    ...(report.liveProof !== undefined ? { liveProof: report.liveProof } : {}),
+  };
+};

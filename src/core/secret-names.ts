@@ -1,13 +1,13 @@
 /**
  * Environment variable names that look like secrets or carry host/provider credentials.
- * Shared across container guards, git isolation, and redaction.
+ * Shared across container guards, env guard, git isolation, and redaction.
  */
 
 /** Regex matching environment variable names that look like credentials or secrets. */
-export const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|(?:^|_)PAT(?:_|$)|PRIVATE/i;
+export const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PAT\b|PAT_|PRIVATE/i;
 
-/** Equivalent POSIX extended regular expression for shell checks inside containers. */
-export const SECRET_NAME_ERE = "KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|(^|_)PAT(_|$)|PRIVATE";
+/** Equivalent POSIX extended regular expression for `grep -E -i` checks inside containers. */
+export const SECRET_NAME_ERE = "KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PAT$|PAT_|PRIVATE";
 
 /** Host-only variables that must never enter model or verification containers. */
 export const HOST_ONLY_SECRET_KEYS = [
