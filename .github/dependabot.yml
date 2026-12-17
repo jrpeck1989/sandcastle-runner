@@ -8,3 +8,19 @@ updates:
     directory: /
     schedule:
       interval: weekly
+  - package-ecosystem: docker
+    directory: /docker/harness-binaries
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /docker/node24
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /docker/python
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /docker/go
+    schedule:
+      interval: weekly

@@ -1,0 +1,205 @@
+name: Container Images
+
+on:
+  pull_request:
+    paths:
+      - docker/**
+      - src/data/harness-binaries.json
+      - .dockerignore
+      - .github/workflows/container-images.yml
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - docker/**
+      - src/data/harness-binaries.json
+      - .dockerignore
+      - .github/workflows/container-images.yml
+  workflow_dispatch:
+    inputs:
+      push:
+        description: Push multi-arch images to GHCR (allowed on main only)
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: container-images-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  validate-pr:
+    name: Validate multi-arch container builds (dry-run)
+    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.push)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build harness-binaries multi-arch OCI layout (dry-run)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/harness-binaries/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=oci,dest=${{ runner.temp }}/harness-binaries.tar
+      - name: Extract local OCI layout for convenience image layering
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/harness-binaries-oci"
+          tar -xf "$RUNNER_TEMP/harness-binaries.tar" -C "$RUNNER_TEMP/harness-binaries-oci"
+      - name: Build node24 convenience image (dry-run)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/node24/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: HARNESS_BINARIES_IMAGE=harness-binaries-local
+          build-contexts: harness-binaries-local=oci-layout://${{ runner.temp }}/harness-binaries-oci
+      - name: Build python convenience image (dry-run)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/python/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: HARNESS_BINARIES_IMAGE=harness-binaries-local
+          build-contexts: harness-binaries-local=oci-layout://${{ runner.temp }}/harness-binaries-oci
+      - name: Build go convenience image (dry-run)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/go/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          build-args: HARNESS_BINARIES_IMAGE=harness-binaries-local
+          build-contexts: harness-binaries-local=oci-layout://${{ runner.temp }}/harness-binaries-oci
+
+  publish-harness-binaries:
+    name: Publish harness-binaries image
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
+      image_ref: ${{ steps.ref.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/sandcastle-runner-harness-binaries
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/harness-binaries/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+      - id: ref
+        name: Record immutable image digest
+        env:
+          REPO_OWNER: ${{ github.repository_owner }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          owner_lower="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image_ref="ghcr.io/${owner_lower}/sandcastle-runner-harness-binaries@${IMAGE_DIGEST}"
+          echo "image_ref=${image_ref}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Published \`harness-binaries\`"
+            echo ""
+            echo "- Digest: \`${IMAGE_DIGEST}\`"
+            echo "- Immutable reference: \`${image_ref}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-convenience:
+    name: Publish convenience image (${{ matrix.variant }})
+    needs: [publish-harness-binaries]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [node24, python, go]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/sandcastle-runner-${{ matrix.variant }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/${{ matrix.variant }}/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            HARNESS_BINARIES_IMAGE=${{ needs.publish-harness-binaries.outputs.image_ref }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          provenance: true
+          sbom: true
+      - name: Record immutable image digest
+        env:
+          VARIANT: ${{ matrix.variant }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -eu
+          owner_lower="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          image_ref="ghcr.io/${owner_lower}/sandcastle-runner-${VARIANT}@${IMAGE_DIGEST}"
+          {
+            echo "### Published \`${VARIANT}\` convenience image"
+            echo ""
+            echo "- Digest: \`${IMAGE_DIGEST}\`"
+            echo "- Immutable reference: \`${image_ref}\`"
+          } >> "$GITHUB_STEP_SUMMARY"

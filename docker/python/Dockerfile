@@ -1,0 +1,61 @@
+# syntax=docker/dockerfile:1
+
+# Thin Python convenience image layered cleanly on top of harness-binaries.
+# Reuses pinned, checksum-verified harness CLIs without re-downloading them.
+ARG HARNESS_BINARIES_IMAGE=sandcastle-runner-harness-binaries:local
+FROM ${HARNESS_BINARIES_IMAGE} AS harness-binaries
+
+FROM python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+
+LABEL org.opencontainers.image.title="sandcastle-runner-python" \
+      org.opencontainers.image.description="Python 3.13 convenience sandbox image layered on sandcastle-runner harness-binaries." \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+# Install system dependencies. ca-certificates must be >= 20250419~deb12u2 to
+# block compromised eMudhra intermediates.
+RUN set -eu; \
+  apt-get update; \
+  apt-get install -y --no-install-recommends ca-certificates git; \
+  update-ca-certificates; \
+  dpkg --compare-versions "$(dpkg-query -W -f='${Version}' ca-certificates)" ge "20250419~deb12u2"; \
+  rm -rf /var/lib/apt/lists/*
+
+# Compose all pinned harness binaries and version manifest in one line.
+COPY --from=harness-binaries /usr/local/ /usr/local/
+
+# Keep pinned harness CLIs deterministic and Python output unbuffered.
+ENV HOME=/home/agent \
+    PATH="/home/agent/.local/bin:${PATH}" \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    DISABLE_UPDATES=1 \
+    DISABLE_AUTOUPDATER=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 \
+    CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
+    OPENCODE_DISABLE_AUTOUPDATE=1 \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true
+
+# Align non-root UID/GID for both rootless Podman (default 1000:1000 keep-id)
+# and GitHub-hosted Ubuntu runners (override AGENT_UID/AGENT_GID at build time).
+ARG AGENT_UID=1000
+ARG AGENT_GID=1000
+RUN set -eu; \
+  groupadd -o -g "${AGENT_GID}" agent; \
+  useradd -o -u "${AGENT_UID}" -g "${AGENT_GID}" -m -d /home/agent -s /bin/bash agent; \
+  mkdir -p /home/agent/workspace /home/agent/.local/bin; \
+  chown -R "${AGENT_UID}:${AGENT_GID}" /home/agent; \
+  chmod 0775 /home/agent /home/agent/workspace
+
+USER ${AGENT_UID}:${AGENT_GID}
+WORKDIR /home/agent
+
+# Verify all four pinned harness binaries and the version manifest are present.
+RUN set -eu; \
+  for bin in /usr/local/bin/claude /usr/local/bin/codex /usr/local/bin/agy /usr/local/bin/opencode; do \
+    test -x "${bin}"; \
+    test -s "${bin}"; \
+  done; \
+  test -r /usr/local/share/sandcastle/harness-binaries.json
+
+# Sandcastle bind-mounts the git worktree at /home/agent/workspace and runs commands via exec.
+ENTRYPOINT ["sleep", "infinity"]
