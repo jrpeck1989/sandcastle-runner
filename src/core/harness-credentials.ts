@@ -16,11 +16,9 @@ import {
   type HarnessRegistry,
 } from "./harness-registry.ts";
 
-/** Environment variable names that look like they hold a secret. */
-export const SECRET_NAME = /KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PAT\b|PAT_|PRIVATE/i;
+import { SECRET_NAME, SECRET_NAME_ERE } from "./secret-names.ts";
 
-/** Equivalent POSIX ERE pattern for container-side isolation probes. */
-export const SECRET_NAME_ERE = "KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|PAT$|PAT_|PRIVATE";
+export { SECRET_NAME, SECRET_NAME_ERE };
 
 /** Host-only CI / forge credentials that must never enter a model container. */
 export const HOST_ONLY_KEYS: readonly string[] = [
