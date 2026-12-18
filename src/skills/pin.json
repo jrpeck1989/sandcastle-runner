@@ -30,5 +30,16 @@
         }
       ]
     }
+  ],
+  "localSkills": [
+    {
+      "name": "make-a-pr",
+      "files": [
+        {
+          "path": "make-a-pr/SKILL.md",
+          "sha256": "4628f867f08422f5a37ba7c5d12a795167ab080054f270778ecb72be558ba2a2"
+        }
+      ]
+    }
   ]
 }

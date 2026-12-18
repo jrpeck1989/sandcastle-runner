@@ -1416,7 +1416,7 @@ export const parseRunnerConfig = (raw: unknown, baseRegistry: HarnessRegistry = 
     }
   }
 
-  let prCopyMode: PrCopyMode = "deterministic";
+  let prCopyMode: PrCopyMode = "llm";
   if (raw.prCopyMode !== undefined) {
     if (typeof raw.prCopyMode !== "string" || !(PR_COPY_MODES as readonly string[]).includes(raw.prCopyMode)) {
       issues.push({

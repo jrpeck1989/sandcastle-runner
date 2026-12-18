@@ -82,6 +82,8 @@ export interface HarnessRegistry {
   readonly harnesses: Readonly<Record<HarnessId, HarnessDefinition>>;
   readonly models: Readonly<Record<string, ModelPreset>>;
   readonly defaultRolePresets: Readonly<Record<Role, string>>;
+  /** Optional per-implementer-harness default `pr-writer` preset mapping. */
+  readonly defaultPrWriterPresets?: Readonly<Partial<Record<HarnessId, string>>>;
   readonly defaultRoleLimits: Readonly<Record<Role, ExecutionLimits>>;
   readonly defaultRoleEffort: Readonly<Partial<Record<Role, ReasoningEffort>>>;
 }
@@ -553,6 +555,46 @@ export const parseRegistry = (raw: unknown): RegistryParseResult => {
     }
   }
 
+  const defaultPrWriterPresets: Partial<Record<HarnessId, string>> = {};
+  if (raw.defaultPrWriterPresets !== undefined) {
+    if (!isRecord(raw.defaultPrWriterPresets)) {
+      issues.push({
+        code: "REGISTRY_INVALID_DEFAULTS",
+        path: "defaultPrWriterPresets",
+        message: '"defaultPrWriterPresets" must be an object.',
+      });
+    } else {
+      for (const [harnessId, presetKey] of Object.entries(raw.defaultPrWriterPresets)) {
+        if (!isHarnessId(harnessId)) {
+          issues.push({
+            code: "REGISTRY_INVALID_DEFAULTS",
+            path: `defaultPrWriterPresets.${harnessId}`,
+            message: `Unknown harness "${harnessId}" in defaultPrWriterPresets.`,
+          });
+          continue;
+        }
+        if (typeof presetKey !== "string" || !(presetKey in models)) {
+          issues.push({
+            code: "REGISTRY_INVALID_DEFAULTS",
+            path: `defaultPrWriterPresets.${harnessId}`,
+            message: `Default pr-writer preset for harness "${harnessId}" must reference a defined model preset.`,
+          });
+          continue;
+        }
+        const model = models[presetKey];
+        if (model !== undefined && !model.allowedRoles.includes("pr-writer")) {
+          issues.push({
+            code: "REGISTRY_INVALID_DEFAULTS",
+            path: `defaultPrWriterPresets.${harnessId}`,
+            message: `Default pr-writer preset "${presetKey}" for harness "${harnessId}" must allow the "pr-writer" role.`,
+          });
+          continue;
+        }
+        defaultPrWriterPresets[harnessId] = presetKey;
+      }
+    }
+  }
+
   const defaultRoleLimits: Partial<Record<Role, ExecutionLimits>> = {};
   if (!isRecord(raw.defaultRoleLimits)) {
     issues.push({ code: "REGISTRY_INVALID_DEFAULTS", path: "defaultRoleLimits", message: '"defaultRoleLimits" must be an object.' });
@@ -590,6 +632,7 @@ export const parseRegistry = (raw: unknown): RegistryParseResult => {
       harnesses: harnesses as Record<HarnessId, HarnessDefinition>,
       models,
       defaultRolePresets: defaultRolePresets as Record<Role, string>,
+      ...(Object.keys(defaultPrWriterPresets).length > 0 ? { defaultPrWriterPresets } : {}),
       defaultRoleLimits: defaultRoleLimits as Record<Role, ExecutionLimits>,
       defaultRoleEffort,
     },
@@ -778,7 +821,23 @@ export const resolveRoleAssignments = (registry: HarnessRegistry, request: RoleR
     const path = `roles.${role}`;
     const hasExplicitModel = input?.model !== undefined;
     const hasExplicitHarness = input?.harness !== undefined;
-    const presetKey = input?.preset ?? (!hasExplicitModel && !hasExplicitHarness ? registry.defaultRolePresets[role] : undefined);
+    let presetKey: string | undefined = input?.preset;
+    if (presetKey === undefined && !hasExplicitModel && !hasExplicitHarness) {
+      if (role === "pr-writer") {
+        const implementHarness = resolved.implement?.harness;
+        const mappedPreset =
+          implementHarness === undefined ? undefined : registry.defaultPrWriterPresets?.[implementHarness];
+        const fallbackHarnessPreset =
+          implementHarness === undefined
+            ? undefined
+            : Object.values(registry.models).find(
+                (candidate) => candidate.harness === implementHarness && candidate.allowedRoles.includes("pr-writer"),
+              )?.key;
+        presetKey = mappedPreset ?? fallbackHarnessPreset ?? registry.defaultRolePresets["pr-writer"];
+      } else {
+        presetKey = registry.defaultRolePresets[role];
+      }
+    }
 
     let preset: ModelPreset | undefined;
     if (presetKey !== undefined) {
@@ -833,7 +892,14 @@ export const resolveRoleAssignments = (registry: HarnessRegistry, request: RoleR
     }
 
     const allowedModes = harnessPolicy?.allowedCredentialModes ?? harnessDef.supportedCredentialModes;
-    const credentialMode = input?.credentialMode ?? harnessDef.defaultCredentialMode;
+    const inheritedCredentialMode =
+      role === "pr-writer" &&
+      input?.credentialMode === undefined &&
+      resolved.implement !== undefined &&
+      resolved.implement.harness === harness
+        ? resolved.implement.credentialMode
+        : undefined;
+    const credentialMode = input?.credentialMode ?? inheritedCredentialMode ?? harnessDef.defaultCredentialMode;
     if (!harnessDef.supportedCredentialModes.includes(credentialMode) || !allowedModes.includes(credentialMode)) {
       issues.push({
         code: "CONFIG_CREDENTIAL_MODE_UNSUPPORTED",

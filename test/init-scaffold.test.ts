@@ -33,6 +33,8 @@ describe("buildInitScaffold", () => {
     expect(validated.config.checks.command).toBe("pytest");
     expect(validated.config.tracker.type).toBe("github-issues");
     expect(validated.config.requireDistinctReviewer).toBe(true);
+    expect(validated.config.prCopyMode).toBe("llm");
+    expect(validated.config.roles["pr-writer"]?.modelId).toBe("claude-haiku-5-5");
     expect(validated.config.roles.implement.underlyingModel).not.toBe(validated.config.roles.review.underlyingModel);
 
     // Workflow parses as valid YAML, uses workflow_dispatch only, pins to 40-hex SHA, and never uses secrets: inherit

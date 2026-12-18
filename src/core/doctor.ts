@@ -47,6 +47,7 @@ export type DoctorReasonCode =
   | "DOCTOR_CHECKS_MISSING"
   | "DOCTOR_CHECKS_TRIVIAL"
   | "DOCTOR_CREDENTIALS_OK"
+  | "DOCTOR_CREDENTIALS_MISSING"
   | "DOCTOR_CREDENTIALS_AMBIGUOUS"
   | "DOCTOR_CREDENTIALS_SWAPPED"
   | "DOCTOR_CREDENTIALS_MODE_MISMATCH"
@@ -275,14 +276,31 @@ const auditConfig = (input: DoctorAuditInput, findings: DoctorFinding[]): Resolv
     }
   }
 
+  if (config.prCopyMode === "llm" && config.roles["pr-writer"] === undefined) {
+    hasConfigFailure = true;
+    findings.push({
+      id: "config.pr-writer-missing",
+      category: "config",
+      status: "fail",
+      code: "DOCTOR_CONFIG_INVALID",
+      ...(sourcePath !== undefined ? { location: sourcePath } : {}),
+      message: '`prCopyMode` is "llm", but no `roles["pr-writer"]` model assignment was resolved.',
+      remediation: 'Configure `roles["pr-writer"]` or set `prCopyMode: "deterministic"`.',
+    });
+  }
+
   if (!hasConfigFailure) {
+    const prWriterSummary =
+      config.prCopyMode === "llm" && config.roles["pr-writer"] !== undefined
+        ? `, pr-writer: ${config.roles["pr-writer"].modelId}`
+        : ", prCopyMode: deterministic";
     findings.push({
       id: "config.ok",
       category: "config",
       status: "pass",
       code: "DOCTOR_CONFIG_OK",
       ...(sourcePath !== undefined ? { location: sourcePath } : {}),
-      message: `Configuration is valid (${sourcePath ?? "defaults"}), outside ".factory/", with distinct reviewer enforced (${config.roles.implement.modelId} -> ${config.roles.review.modelId}).`,
+      message: `Configuration is valid (${sourcePath ?? "defaults"}), outside ".factory/", with distinct reviewer enforced (${config.roles.implement.modelId} -> ${config.roles.review.modelId}${prWriterSummary}).`,
     });
   }
 
@@ -440,7 +458,7 @@ const auditCredentials = (
     }
   }
 
-  // 3. Check configured role credential-mode alignment (no silent billing fallback).
+  // 3. Check configured role credential-mode alignment and cross-provider completeness (no silent billing fallback).
   if (config !== undefined) {
     const rolesToCheck = [
       config.roles.implement,
@@ -448,6 +466,7 @@ const auditCredentials = (
       config.roles.review,
       ...(config.roles["pr-writer"] !== undefined ? [config.roles["pr-writer"]] : []),
     ];
+    const anyProviderCredPresent = allProviderCredentialNames(registry).some((name) => hasValue(input.hostEnv[name]));
     const seenPairs = new Set<string>();
     for (const assignment of rolesToCheck) {
       const pairKey = `${assignment.harness}:${assignment.credentialMode}`;
@@ -474,6 +493,16 @@ const auditCredentials = (
           code: "DOCTOR_CREDENTIALS_MODE_MISMATCH",
           message: `Role "${assignment.role}" (${assignment.harness}) requests "${assignment.credentialMode}" (${requestedSlot.hostEnvVar}), but only "${otherMode}" is present in the environment.`,
           remediation: `Supply ${requestedSlot.hostEnvVar} or update roles.${assignment.role}.credentialMode to "${otherMode}". Silent billing fallback is refused.`,
+        });
+      } else if (anyProviderCredPresent) {
+        hasCredentialFailure = true;
+        findings.push({
+          id: `credentials.missing.${assignment.role}`,
+          category: "credentials",
+          status: "fail",
+          code: "DOCTOR_CREDENTIALS_MISSING",
+          message: `Role "${assignment.role}" (${assignment.harness}) requires "${assignment.credentialMode}" credential (${requestedSlot.hostEnvVar}), which is missing from the environment.`,
+          remediation: `Supply ${requestedSlot.hostEnvVar} (or align roles.${assignment.role} with an available provider).`,
         });
       }
     }

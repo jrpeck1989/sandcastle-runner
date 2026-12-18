@@ -370,7 +370,11 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
     };
   }
 
-  const usesUnverifiedModel = !implementPreset.verified || !reviewPreset.verified;
+  const prWriterPresetKey =
+    registry.defaultPrWriterPresets?.[implementPreset.harness] ?? registry.defaultRolePresets["pr-writer"];
+  const prWriterPreset = registry.models[prWriterPresetKey];
+  const usesUnverifiedModel =
+    !implementPreset.verified || !reviewPreset.verified || (prWriterPreset !== undefined && !prWriterPreset.verified);
 
   const trackerConfig: Record<string, unknown> = {
     type: tracker,
@@ -396,7 +400,7 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
   const rawConfig: Record<string, unknown> = {
     schemaVersion: CONFIG_SCHEMA_VERSION,
     requireDistinctReviewer: true,
-    prCopyMode: "deterministic",
+    prCopyMode: "llm",
     tracker: trackerConfig,
     ...(checksConfig !== undefined ? { checks: checksConfig } : {}),
     ...(!usesDefaultRoleAssignments
@@ -469,11 +473,15 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
   }
 
   if (usesUnverifiedModel) {
+    const unverifiedKeys = [
+      ...new Set(
+        [implementPreset, reviewPreset, ...(prWriterPreset === undefined ? [] : [prWriterPreset])]
+          .filter((preset) => !preset.verified)
+          .map((preset) => preset.key),
+      ),
+    ];
     notes.push(
-      `One or more selected presets (${[implementPreset, reviewPreset]
-        .filter((preset) => !preset.verified)
-        .map((preset) => preset.key)
-        .join(", ")}) are not yet marked verified in the default registry. Run live preflight and verify them before enabling live automated writes.`,
+      `One or more selected presets (${unverifiedKeys.join(", ")}) are not yet marked verified in the default registry. Run live preflight and verify them before enabling live automated writes.`,
     );
   }
 

@@ -140,6 +140,32 @@ export const runPreflight = async (options: PreflightOptions): Promise<Preflight
   const promptTemplate = options.promptTemplate ?? DEFAULT_PROBE_PROMPT_TEMPLATE;
   const requireVerifiedModels = options.requireVerifiedModels ?? config.verifiedCapabilities.requireVerifiedModels;
 
+  // Stage 1: ensure pr-writer role is resolved whenever prCopyMode is "llm".
+  if (config.prCopyMode === "llm" && config.roles["pr-writer"] === undefined) {
+    return {
+      ready: false,
+      mode,
+      stage: "selection",
+      probeSource: "unknown",
+      roles: [
+        ...assignments.map((assignment) => ({
+          role: assignment.role,
+          assignment,
+          harness: assignment.harness,
+          modelId: assignment.modelId,
+          verified: assignment.verified,
+          status: "not-run" as const,
+        })),
+        {
+          role: "pr-writer",
+          status: "fail",
+          failure: "invalid-selection",
+          detail: 'prCopyMode is "llm" but no pr-writer model assignment was resolved',
+        },
+      ],
+    };
+  }
+
   // Stage 2: model-ids & live harness capability checks (selection already validated in config).
   const modelFailures: FailureMap = {};
   for (const assignment of assignments) {

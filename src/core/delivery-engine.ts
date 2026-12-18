@@ -74,13 +74,14 @@ import type {
   LivePreflightProofVerifier,
   RoleLiveProofVerifier,
 } from "./live-proof.ts";
-import type { PinnedSkills } from "./pinned-skills.ts";
+import { getPrWriterRules, type PinnedSkills } from "./pinned-skills.ts";
 import {
   buildPrWriterPrompt,
   finalizeLlmPrCopy,
   generateDeterministicPrCopy,
   parsePrWriterOutput,
   PR_COPY_JSON_SCHEMA,
+  validateMakeAPrBody,
   type DeterministicPrCopyInput,
   type GeneratedPrCopy,
 } from "./pr-copywriter.ts";
@@ -1865,7 +1866,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             };
           }
 
-          // 12. PR Copy stage: deterministic by default (zero LLM calls), or optional LLM `pr-writer`.
+          // 12. PR Copy stage: small `pr-writer` model in `make-a-pr` format by default, or deterministic opt-out.
           const allSecrets = collectRedactableValues({
             hostEnv: deps.preflight.hostEnv,
             sandboxEnv: {
@@ -1905,9 +1906,11 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           if (deps.config.prCopyMode === "llm" && prWriterAssignment !== undefined) {
             const prStructuredMode = deps.config.registry.harnesses[prWriterAssignment.harness].structuredOutput;
             const prOutputSchema = prStructuredMode === "native-json-schema" ? PR_COPY_JSON_SCHEMA : undefined;
+            const prWriterRules = getPrWriterRules(deps.prompt.skills);
             const prPrompt = buildPrWriterPrompt({
               ...prContext,
               structuredOutputMode: prStructuredMode,
+              ...(prWriterRules === undefined ? {} : { prWriterRules }),
             });
             const prOutcome = await session.runReview({
               prompt: prPrompt,
@@ -1948,10 +1951,15 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
                   structuredOutput: prFinal.structuredOutput,
                   text: prFinal.text,
                 });
-                if (parsed.ok) {
-                  parsedLlm = { title: parsed.title, body: parsed.body };
-                } else {
+                if (!parsed.ok) {
                   llmFailure = parsed.reason;
+                } else {
+                  const shapeCheck = validateMakeAPrBody(parsed.body);
+                  if (shapeCheck.ok) {
+                    parsedLlm = { title: parsed.title, body: parsed.body };
+                  } else {
+                    llmFailure = `invalid make-a-pr format: ${shapeCheck.reason}`;
+                  }
                 }
               }
             }
@@ -1963,11 +1971,12 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
                 { code: "pr-copy-failed", detail: `LLM pr-writer failed: ${llmFailure ?? "unknown error"}` },
               ]);
             } else {
-              const fallback = generateDeterministicPrCopy(prContext);
+              const failureReason = llmFailure ?? "unknown error";
+              const fallback = generateDeterministicPrCopy(prContext, { fallbackReason: failureReason });
               prCopy = {
                 ...fallback,
                 warnings: [
-                  `LLM pr-writer failed (${llmFailure ?? "unknown error"}); fell back to deterministic PR copy.`,
+                  `LLM pr-writer failed (${failureReason}); fell back to deterministic PR copy.`,
                   ...fallback.warnings,
                 ],
               };

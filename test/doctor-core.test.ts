@@ -307,4 +307,50 @@ describe("runDoctorAudit (pure core)", () => {
     expect(warnCodes.has("DOCTOR_CONTAINER_LOW_RESOURCES")).toBe(true);
     expect(warnCodes.has("DOCTOR_CONTAINER_EGRESS_UNRESTRICTED")).toBe(true);
   });
+
+  it("audits the pr-writer role for credential mode mismatch, missing provider credential, and missing assignment", () => {
+    const fakeApi = ["sk", "ant", "api03-secretvalue654321"].join("-");
+    const { configLoadResult: crossProviderConfig, rawConfigText } = makeValidConfigResult({
+      roles: {
+        implement: { preset: "claude-opus" },
+        fix: { preset: "claude-opus" },
+        review: { preset: "claude-fable" },
+        "pr-writer": { preset: "codex-luna" },
+      },
+      verifiedCapabilities: { requireVerifiedModels: false },
+    });
+
+    // Claude key is set, but pr-writer uses codex and has no codex credential -> caught by doctor.
+    const missingPrWriterCred = runDoctorAudit(
+      makeHealthyInput({
+        configLoadResult: crossProviderConfig,
+        rawConfigText,
+        hostEnv: { SANDCASTLE_CLAUDE_API_KEY: fakeApi },
+      }),
+    );
+    expect(missingPrWriterCred.ok).toBe(false);
+    expect(
+      missingPrWriterCred.findings.some(
+        (f) => f.status === "fail" && f.code === "DOCTOR_CREDENTIALS_MISSING" && f.message.includes("pr-writer"),
+      ),
+    ).toBe(true);
+
+    // Default subscription implementer inherits subscription for pr-writer -> passes when subscription token is set.
+    const fakeOat = ["sk", "ant", "oat01-secretvalue123456"].join("-");
+    const { configLoadResult: subConfig, rawConfigText: subRaw } = makeValidConfigResult({
+      roles: {
+        implement: { preset: "claude-opus", credentialMode: "subscription" },
+        fix: { preset: "claude-opus", credentialMode: "subscription" },
+        review: { preset: "claude-fable", credentialMode: "subscription" },
+      },
+    });
+    const subOk = runDoctorAudit(
+      makeHealthyInput({
+        configLoadResult: subConfig,
+        rawConfigText: subRaw,
+        hostEnv: { SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: fakeOat },
+      }),
+    );
+    expect(subOk.ok).toBe(true);
+  });
 });

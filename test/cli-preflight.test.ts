@@ -40,7 +40,8 @@ describe("CLI preflight subcommand", () => {
     expect(parsed.mode).toBe("simulated");
     expect(parsed.stage).toBe("ready");
     expect(parsed.probeSource).toBe("simulated");
-    expect(parsed.roles).toHaveLength(3);
+    expect(parsed.roles).toHaveLength(4);
+    expect(parsed.roles.map((r) => r.role)).toEqual(["implement", "review", "fix", "pr-writer"]);
     expect(parsed.roles.every((r) => r.status === "pass")).toBe(true);
   });
 
