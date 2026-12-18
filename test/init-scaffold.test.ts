@@ -41,11 +41,12 @@ describe("buildInitScaffold", () => {
     const parsedWorkflow = parseYaml(workflowFile?.content ?? "") as {
       on: Record<string, unknown>;
       permissions: Record<string, string>;
-      jobs: Record<string, { uses?: string; secrets?: unknown; with?: Record<string, unknown> }>;
+      jobs: Record<string, { uses?: string; permissions?: Record<string, string>; secrets?: unknown; with?: Record<string, unknown> }>;
     };
     expect(Object.keys(parsedWorkflow.on)).toEqual(["workflow_dispatch"]);
     expect(parsedWorkflow.permissions).toEqual({});
     const job = Object.values(parsedWorkflow.jobs)[0];
+    expect(job?.permissions).toEqual({ contents: "read" });
     expect(job?.uses).toMatch(new RegExp(`@${PLACEHOLDER_RELEASE_SHA}$`));
     expect(job?.secrets).not.toBe("inherit");
     expect(job?.secrets).toMatchObject({
