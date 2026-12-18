@@ -1,0 +1,98 @@
+name: Sandcastle Runner
+description: Executes one trusted stage of sandcastle-runner strictly from this release bundle without loading code from the consumer checkout.
+inputs:
+  stage:
+    description: "Trusted stage to run: plan-claim, engineer, publish, report, preflight, simulate, or stack."
+    required: true
+  mode:
+    description: "Execution mode: simulated or live."
+    required: false
+    default: simulated
+  config-path:
+    description: "Optional relative path to sandcastle-runner.config.json in the consumer workspace."
+    required: false
+  ticket:
+    description: "Optional explicit ticket identifier."
+    required: false
+  role-scope:
+    description: "Engineer role scope: all (single-provider fast path), implement, review, fix, or pr-writer."
+    required: false
+    default: all
+  provider:
+    description: "Optional single harness provider ID (claude-code, codex, antigravity, opencode)."
+    required: false
+  plan-path:
+    description: "Path to the bounded delivery-plan.json artifact."
+    required: false
+  checkpoint-path:
+    description: "Path to the versioned checkpoint JSON artifact."
+    required: false
+  artifact-dir:
+    description: "Directory for reading and writing sanitised stage artifacts."
+    required: false
+  scenario:
+    description: "Simulation or simulated-preflight scenario name (or 'all')."
+    required: false
+  check:
+    description: "Live preflight check kind: live, missing-access, or unavailable-model."
+    required: false
+    default: live
+  confirm:
+    description: "Explicit typed confirmation phrase required for live preflight."
+    required: false
+  require-verified-models:
+    description: "Set to 'true' to refuse unverified model IDs during preflight."
+    required: false
+  default-branch:
+    description: "Expected protected default branch name."
+    required: false
+    default: main
+  repo:
+    description: "Optional repository slug (owner/name)."
+    required: false
+  pr:
+    description: "Optional pull request number override for the report stage."
+    required: false
+  check-name:
+    description: "Optional independent review check name override for the report stage."
+    required: false
+outputs:
+  should_run:
+    description: "Whether downstream delivery stages should run ('true' or 'false')."
+  ticket_id:
+    description: "Selected ticket identifier."
+  branch:
+    description: "Ticket working branch name."
+  base_branch:
+    description: "Selected base branch name."
+  base_sha:
+    description: "Verified 40-hex base commit SHA."
+  provider_mode:
+    description: "'single-provider' or 'provider-separated'."
+  single_provider:
+    description: "Active harness ID when provider_mode is 'single-provider'."
+  implement_provider:
+    description: "Harness ID for the implement role."
+  review_provider:
+    description: "Harness ID for the independent review role."
+  fix_provider:
+    description: "Harness ID for the fix role."
+  pr_writer_provider:
+    description: "Harness ID for the optional LLM PR writer role (empty when deterministic)."
+  stack_mode:
+    description: "Configured stack mode (none, branch, github-native)."
+  outcome:
+    description: "Stage outcome classification."
+  approved:
+    description: "'true' when independent review approved the candidate."
+  needs_fix:
+    description: "'true' when independent review requested bounded fixes."
+  published:
+    description: "'true' when PR publication succeeded."
+  pr_number:
+    description: "Published pull request number."
+  pr_url:
+    description: "Published pull request URL."
+runs:
+  using: node24
+  main: bundle/action/index.js

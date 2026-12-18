@@ -1,0 +1,72 @@
+name: Simulation CI
+
+# Runs the full preflight and end-to-end delivery simulation suites through the
+# bundled Node 24 JavaScript action with ZERO secrets, ZERO model spend, and
+# ZERO real repository writers (temporary local git remotes + in-memory doubles).
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Delivery simulation scenario to run ("all" runs every scenario)
+        type: string
+        required: false
+        default: all
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simulation-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  simulate-preflight:
+    name: Simulated Preflight (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario:
+          - success
+          - missing-access
+          - unavailable-model
+          - malformed-result
+          - timeout
+          - provider-error
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run simulated preflight via bundled Node 24 action
+        uses: ./
+        with:
+          stage: preflight
+          mode: simulated
+          scenario: ${{ matrix.scenario }}
+
+  simulate-delivery:
+    name: Simulated Delivery (${{ matrix.scenario }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: >-
+          ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.scenario != 'all'
+              && format('["{0}"]', inputs.scenario)
+              || '["success","review-fix-approve","review-exhausted","review-malformed-retry","reviewer-mutated","blocked","blocked-precedence","empty-diff","failed-check","tampered-check","resume","base-drift","checkpoint-resume","unverified-model-id"]') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run simulated delivery scenario via bundled Node 24 action
+        uses: ./
+        with:
+          stage: simulate
+          mode: simulated
+          scenario: ${{ matrix.scenario }}

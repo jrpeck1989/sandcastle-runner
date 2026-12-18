@@ -35,7 +35,8 @@ const PURE_CORE_FORBIDDEN_PATHS = [
 ];
 
 export default tseslint.config(
-  { ignores: generated.paths.map((path) => `${path}/`) },
+  // `bundle/` is generated too, but committed: consumers run it straight from a pinned commit.
+  { ignores: [...generated.paths.map((path) => `${path}/`), "bundle/"] },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   {
