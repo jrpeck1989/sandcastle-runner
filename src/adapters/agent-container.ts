@@ -14,6 +14,12 @@ import type { TeardownReport } from "../core/bounded-sandbox.ts";
 import { containerCliEnvironment } from "../core/check-container.ts";
 import type { ContainerRuntime } from "../core/config-schema.ts";
 import { checkContainerEnv, checkSecretFreeEnv } from "../core/credential-guard.ts";
+import {
+  getDefaultRegistry,
+  type CredentialMode,
+  type HarnessId,
+  type HarnessRegistry,
+} from "../core/harness-registry.ts";
 import type { HarnessInvocationMode } from "../core/harness-runner.ts";
 import type {
   SandboxAgentMode,
@@ -51,34 +57,76 @@ const HARNESS_MODE: Readonly<Record<SandboxAgentMode, HarnessInvocationMode>> = 
 };
 
 type AgentCommand =
-  | { readonly ok: true; readonly command: string; readonly stdin: string }
+  | {
+      readonly ok: true;
+      readonly command: string;
+      readonly stdin: string;
+      readonly env: Readonly<Record<string, string>>;
+    }
   | { readonly ok: false; readonly detail: string };
 
+const inferCredentialMode = (
+  harness: HarnessId,
+  env: Readonly<Record<string, string>>,
+  explicitMode?: CredentialMode,
+  registry: HarnessRegistry = getDefaultRegistry(),
+): CredentialMode => {
+  if (explicitMode !== undefined) return explicitMode;
+  const def = registry.harnesses[harness];
+  for (const mode of def.supportedCredentialModes) {
+    const slot = def.credentials[mode];
+    if (slot !== undefined && (env[slot.containerEnvVar] ?? "").trim() !== "") {
+      return mode;
+    }
+  }
+  return def.defaultCredentialMode;
+};
+
 const commandFor = ({ agent, prompt, spec }: SandboxExecRequest): AgentCommand => {
-  if (agent.kind === "command") return { ok: true, command: agent.command, stdin: agent.stdin ?? prompt };
+  if (agent.kind === "command") {
+    return { ok: true, command: agent.command, stdin: agent.stdin ?? prompt, env: agent.env };
+  }
   const policy = spec.credentialPolicy;
+  const mergedInputEnv = { ...spec.env, ...agent.env };
+  const credentialMode = inferCredentialMode(
+    agent.harness,
+    mergedInputEnv,
+    policy.kind === "harness" ? policy.credentialMode : undefined,
+  );
   const prepared = BUILTIN_HARNESS_ADAPTERS[agent.harness].prepareCommand({
     harness: agent.harness,
     mode: HARNESS_MODE[agent.mode],
     modelId: agent.modelId,
     prompt,
-    credentialMode: (policy.kind === "harness" ? policy.credentialMode : undefined) ?? "api-key",
+    credentialMode,
     env: agent.env,
     limits: agent.limits,
     ...(agent.effort === undefined ? {} : { effort: agent.effort }),
     ...(agent.jsonSchema === undefined ? {} : { outputSchema: agent.jsonSchema }),
   });
   return prepared.ok
-    ? { ok: true, command: prepared.prepared.command, stdin: prepared.prepared.stdin ?? prompt }
+    ? {
+        ok: true,
+        command: prepared.prepared.command,
+        stdin: prepared.prepared.stdin ?? prompt,
+        env: prepared.prepared.env,
+      }
     : { ok: false, detail: prepared.detail };
 };
 
-const isolationProblems = ({ spec, agent }: SandboxExecRequest): string[] => {
-  const policy = spec.credentialPolicy;
-  if (policy.kind === "secret-free") return [...checkSecretFreeEnv(spec.env), ...checkSecretFreeEnv(agent.env)];
+const envIsolationProblems = (
+  policy: SandboxExecRequest["spec"]["credentialPolicy"],
+  env: Readonly<Record<string, string>>,
+): string[] => {
+  if (policy.kind === "secret-free") return checkSecretFreeEnv(env);
   const options = policy.credentialMode === undefined ? {} : { credentialMode: policy.credentialMode };
-  return [...checkContainerEnv(policy.harness, spec.env, options), ...checkContainerEnv(policy.harness, agent.env, options)];
+  return checkContainerEnv(policy.harness, env, options);
 };
+
+const isolationProblems = ({ spec, agent }: SandboxExecRequest): string[] => [
+  ...envIsolationProblems(spec.credentialPolicy, spec.env),
+  ...envIsolationProblems(spec.credentialPolicy, agent.env),
+];
 
 const notStarted = (error: string, setupMs = 0): SandboxExecResult => ({
   outcome: "setup-failed",
@@ -107,8 +155,12 @@ export const createContainerSandboxRunner = (options: ContainerSandboxRunnerOpti
       const agent = commandFor(request);
       if (!agent.ok) return notStarted(agent.detail);
 
+      const env = { ...spec.env, ...request.agent.env, ...agent.env };
+      const mergedProblems = envIsolationProblems(spec.credentialPolicy, env);
+      if (mergedProblems.length > 0) {
+        return notStarted(`Refused to start the agent container: ${mergedProblems.join(" ")}`);
+      }
       const containerName = `sandcastle-agent-${randomBytes(8).toString("hex")}`;
-      const env = { ...spec.env, ...request.agent.env };
       const cliEnv = containerCliEnvironment(options.hostEnv);
       const started = performance.now();
       const run = await exec({

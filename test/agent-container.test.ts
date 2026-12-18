@@ -171,4 +171,72 @@ describe("running an agent directly on its disposable clone", () => {
     expect(script).toContain("claude-opus-5-5");
     expect(script.indexOf("git --version")).toBeLessThan(script.indexOf("claude-opus-5-5"));
   });
+
+  it("propagates prepared.env (OPENCODE_CONFIG_CONTENT and OPENCODE_DISABLE_AUTOUPDATE) for opencode modes (STD-1/SPEC-4)", async () => {
+    for (const [mode, expectedPermission] of [
+      ["probe", "deny"],
+      ["review", "deny"],
+      ["work", "allow"],
+    ] as const) {
+      const { calls, exec } = runtimeThat(() => ({}));
+      const runner = createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {} });
+      const result = await runner.run(
+        requestWith(
+          {
+            env: { OPENROUTER_API_KEY: "dummy-openrouter-key" },
+            credentialPolicy: { kind: "harness", harness: "opencode", credentialMode: "api-key" },
+          },
+          {
+            agent: {
+              kind: "harness",
+              harness: "opencode",
+              modelId: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+              mode,
+              limits: { timeoutMs: 5_000, maxTurns: 1, maxBudgetUsd: 0.5 },
+              env: { OPENROUTER_API_KEY: "dummy-openrouter-key" },
+            },
+          },
+        ),
+      );
+      expect(result.sandboxFailed).toBe(false);
+      expect(calls).toHaveLength(1);
+      const env = calls[0]?.env ?? {};
+      expect(env.OPENCODE_DISABLE_AUTOUPDATE).toBe("1");
+      expect(env.OPENCODE_CONFIG_CONTENT).toBeDefined();
+      const parsed = JSON.parse(env.OPENCODE_CONFIG_CONTENT ?? "{}") as {
+        permission?: Record<string, string>;
+        provider?: { openrouter?: { models?: Record<string, unknown> } };
+      };
+      expect(parsed.permission?.["*"]).toBe(expectedPermission);
+      expect(parsed.provider?.openrouter?.models).toHaveProperty("deepseek/deepseek-v4.1-flash-1017");
+      expect(flagValues(calls[0]?.args ?? [], "-e")).toContain("OPENCODE_CONFIG_CONTENT");
+      expect(flagValues(calls[0]?.args ?? [], "-e")).toContain("OPENCODE_DISABLE_AUTOUPDATE");
+    }
+  });
+
+  it("infers subscription credentialMode from container env when policy.credentialMode is omitted (STD-1)", async () => {
+    const { calls, exec } = runtimeThat(() => ({}));
+    const runner = createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {} });
+    const result = await runner.run(
+      requestWith(
+        {
+          env: { CLAUDE_CODE_OAUTH_TOKEN: "dummy-oauth-token" },
+          credentialPolicy: { kind: "harness", harness: "claude-code" },
+        },
+        {
+          agent: {
+            kind: "harness",
+            harness: "claude-code",
+            modelId: "claude-opus-5-5",
+            mode: "probe",
+            limits: { timeoutMs: 5_000, maxTurns: 1, maxBudgetUsd: 0.5 },
+            env: { CLAUDE_CODE_OAUTH_TOKEN: "dummy-oauth-token" },
+          },
+        },
+      ),
+    );
+    expect(result.sandboxFailed).toBe(false);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("dummy-oauth-token");
+  });
 });

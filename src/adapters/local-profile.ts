@@ -193,7 +193,8 @@ const releaseAbandonedClaim = async (
   return true;
 };
 
-const agentRunner =
+/** Exported for tests. */
+export const agentRunner =
   (config: ResolvedRunnerConfig, runner: SandboxRunner) =>
   async (cwd: string, request: AgentRunRequest): Promise<AgentRunResult> => {
     const assignment = assignmentFor(config, request);
@@ -228,7 +229,8 @@ const agentRunner =
         kind: "command",
         name: assignment.harness,
         command: prepared.prepared.command,
-        env,
+        // The adapter's env adds harness settings, such as OpenCode's model and permission config.
+        env: prepared.prepared.env,
         ...(prepared.prepared.stdin === undefined ? {} : { stdin: prepared.prepared.stdin }),
       },
       prompt: request.prompt,
