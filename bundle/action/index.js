@@ -78939,17 +78939,6 @@ var scopeConfigToProvider = (config2, provider) => {
   if (implementPreset === void 0) {
     throw new Error(`No model preset is registered for harness "${provider}".`);
   }
-  const distinctReviewPreset = presets.find(
-    (p) => p.allowedRoles.includes("review") && !sameUnderlyingModel(
-      p.underlyingModel ?? p.modelId,
-      implementPreset.underlyingModel ?? implementPreset.modelId
-    )
-  );
-  const reviewPreset = distinctReviewPreset ?? implementPreset;
-  const configuredPrWriterPreset = config2.roles["pr-writer"]?.harness === provider && config2.roles["pr-writer"].preset !== void 0 ? config2.registry.models[config2.roles["pr-writer"].preset] : void 0;
-  const defaultPrWriterKey = config2.registry.defaultPrWriterPresets?.[provider];
-  const defaultPrWriterPreset = defaultPrWriterKey !== void 0 ? config2.registry.models[defaultPrWriterKey] : void 0;
-  const prWriterPreset = config2.prCopyMode === "llm" ? configuredPrWriterPreset !== void 0 && configuredPrWriterPreset.harness === provider && configuredPrWriterPreset.allowedRoles.includes("pr-writer") ? configuredPrWriterPreset : defaultPrWriterPreset !== void 0 && defaultPrWriterPreset.harness === provider && defaultPrWriterPreset.allowedRoles.includes("pr-writer") ? defaultPrWriterPreset : presets.find((p) => p.allowedRoles.includes("pr-writer")) : void 0;
   const harnessDef = config2.registry.harnesses[provider];
   const implementCredentialMode = config2.roles.implement.harness === provider ? config2.roles.implement.credentialMode : harnessDef.defaultCredentialMode;
   const makeRole = (role, preset) => {
@@ -78961,23 +78950,36 @@ var scopeConfigToProvider = (config2, provider) => {
       harness: provider,
       modelId: preset.modelId,
       underlyingModel: preset.underlyingModel ?? preset.modelId,
-      verified: preset.verified,
+      verified: lookupModelVerification(provider, preset.modelId, preset.key, preset.verified, config2.verifiedCapabilities),
       credentialMode,
       effortSupport: preset.defaultEffort !== void 0 ? harnessDef.effortSupport : "not-requested",
       limits: existingRole?.limits ?? config2.registry.defaultRoleLimits[role],
       ...preset.defaultEffort !== void 0 ? { effort: preset.defaultEffort } : {}
     };
   };
-  const includePrWriter = config2.prCopyMode === "llm" && prWriterPreset !== void 0;
+  const configured = (role) => {
+    const existing = config2.roles[role];
+    return existing?.harness === provider ? existing : void 0;
+  };
+  const implement = configured("implement") ?? makeRole("implement", implementPreset);
+  const fix = configured("fix") ?? makeRole("fix", implementPreset);
+  const distinctReviewPreset = presets.find(
+    (p) => p.allowedRoles.includes("review") && !sameUnderlyingModel(p.underlyingModel ?? p.modelId, implement.underlyingModel)
+  );
+  const review = configured("review") ?? makeRole("review", distinctReviewPreset ?? implementPreset);
+  const defaultPrWriterKey = config2.registry.defaultPrWriterPresets?.[provider];
+  const defaultPrWriterPreset = defaultPrWriterKey !== void 0 ? config2.registry.models[defaultPrWriterKey] : void 0;
+  const prWriterPreset = defaultPrWriterPreset !== void 0 && defaultPrWriterPreset.harness === provider && defaultPrWriterPreset.allowedRoles.includes("pr-writer") ? defaultPrWriterPreset : presets.find((p) => p.allowedRoles.includes("pr-writer"));
+  const prWriter = config2.prCopyMode === "llm" ? configured("pr-writer") ?? (prWriterPreset === void 0 ? void 0 : makeRole("pr-writer", prWriterPreset)) : void 0;
   return {
     ...config2,
-    prCopyMode: includePrWriter ? "llm" : "deterministic",
-    requireDistinctReviewer: distinctReviewPreset !== void 0,
+    prCopyMode: prWriter === void 0 ? "deterministic" : "llm",
+    requireDistinctReviewer: !sameUnderlyingModel(review.underlyingModel, implement.underlyingModel),
     roles: {
-      implement: makeRole("implement", implementPreset),
-      fix: makeRole("fix", implementPreset),
-      review: makeRole("review", reviewPreset),
-      ...includePrWriter ? { "pr-writer": makeRole("pr-writer", prWriterPreset) } : {}
+      implement,
+      fix,
+      review,
+      ...prWriter === void 0 ? {} : { "pr-writer": prWriter }
     }
   };
 };

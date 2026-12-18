@@ -9,6 +9,7 @@ import type { ContainerRuntime, ResolvedRunnerConfig } from "../core/config-sche
 import { allProviderCredentialNames } from "../core/credential-guard.ts";
 import { checkSandboxEnvFile } from "../core/env-guard.ts";
 import {
+  lookupModelVerification,
   sameUnderlyingModel,
   type HarnessId,
   type ResolvedRoleAssignment,
@@ -64,41 +65,18 @@ export interface PreflightCommandOptions {
   readonly json?: boolean;
 }
 
-const scopeConfigToProvider = (config: ResolvedRunnerConfig, provider: HarnessId): ResolvedRunnerConfig => {
+/**
+ * Narrows the config to one provider for a single-provider preflight. Roles
+ * already on that provider keep their configured model; the others fall back
+ * to that provider's presets. Exported for tests.
+ */
+export const scopeConfigToProvider = (config: ResolvedRunnerConfig, provider: HarnessId): ResolvedRunnerConfig => {
   const presets = Object.values(config.registry.models).filter((preset) => preset.harness === provider);
   const implementPreset =
     presets.find((p) => p.allowedRoles.includes("implement")) ?? presets[0];
   if (implementPreset === undefined) {
     throw new Error(`No model preset is registered for harness "${provider}".`);
   }
-  const distinctReviewPreset = presets.find(
-    (p) =>
-      p.allowedRoles.includes("review") &&
-      !sameUnderlyingModel(
-        p.underlyingModel ?? p.modelId,
-        implementPreset.underlyingModel ?? implementPreset.modelId,
-      ),
-  );
-  const reviewPreset = distinctReviewPreset ?? implementPreset;
-  const configuredPrWriterPreset =
-    config.roles["pr-writer"]?.harness === provider && config.roles["pr-writer"].preset !== undefined
-      ? config.registry.models[config.roles["pr-writer"].preset]
-      : undefined;
-  const defaultPrWriterKey = config.registry.defaultPrWriterPresets?.[provider];
-  const defaultPrWriterPreset =
-    defaultPrWriterKey !== undefined ? config.registry.models[defaultPrWriterKey] : undefined;
-  const prWriterPreset =
-    config.prCopyMode === "llm"
-      ? (configuredPrWriterPreset !== undefined &&
-        configuredPrWriterPreset.harness === provider &&
-        configuredPrWriterPreset.allowedRoles.includes("pr-writer")
-          ? configuredPrWriterPreset
-          : defaultPrWriterPreset !== undefined &&
-              defaultPrWriterPreset.harness === provider &&
-              defaultPrWriterPreset.allowedRoles.includes("pr-writer")
-            ? defaultPrWriterPreset
-            : presets.find((p) => p.allowedRoles.includes("pr-writer")))
-      : undefined;
 
   const harnessDef = config.registry.harnesses[provider];
   const implementCredentialMode =
@@ -121,23 +99,48 @@ const scopeConfigToProvider = (config: ResolvedRunnerConfig, provider: HarnessId
       harness: provider,
       modelId: preset.modelId,
       underlyingModel: preset.underlyingModel ?? preset.modelId,
-      verified: preset.verified,
+      verified: lookupModelVerification(provider, preset.modelId, preset.key, preset.verified, config.verifiedCapabilities),
       credentialMode,
       effortSupport: preset.defaultEffort !== undefined ? harnessDef.effortSupport : "not-requested",
       limits: existingRole?.limits ?? config.registry.defaultRoleLimits[role],
       ...(preset.defaultEffort !== undefined ? { effort: preset.defaultEffort } : {}),
     };
   };
-  const includePrWriter = config.prCopyMode === "llm" && prWriterPreset !== undefined;
+  const configured = (role: Role): ResolvedRoleAssignment | undefined => {
+    const existing = config.roles[role];
+    return existing?.harness === provider ? existing : undefined;
+  };
+
+  const implement = configured("implement") ?? makeRole("implement", implementPreset);
+  const fix = configured("fix") ?? makeRole("fix", implementPreset);
+  const distinctReviewPreset = presets.find(
+    (p) => p.allowedRoles.includes("review") && !sameUnderlyingModel(p.underlyingModel ?? p.modelId, implement.underlyingModel),
+  );
+  const review = configured("review") ?? makeRole("review", distinctReviewPreset ?? implementPreset);
+
+  const defaultPrWriterKey = config.registry.defaultPrWriterPresets?.[provider];
+  const defaultPrWriterPreset =
+    defaultPrWriterKey !== undefined ? config.registry.models[defaultPrWriterKey] : undefined;
+  const prWriterPreset =
+    defaultPrWriterPreset !== undefined &&
+    defaultPrWriterPreset.harness === provider &&
+    defaultPrWriterPreset.allowedRoles.includes("pr-writer")
+      ? defaultPrWriterPreset
+      : presets.find((p) => p.allowedRoles.includes("pr-writer"));
+  const prWriter =
+    config.prCopyMode === "llm"
+      ? (configured("pr-writer") ?? (prWriterPreset === undefined ? undefined : makeRole("pr-writer", prWriterPreset)))
+      : undefined;
+
   return {
     ...config,
-    prCopyMode: includePrWriter ? "llm" : "deterministic",
-    requireDistinctReviewer: distinctReviewPreset !== undefined,
+    prCopyMode: prWriter === undefined ? "deterministic" : "llm",
+    requireDistinctReviewer: !sameUnderlyingModel(review.underlyingModel, implement.underlyingModel),
     roles: {
-      implement: makeRole("implement", implementPreset),
-      fix: makeRole("fix", implementPreset),
-      review: makeRole("review", reviewPreset),
-      ...(includePrWriter ? { "pr-writer": makeRole("pr-writer", prWriterPreset) } : {}),
+      implement,
+      fix,
+      review,
+      ...(prWriter === undefined ? {} : { "pr-writer": prWriter }),
     },
   };
 };

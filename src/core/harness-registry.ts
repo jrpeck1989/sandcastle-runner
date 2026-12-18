@@ -791,7 +791,8 @@ export const applyRegistryOverrides = (base: HarnessRegistry, overrides?: Regist
   };
 };
 
-const lookupModelVerification = (
+/** Whether a model counts as verified, after the config's `verifiedCapabilities.models` overrides. */
+export const lookupModelVerification = (
   harness: HarnessId,
   modelId: string,
   presetKey: string | undefined,
