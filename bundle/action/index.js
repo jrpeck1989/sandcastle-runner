@@ -82309,8 +82309,9 @@ var runTicket = async (deps) => {
   const selectTicket = deps.selectTicket ?? selectForImplementation;
   const effectivePublisher = deps.publisher ?? deps.gitHost?.publisher;
   const effectiveCheckReporter = deps.checkReporter ?? deps.gitHost?.checkReporter;
-  const activePublisher = deps.stopAfterVerify !== true && deps.stopAfterReview !== true ? effectivePublisher : void 0;
-  const shouldPublish = activePublisher !== void 0;
+  const stopsBeforePrCopy = deps.stopAfterVerify === true || deps.stopAfterReview === true;
+  const activePublisher = !stopsBeforePrCopy && deps.stopAfterPrCopy !== true ? effectivePublisher : void 0;
+  const runsPrCopy = activePublisher !== void 0 || !stopsBeforePrCopy && deps.stopAfterPrCopy === true;
   const approvalCheckName = deps.approvalCheckName ?? policy.approval.checkName;
   const skippedCheckReport = {
     status: "skipped",
@@ -82764,7 +82765,7 @@ var runTicket = async (deps) => {
     reviewCredentials = revCreds.env;
     fixCredentials = fCreds.env;
   }
-  if (shouldPublish && deps.config.prCopyMode === "llm" && prWriterAssignment !== void 0) {
+  if (runsPrCopy && deps.config.prCopyMode === "llm" && prWriterAssignment !== void 0) {
     const prCreds = resolveIsolatedRoleEnv(prWriterAssignment, deps.preflight.hostEnv, deps.config);
     if (!prCreds.ok) return refuse("preflight", prCreds.reasons, report);
     prWriterCredentials = prCreds.env;
@@ -82939,7 +82940,7 @@ var runTicket = async (deps) => {
       runId,
       timestamp: clock3.nowIso()
     });
-    if (deps.stopAfterVerify !== true && !shouldPublish && resumeDecision.checkpoint.stage === "reviewed" && resumeDecision.skipVerify && resumeDecision.checkpoint.headSha !== null && resumeDecision.checkpoint.reviewState?.approvedEvidence !== void 0) {
+    if (deps.stopAfterVerify !== true && !runsPrCopy && resumeDecision.checkpoint.stage === "reviewed" && resumeDecision.skipVerify && resumeDecision.checkpoint.headSha !== null && resumeDecision.checkpoint.reviewState?.approvedEvidence !== void 0) {
       const approval = resumeDecision.checkpoint.reviewState.approvedEvidence;
       const approvalCheck = validateReviewApproval(approval, {
         baseBranch: plan.base.branch,
@@ -83468,7 +83469,7 @@ var runTicket = async (deps) => {
             runId,
             timestamp: clock3.nowIso()
           });
-          if (activePublisher === void 0) {
+          if (!runsPrCopy) {
             return {
               outcome: "approved",
               ticketId: deps.ticketId,
@@ -83604,7 +83605,7 @@ var runTicket = async (deps) => {
             ...prCopy.warnings.length > 0 ? { warnings: prCopy.warnings } : {},
             ...prCopy.neutralisedClosingKeywords.length > 0 ? { neutralisedClosingKeywords: prCopy.neutralisedClosingKeywords } : {}
           };
-          await saveCheckpoint("pr-copied", {
+          const prCopiedCheckpoint = await saveCheckpoint("pr-copied", {
             base: plan.base,
             headSha: currentHead,
             round,
@@ -83613,6 +83614,27 @@ var runTicket = async (deps) => {
             reviewState: currentReviewState(approval),
             prCopyState
           });
+          if (activePublisher === void 0) {
+            return {
+              outcome: "approved",
+              ticketId: deps.ticketId,
+              displayId,
+              issue: issueNumber,
+              branch,
+              base: plan.base,
+              head: currentHead,
+              resumed,
+              resumedFromCheckpoint,
+              newCommits: totalNewCommits,
+              fixCyclesRun,
+              check: lastCheck,
+              review: reviewRecord,
+              approval,
+              prCopy,
+              checkpoint: prCopiedCheckpoint,
+              next: "publish"
+            };
+          }
           const prePublishDrift = await checkForBaseDrift("before PR publication");
           if (prePublishDrift !== null) {
             return await parkReviewBlock([prePublishDrift]);
@@ -88489,6 +88511,7 @@ var createSimulatedFactory = async (options = {}) => {
       ...runOptions.prWriterLimits === void 0 ? {} : { prWriterLimits: runOptions.prWriterLimits },
       ...runOptions.stopAfterVerify === void 0 ? {} : { stopAfterVerify: runOptions.stopAfterVerify },
       ...runOptions.stopAfterReview === void 0 ? {} : { stopAfterReview: runOptions.stopAfterReview },
+      ...runOptions.stopAfterPrCopy === void 0 ? {} : { stopAfterPrCopy: runOptions.stopAfterPrCopy },
       ...runOptions.runUrl === void 0 ? {} : { runUrl: runOptions.runUrl }
     });
     return withRunLedger(
@@ -92645,7 +92668,9 @@ var runEngineerStage = async ({ cwd, env }) => {
         behaviour: "complete",
         reviewerBehaviour: "approve-first",
         stopAfterVerify: roleScope === "implement",
-        stopAfterReview: roleScope === "review"
+        stopAfterReview: roleScope === "review",
+        // Publish runs in its own job, so the engineer stops once the PR copy is written.
+        stopAfterPrCopy: roleScope === "all" || roleScope === "pr-writer"
       });
       const approved = result2.outcome === "approved" || result2.outcome === "published";
       let checkpointPath = "";

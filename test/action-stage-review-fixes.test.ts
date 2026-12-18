@@ -229,3 +229,39 @@ describe("Plan & Claim base bundle (STD-11 / SPEC-7)", () => {
     expect(missing.ok).toBe(false);
   }, 30_000);
 });
+
+describe("simulated engineer PR copy (SPEC-6)", () => {
+  it.each(["all", "pr-writer"] as const)("runs the PR copywriter for role scope %s and stops before publishing", async (roleScope) => {
+    const workspace = tempDir("sandcastle-sim-engineer-");
+    writeFileSync(join(workspace, "sandcastle-runner.config.json"), JSON.stringify({ schemaVersion: 1, checks: { command: "true" } }));
+    const artifactDir = join(workspace, "artifacts");
+    const planned = await runActionStage({
+      cwd: workspace,
+      env: { INPUT_STAGE: "plan-claim", INPUT_MODE: "simulated", "INPUT_ARTIFACT-DIR": artifactDir },
+    });
+    expect(planned.exitCode).toBe(0);
+    const outputFile = join(workspace, "github-output.txt");
+    writeFileSync(outputFile, "");
+    const engineered = await runActionStage({
+      cwd: workspace,
+      env: {
+        INPUT_STAGE: "engineer",
+        INPUT_MODE: "simulated",
+        "INPUT_ROLE-SCOPE": roleScope,
+        "INPUT_ARTIFACT-DIR": artifactDir,
+        "INPUT_PLAN-PATH": join(artifactDir, "delivery-plan.json"),
+        GITHUB_OUTPUT: outputFile,
+      },
+    });
+    expect(engineered.exitCode).toBe(0);
+    const checkpoint = JSON.parse(readFileSync(join(artifactDir, "checkpoint.json"), "utf8")) as {
+      stage: string;
+      prCopyState?: { mode: string };
+      publicationState?: unknown;
+    };
+    expect(checkpoint.stage).toBe("pr-copied");
+    expect(checkpoint.prCopyState?.mode).toBe("llm");
+    expect(checkpoint.publicationState).toBeUndefined();
+    expect(readFileSync(outputFile, "utf8")).toContain("approved");
+  }, 60_000);
+});

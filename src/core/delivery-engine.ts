@@ -172,6 +172,8 @@ interface RunTicketDepsBase {
   readonly stopAfterVerify?: boolean;
   /** When true, stops after independent review approval and returns `approved` without running pr-copy/publish/report. */
   readonly stopAfterReview?: boolean;
+  /** When true, runs pr-copy after approval (saving `checkpoint.prCopyState`) and returns `approved` before publishing. */
+  readonly stopAfterPrCopy?: boolean;
   /**
    * Set when no identity able to write GitHub Checks takes part, as in a local
    * run. The published PR is then the end of the run: the ticket moves to
@@ -267,7 +269,9 @@ export interface ApprovedResult {
   readonly review: ReviewRecord;
   readonly approval: ApprovedReviewEvidence;
   readonly checkpoint?: CheckpointRecord;
-  readonly next: "pr-copy";
+  /** Set when the run stopped after pr-copy (`stopAfterPrCopy`). */
+  readonly prCopy?: GeneratedPrCopy;
+  readonly next: "pr-copy" | "publish";
 }
 
 export type CheckReportOutcome =
@@ -445,9 +449,10 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   const selectTicket = deps.selectTicket ?? selectForImplementation;
   const effectivePublisher = deps.publisher ?? deps.gitHost?.publisher;
   const effectiveCheckReporter = deps.checkReporter ?? deps.gitHost?.checkReporter;
+  const stopsBeforePrCopy = deps.stopAfterVerify === true || deps.stopAfterReview === true;
   const activePublisher: GitHostPublisher | undefined =
-    deps.stopAfterVerify !== true && deps.stopAfterReview !== true ? effectivePublisher : undefined;
-  const shouldPublish = activePublisher !== undefined;
+    !stopsBeforePrCopy && deps.stopAfterPrCopy !== true ? effectivePublisher : undefined;
+  const runsPrCopy = activePublisher !== undefined || (!stopsBeforePrCopy && deps.stopAfterPrCopy === true);
   const approvalCheckName = deps.approvalCheckName ?? policy.approval.checkName;
   const skippedCheckReport: CheckReportOutcome = {
     status: "skipped",
@@ -997,7 +1002,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     reviewCredentials = revCreds.env;
     fixCredentials = fCreds.env;
   }
-  if (shouldPublish && deps.config.prCopyMode === "llm" && prWriterAssignment !== undefined) {
+  if (runsPrCopy && deps.config.prCopyMode === "llm" && prWriterAssignment !== undefined) {
     const prCreds = resolveIsolatedRoleEnv(prWriterAssignment, deps.preflight.hostEnv, deps.config);
     if (!prCreds.ok) return refuse("preflight", prCreds.reasons, report);
     prWriterCredentials = prCreds.env;
@@ -1211,7 +1216,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     // With a publisher the run continues instead, so an approval reached without one can still become a PR.
     if (
       deps.stopAfterVerify !== true &&
-      !shouldPublish &&
+      !runsPrCopy &&
       resumeDecision.checkpoint.stage === "reviewed" &&
       resumeDecision.skipVerify &&
       resumeDecision.checkpoint.headSha !== null &&
@@ -1845,7 +1850,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             timestamp: clock.nowIso(),
           });
 
-          if (activePublisher === undefined) {
+          if (!runsPrCopy) {
             return {
               outcome: "approved",
               ticketId: deps.ticketId,
@@ -1997,7 +2002,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
               : {}),
           };
 
-          await saveCheckpoint("pr-copied", {
+          const prCopiedCheckpoint = await saveCheckpoint("pr-copied", {
             base: plan.base,
             headSha: currentHead,
             round,
@@ -2006,6 +2011,28 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             reviewState: currentReviewState(approval),
             prCopyState,
           });
+
+          if (activePublisher === undefined) {
+            return {
+              outcome: "approved",
+              ticketId: deps.ticketId,
+              displayId,
+              issue: issueNumber,
+              branch,
+              base: plan.base,
+              head: currentHead,
+              resumed,
+              resumedFromCheckpoint,
+              newCommits: totalNewCommits,
+              fixCyclesRun,
+              check: lastCheck,
+              review: reviewRecord,
+              approval,
+              prCopy,
+              checkpoint: prCopiedCheckpoint,
+              next: "publish",
+            };
+          }
 
           // 13. Publish stage (Contents + PR + Issues authority; never Checks write; never auto-merge).
           const prePublishDrift = await checkForBaseDrift("before PR publication");

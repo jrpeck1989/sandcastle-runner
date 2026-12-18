@@ -71,6 +71,7 @@ export interface SimulatedRunOptions {
   readonly prWriterBehaviour?: PrWriterBehaviour;
   readonly stopAfterVerify?: boolean;
   readonly stopAfterReview?: boolean;
+  readonly stopAfterPrCopy?: boolean;
   readonly config?: ResolvedRunnerConfig;
   readonly unverifiedImplementModel?: boolean;
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
@@ -324,6 +325,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       ...(runOptions.prWriterLimits === undefined ? {} : { prWriterLimits: runOptions.prWriterLimits }),
       ...(runOptions.stopAfterVerify === undefined ? {} : { stopAfterVerify: runOptions.stopAfterVerify }),
       ...(runOptions.stopAfterReview === undefined ? {} : { stopAfterReview: runOptions.stopAfterReview }),
+      ...(runOptions.stopAfterPrCopy === undefined ? {} : { stopAfterPrCopy: runOptions.stopAfterPrCopy }),
       ...(runOptions.runUrl === undefined ? {} : { runUrl: runOptions.runUrl }),
     });
 

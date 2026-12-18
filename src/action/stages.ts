@@ -498,6 +498,8 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
         reviewerBehaviour: "approve-first",
         stopAfterVerify: roleScope === "implement",
         stopAfterReview: roleScope === "review",
+        // Publish runs in its own job, so the engineer stops once the PR copy is written.
+        stopAfterPrCopy: roleScope === "all" || roleScope === "pr-writer",
       });
 
       const approved = result.outcome === "approved" || result.outcome === "published";
