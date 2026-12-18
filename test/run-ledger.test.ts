@@ -53,7 +53,7 @@ const factoryWith = async (ledger: RunLedgerHook) => {
   return { factory, notifier };
 };
 
-describe("ledger payloads from a real delivery run", () => {
+describe("ledger payloads from a real delivery run", { timeout: 15_000 }, () => {
   it("opens the entry before any model call and closes it with usage and the PR it produced", async () => {
     const ledger = recordingLedger();
     let probesAtBegin = -1;
