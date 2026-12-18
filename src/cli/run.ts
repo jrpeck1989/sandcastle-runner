@@ -3,7 +3,7 @@
  * stage commands designed to compose cleanly with the 4-job GitHub Actions
  * security boundary (Plan & Claim, Engineer, Publish, Report).
  */
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
 import {
@@ -18,8 +18,8 @@ import {
   type PublicationCheckpointState,
 } from "../core/checkpoint.ts";
 import type { RunMode } from "../core/claim-gate.ts";
+import type { ContainerRuntime } from "../core/config-schema.ts";
 import { allProviderCredentialNames } from "../core/credential-guard.ts";
-import type { RunTicketResult } from "../core/delivery-engine.ts";
 import type { GitHostCheckReporter, GitHostPublisher } from "../core/engine-ports.ts";
 import { checkSandboxEnvFile } from "../core/env-guard.ts";
 import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
@@ -30,6 +30,8 @@ import {
 } from "../core/publish-report.ts";
 import { sanitise, secretValuesFrom } from "../core/redaction.ts";
 import type { CliResult } from "./index.ts";
+import { runLocalDelivery } from "./run-local.ts";
+import { exitCodeFor, formatRunTicketJson, refuseToStart, writeRunSummary } from "./run-output.ts";
 
 export interface RunCliOptions {
   readonly cwd?: string;
@@ -38,6 +40,10 @@ export interface RunCliOptions {
   readonly publisher?: GitHostPublisher;
   readonly checkReporter?: GitHostCheckReporter;
   readonly writeStepSummary?: (markdown: string) => void;
+  /** Receives redacted progress lines while a local run is working. */
+  readonly onProgress?: (line: string) => void;
+  /** Stops a local run early. Without it, the first Ctrl-C or SIGTERM does. */
+  readonly interrupt?: AbortSignal;
 }
 
 const takeFlagValue = (args: readonly string[], index: number, flag: string): string => {
@@ -69,83 +75,6 @@ const readCheckpointFile = (
   return parseCheckpointRecord(raw);
 };
 
-const formatRunTicketJson = (result: RunTicketResult) => {
-  if (result.outcome === "refused") {
-    return {
-      outcome: result.outcome,
-      ticketId: result.ticketId,
-      displayId: result.displayId,
-      stage: result.stage,
-      reasons: result.reasons,
-    };
-  }
-  if (result.outcome === "blocked") {
-    return {
-      outcome: result.outcome,
-      ticketId: result.ticketId,
-      displayId: result.displayId,
-      branch: result.branch,
-      head: result.head,
-      reasons: result.reasons,
-      ...(result.recoveryRef === undefined ? {} : { recoveryRef: result.recoveryRef }),
-      handover: result.handover,
-    };
-  }
-  if (result.outcome === "ready-for-review") {
-    return {
-      outcome: result.outcome,
-      ticketId: result.ticketId,
-      displayId: result.displayId,
-      branch: result.branch,
-      base: result.base,
-      head: result.head,
-      next: result.next,
-    };
-  }
-  if (result.outcome === "approved") {
-    return {
-      outcome: result.outcome,
-      ticketId: result.ticketId,
-      displayId: result.displayId,
-      branch: result.branch,
-      base: result.base,
-      head: result.head,
-      fixCyclesRun: result.fixCyclesRun,
-      approval: result.approval,
-      next: result.next,
-    };
-  }
-  return {
-    outcome: result.outcome,
-    ticketId: result.ticketId,
-    displayId: result.displayId,
-    branch: result.branch,
-    base: result.base,
-    head: result.head,
-    fixCyclesRun: result.fixCyclesRun,
-    publishAction: result.publishAction,
-    autoMerge: result.autoMerge,
-    pull: {
-      number: result.pull.number,
-      url: result.pull.url,
-      title: result.pull.title,
-      baseRef: result.pull.baseRef,
-      baseSha: result.pull.baseSha,
-      headRef: result.pull.headRef,
-      headSha: result.pull.headSha,
-    },
-    prCopy: {
-      mode: result.prCopy.mode,
-      reviewRecordIncluded: result.prCopy.reviewRecordIncluded,
-      warnings: result.prCopy.warnings,
-      neutralisedClosingKeywords: result.prCopy.neutralisedClosingKeywords,
-    },
-    checkReport: result.checkReport,
-    stageUpdated: result.stageUpdated,
-    next: result.next,
-  };
-};
-
 /**
  * Executes the full single-ticket `run` CLI command:
  * `preflight -> claim -> implement -> verify -> review <-> fix -> pr-copy -> publish -> report`.
@@ -158,7 +87,10 @@ export const runDeliveryCommand = async (
   const env = options.env ?? process.env;
   const hostSecrets = secretValuesFrom(env);
 
-  let mode: RunMode = "simulated";
+  let requestedMode: RunMode | undefined;
+  let profile: "local" | undefined;
+  let runtime: ContainerRuntime | undefined;
+  let stateDir: string | undefined;
   let ticketId: string | undefined;
   let configPath: string | undefined;
   let repo: string | undefined;
@@ -177,7 +109,24 @@ export const runDeliveryCommand = async (
         if (val !== "simulated" && val !== "live") {
           throw new Error(`Invalid --mode "${val}". Use "simulated" or "live".`);
         }
-        mode = val;
+        requestedMode = val;
+        i += 1;
+      } else if (arg === "--profile") {
+        const val = takeFlagValue(args, i, "--profile");
+        if (val !== "local") {
+          throw new Error(`Invalid --profile "${val}". Use "local"; CI runs use the separate workflow stages.`);
+        }
+        profile = val;
+        i += 1;
+      } else if (arg === "--runtime") {
+        const val = takeFlagValue(args, i, "--runtime");
+        if (val !== "docker" && val !== "podman") {
+          throw new Error(`Invalid --runtime "${val}". Use "docker" or "podman".`);
+        }
+        runtime = val;
+        i += 1;
+      } else if (arg === "--state-dir") {
+        stateDir = takeFlagValue(args, i, "--state-dir");
         i += 1;
       } else if (arg === "--ticket" || arg === "--issue") {
         ticketId = takeFlagValue(args, i, arg);
@@ -204,6 +153,15 @@ export const runDeliveryCommand = async (
         throw new Error(`Unknown run option "${arg}".`);
       }
     }
+    if (profile === "local" && requestedMode === "simulated") {
+      throw new Error("--profile local runs real models, so it cannot be combined with --mode simulated.");
+    }
+    if (profile === undefined && (runtime !== undefined || stateDir !== undefined)) {
+      throw new Error("--runtime and --state-dir only apply to --profile local.");
+    }
+    if ((baseBranch === undefined) !== (baseSha === undefined)) {
+      throw new Error("--base-branch and --base-sha must be given together.");
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return { exitCode: 1, stdout: "", stderr: `${sanitise(message, hostSecrets, 500)}\n` };
@@ -220,7 +178,24 @@ export const runDeliveryCommand = async (
   }
   const { config } = loadedConfig;
 
-  if (mode === "live") {
+  if (profile === "local") {
+    return runLocalDelivery(
+      {
+        config,
+        json,
+        stopAfterVerify,
+        stopAfterReview,
+        ...(ticketId === undefined ? {} : { ticketId }),
+        ...(repo === undefined ? {} : { repo }),
+        ...(runtime === undefined ? {} : { runtime }),
+        ...(stateDir === undefined ? {} : { stateDir }),
+        ...(baseBranch === undefined || baseSha === undefined ? {} : { baseOverride: { branch: baseBranch, sha: baseSha } }),
+      },
+      options,
+    );
+  }
+
+  if (requestedMode === "live") {
     const targetRepo = repo ?? env.GITHUB_REPOSITORY;
     const problems: string[] = [];
     if (targetRepo === undefined || targetRepo.trim() === "") {
@@ -237,18 +212,10 @@ export const runDeliveryCommand = async (
     problems.push(...checkSandboxEnvFile(sandboxEnvFile));
     if (problems.length === 0) {
       problems.push(
-        "Live single-process execution requires an active sandbox runtime profile; run `sandcastle-runner preflight --mode live` first or invoke the separated CI jobs (`publish` / `report`).",
+        "Live single-process execution requires an active sandbox runtime profile; run it on your own machine with `--profile local`, or invoke the separated CI jobs (`publish` / `report`).",
       );
     }
-    const safe = problems.map((p) => sanitise(p, hostSecrets, 500));
-    if (json) {
-      return {
-        exitCode: 1,
-        stdout: `${JSON.stringify({ outcome: "refused", stage: "startup", reasons: safe }, null, 2)}\n`,
-        stderr: "",
-      };
-    }
-    return { exitCode: 1, stdout: "", stderr: `${safe.join("\n")}\n` };
+    return refuseToStart(problems, hostSecrets, json);
   }
 
   // Simulated mode: enforce zero real provider credentials, then run the full end-to-end delivery pipeline.
@@ -263,15 +230,7 @@ export const runDeliveryCommand = async (
   const sandboxEnvFile = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : undefined;
   startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile));
   if (startupProblems.length > 0) {
-    const safe = startupProblems.map((p) => sanitise(p, hostSecrets, 500));
-    if (json) {
-      return {
-        exitCode: 1,
-        stdout: `${JSON.stringify({ outcome: "refused", stage: "startup", reasons: safe }, null, 2)}\n`,
-        stderr: "",
-      };
-    }
-    return { exitCode: 1, stdout: "", stderr: `${safe.join("\n")}\n` };
+    return refuseToStart(startupProblems, hostSecrets, json);
   }
 
   const factory = await createSimulatedFactory({
@@ -290,11 +249,7 @@ export const runDeliveryCommand = async (
       ...(baseBranch !== undefined && baseSha !== undefined ? { baseOverride: { branch: baseBranch, sha: baseSha } } : {}),
     });
 
-    const succeeded =
-      result.outcome === "ready-for-review" ||
-      result.outcome === "approved" ||
-      (result.outcome === "published" && result.checkReport.status !== "failed");
-    const exitCode = succeeded ? 0 : 1;
+    const exitCode = exitCodeFor(result);
 
     if (json) {
       return { exitCode, stdout: `${JSON.stringify(formatRunTicketJson(result), null, 2)}\n`, stderr: "" };
@@ -308,14 +263,7 @@ export const runDeliveryCommand = async (
       "",
     ].join("\n");
 
-    if (options.writeStepSummary !== undefined) {
-      options.writeStepSummary(markdown);
-    } else {
-      const summaryPath = env.GITHUB_STEP_SUMMARY;
-      if (summaryPath !== undefined && summaryPath !== "") {
-        appendFileSync(summaryPath, markdown);
-      }
-    }
+    writeRunSummary(markdown, options);
 
     return { exitCode, stdout: markdown, stderr: "" };
   } finally {

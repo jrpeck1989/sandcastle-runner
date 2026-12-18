@@ -9,6 +9,8 @@ export * from "./notifiers.ts";
 export * from "./ledger-command.ts";
 export * from "./usage-recorder.ts";
 export * from "./git-workspace.ts";
+export * from "./recovery-git-host.ts";
+export * from "./local-profile.ts";
 export * from "./temp-project.ts";
 export * from "./github-http.ts";
 export * from "./github-host.ts";

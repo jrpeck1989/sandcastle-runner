@@ -41,10 +41,10 @@ import {
 import { createSimulatedGitHost, type SimulatedGitHost } from "../core/simulated-git-host.ts";
 import { createSimulatedTracker, type SimulatedTracker } from "../core/simulated-tracker.ts";
 import { createFileCheckpointStore, type FileCheckpointStore } from "./checkpoint-store.ts";
-import { gitTry } from "./git.ts";
 import { gitWorkspace } from "./git-workspace.ts";
 import { createSimulatedProcessProbe } from "./preflight-probes.ts";
 import { runProcess } from "./process-run.ts";
+import { createRecoveryGitHost } from "./recovery-git-host.ts";
 import { loadBundledSkills } from "./skills-loader.ts";
 import { createTempProject, type TempProject } from "./temp-project.ts";
 import { assignmentFor, createUsageRecorder } from "./usage-recorder.ts";
@@ -124,29 +124,6 @@ export const dummyHostEnvForConfig = (config: ResolvedRunnerConfig): Record<stri
   return env;
 };
 
-/** Creates a local GitHost that saves non-force recovery branches to `origin` without ever touching the default branch. */
-const createLocalRecoveryGitHost = (project: TempProject): GitHost => ({
-  saveRecoveryBranch: async ({ recoveryBranch, commitSha, defaultBranch }) => {
-    if (recoveryBranch === defaultBranch || recoveryBranch === `refs/heads/${defaultBranch}`) {
-      return { ok: false, detail: `refused to write recovery branch onto default branch "${defaultBranch}"` };
-    }
-    const targetRef = recoveryBranch.startsWith("refs/heads/") ? recoveryBranch : `refs/heads/${recoveryBranch}`;
-    // Non-force push with empty old-ref expectation: never overwrites an existing branch.
-    const existing = await gitTry(["ls-remote", "origin", targetRef], { cwd: project.repoDir, env: project.gitEnv });
-    if (existing.code === 0 && existing.stdout.trim() !== "") {
-      return { ok: false, detail: `recovery ref "${targetRef}" already exists` };
-    }
-    const pushed = await gitTry(["push", "origin", `${commitSha}:${targetRef}`], {
-      cwd: project.repoDir,
-      env: project.gitEnv,
-    });
-    if (pushed.code !== 0) {
-      return { ok: false, detail: pushed.stderr.trim() || `git push exited with ${String(pushed.code)}` };
-    }
-    return { ok: true, recoveryRef: targetRef };
-  },
-});
-
 export const createSimulatedFactory = async (options: SimulatedFactoryOptions = {}): Promise<SimulatedFactory> => {
   const config = options.config ?? defaultSimConfig();
   const skills = loadBundledSkills();
@@ -172,7 +149,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       : undefined;
 
   const gitHost: GitHost = {
-    ...createLocalRecoveryGitHost(project),
+    ...createRecoveryGitHost(project),
     ...(simulatedGitHost === undefined
       ? {}
       : {

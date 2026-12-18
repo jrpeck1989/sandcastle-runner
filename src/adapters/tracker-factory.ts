@@ -1,24 +1,27 @@
 /**
- * Strictly read-only `IssueTracker` factory resolving `github-issues`,
- * `linear`, and `local-markdown` adapters from validated runner configuration.
+ * `IssueTracker` factories resolving `github-issues`, `linear`, and
+ * `local-markdown` adapters from validated runner configuration.
  *
- * Used by `preview` and pre-claim inspection to guarantee zero remote or disk
- * mutations across every supported tracker.
+ * `createReadOnlyTrackerFromConfig` is strictly read-only, so `preview` and
+ * pre-claim inspection cannot write anywhere. `createTrackerFromConfig` also
+ * moves labels and posts handovers, for delivery runs.
  */
 import { resolve } from "node:path";
 import type { ResolvedRunnerConfig } from "../core/config-schema.ts";
 import {
   queuePolicyFromConfig,
   resolveDoneLabel,
+  type IssueTracker,
   type QueuePolicy,
   type ReadOnlyIssueTracker,
 } from "../core/issue-tracker.ts";
+import type { Evidence } from "../core/pull-evidence.ts";
 import { parseRepositorySlug } from "../core/queue-preview.ts";
-import { createGitHubReadOnlyTransport } from "./github-http.ts";
-import { createReadOnlyGitHubIssueTracker } from "./github-issues-tracker.ts";
-import { createLinearReadOnlyTransport } from "./linear-http.ts";
-import { createReadOnlyLinearIssueTracker, type DefaultBranchRef } from "./linear-tracker.ts";
-import { createReadOnlyLocalMarkdownTracker } from "./local-markdown-tracker.ts";
+import { createGitHubHttpClient, createGitHubReadOnlyTransport } from "./github-http.ts";
+import { createGitHubIssueTracker, createReadOnlyGitHubIssueTracker } from "./github-issues-tracker.ts";
+import { createLinearReadOnlyTransport, createLinearTransport } from "./linear-http.ts";
+import { createLinearIssueTracker, createReadOnlyLinearIssueTracker, type DefaultBranchRef } from "./linear-tracker.ts";
+import { createLocalMarkdownTracker, createReadOnlyLocalMarkdownTracker } from "./local-markdown-tracker.ts";
 
 export interface ReadOnlyTrackerFactoryOptions {
   readonly config: Pick<ResolvedRunnerConfig, "tracker" | "stack">;
@@ -81,5 +84,50 @@ export const createReadOnlyTrackerFromConfig = (
         ...(options.defaultBranch !== undefined ? { defaultBranch: options.defaultBranch } : {}),
       });
     }
+  }
+};
+
+export interface TrackerFactoryOptions {
+  readonly config: Pick<ResolvedRunnerConfig, "tracker" | "stack">;
+  readonly cwd: string;
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly policy?: QueuePolicy;
+  readonly repo?: string;
+  /** Read on every snapshot, so a run never works from a stale base. GitHub Issues reads its own. */
+  readonly defaultBranch: () => Promise<Evidence<DefaultBranchRef>>;
+  readonly fetchFn?: typeof fetch;
+}
+
+/** Instantiates the writable `IssueTracker` matching `config.tracker.type`, or throws with what is missing. */
+export const createTrackerFromConfig = (options: TrackerFactoryOptions): IssueTracker => {
+  const { config, cwd, env, defaultBranch } = options;
+  const policy = options.policy ?? queuePolicyFromConfig(config);
+
+  switch (config.tracker.type) {
+    case "github-issues": {
+      const token = (env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "").trim();
+      if (token === "") throw new Error("Set GITHUB_TOKEN or GH_TOKEN to a token that can write issues and pull requests.");
+      if (options.repo === undefined) throw new Error("Missing repository slug: pass --repo <owner/name> or set GITHUB_REPOSITORY.");
+      const client = createGitHubHttpClient(token, options.fetchFn);
+      return createGitHubIssueTracker({ repo: parseRepositorySlug(options.repo), client, policy });
+    }
+    case "linear": {
+      const apiKey = (env.LINEAR_API_KEY ?? "").trim();
+      if (apiKey === "") throw new Error("Set LINEAR_API_KEY in the host environment.");
+      const teamKey = (config.tracker.teamKey ?? env.LINEAR_TEAM_KEY ?? "").trim();
+      return createLinearIssueTracker({
+        ...(teamKey === "" ? {} : { teamKey }),
+        request: createLinearTransport(apiKey, options.fetchFn === undefined ? {} : { fetchFn: options.fetchFn }),
+        policy,
+        doneLabel: resolveDoneLabel(config.tracker),
+        defaultBranch,
+      });
+    }
+    case "local-markdown":
+      return createLocalMarkdownTracker({
+        directory: resolve(cwd, config.tracker.directory ?? "tickets"),
+        policy,
+        defaultBranch,
+      });
   }
 };

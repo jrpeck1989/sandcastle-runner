@@ -50,6 +50,9 @@ const USAGE = [
   "  sandcastle-runner simulate [--scenario <name|all>] [--list] [--keep] [--config <path>] [--json]",
   "  sandcastle-runner run [--mode simulated|live] [--ticket <id>] [--repo <owner/name>] [--config <path>]",
   "                        [--base-branch <branch> --base-sha <sha>] [--stop-after-verify] [--stop-after-review] [--json]",
+  "  sandcastle-runner run --profile local --ticket <id> [--runtime docker|podman] [--repo <owner/name>]",
+  "                        [--config <path>] [--state-dir <path>] [--base-branch <branch> --base-sha <sha>]",
+  "                        [--stop-after-verify] [--stop-after-review] [--json]",
   "  sandcastle-runner publish --checkpoint <path> [--repo <owner/name>] [--json]",
   "  sandcastle-runner report --checkpoint <path> [--repo <owner/name>] [--pr <n>] [--check-name <name>] [--json]",
   "  sandcastle-runner --help",
@@ -188,7 +191,11 @@ export const runCliAsync = async (args: readonly string[], options: CliRunOption
 };
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  runCliAsync(process.argv.slice(2)).then(
+  runCliAsync(process.argv.slice(2), {
+    onProgress: (line) => {
+      process.stderr.write(`${line}\n`);
+    },
+  }).then(
     (result) => {
       if (result.stdout !== "") process.stdout.write(result.stdout);
       if (result.stderr !== "") process.stderr.write(result.stderr);
