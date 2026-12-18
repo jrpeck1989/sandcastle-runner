@@ -155,6 +155,10 @@ interface RunTicketDepsBase {
   readonly queuePolicy?: QueuePolicy;
   /** Optional explicit base branch override for lightweight PR stacking. */
   readonly baseOverride?: BaseRef;
+  /** Replaces queue-preview selection, e.g. to resume a ticket that already has an open PR. */
+  readonly selectTicket?: TicketSelector;
+  /** Replaces `config.maxFixCycles` for this run, e.g. for a formal change request. */
+  readonly fixBudget?: FixBudget;
   readonly preflight: RunTicketPreflightInput;
   readonly prompt: RunTicketPromptConfig;
   readonly agentLimits?: ExecutionLimits;
@@ -302,6 +306,17 @@ export type TicketSelection =
   | { readonly ok: true; readonly ticket: TrackedTicket; readonly base: BaseRef }
   | { readonly ok: false; readonly reason: string };
 
+export type TicketSelector = (snapshot: QueueSnapshot, ticketId: TicketId, baseOverride?: BaseRef) => TicketSelection;
+
+export interface FixBudget {
+  readonly maxFixCycles: number;
+  /** Cycles already spent, counted even when the checkpoint that recorded them is gone. */
+  readonly alreadyRun: number;
+  readonly exhaustedCode: BlockCode;
+  /** Added to the handover when the budget runs out. */
+  readonly exhaustedAdvice: string;
+}
+
 /** Applies queue-preview eligibility rules to a single requested ticket, honoring an explicit stacked base override. */
 export const selectForImplementation = (
   snapshot: QueueSnapshot,
@@ -326,7 +341,7 @@ export const selectForImplementation = (
   return { ok: true, ticket, base };
 };
 
-const parseNumericIssueId = (ticketId: TicketId): number | null => {
+export const parseNumericIssueId = (ticketId: TicketId): number | null => {
   const stripped = ticketId.replace(/^#/, "").trim();
   if (/^[1-9]\d{0,8}$/.test(stripped)) return Number(stripped);
   const trailing = /(\d{1,9})$/.exec(stripped);
@@ -426,6 +441,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   const notifier: Notifier = deps.notifier ?? noopNotifier;
   const policy: QueuePolicy = deps.queuePolicy ?? queuePolicyFromConfig(deps.config);
   const runId = deps.runId ?? `run-${String(clock.nowMs())}`;
+  const selectTicket = deps.selectTicket ?? selectForImplementation;
   const effectivePublisher = deps.publisher ?? deps.gitHost?.publisher;
   const effectiveCheckReporter = deps.checkReporter ?? deps.gitHost?.checkReporter;
   const activePublisher: GitHostPublisher | undefined =
@@ -836,7 +852,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
 
   // 1. Initial eligibility & pre-model ticket/parent validation (zero model calls on failure).
   const initialSnapshot = await deps.tracker.readQueueSnapshot({ explicitTicketId: deps.ticketId, policy });
-  const initialSelection = selectForImplementation(initialSnapshot, deps.ticketId, deps.baseOverride);
+  const initialSelection = selectTicket(initialSnapshot, deps.ticketId, deps.baseOverride);
   if (!initialSelection.ok) {
     return refuse("eligibility", [initialSelection.reason]);
   }
@@ -901,7 +917,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
 
   // 3. Re-read queue state (tracker may have changed during probes).
   const snapshot = await deps.tracker.readQueueSnapshot({ explicitTicketId: deps.ticketId, policy });
-  const selected = selectForImplementation(snapshot, deps.ticketId, deps.baseOverride);
+  const selected = selectTicket(snapshot, deps.ticketId, deps.baseOverride);
   if (!selected.ok) {
     return refuse("eligibility", [selected.reason], report);
   }
@@ -1512,7 +1528,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       throw new Error("missing review or fix assignment after preflight");
     }
 
-    const maxFixCycles = deps.config.maxFixCycles;
+    const maxFixCycles = deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles;
     const maxReviewParseRetries = deps.config.maxReviewParseRetries;
     const reviewStructuredMode = deps.config.registry.harnesses[reviewAssignment.harness].structuredOutput;
     const reviewOutputSchema =
@@ -1522,7 +1538,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     const restoredReviewState =
       resumeDecision.status === "resume" ? resumeDecision.checkpoint.reviewState : undefined;
 
-    let fixCyclesRun = restoredReviewState?.fixCyclesRun ?? 0;
+    let fixCyclesRun = Math.max(restoredReviewState?.fixCyclesRun ?? 0, deps.fixBudget?.alreadyRun ?? 0);
     let outstandingFindings: readonly ReviewFinding[] = restoredReviewState?.outstandingFindings ?? [];
     const allFindingIds = new Set<string>(restoredReviewState?.allFindingIds ?? []);
     const rounds: ReviewRoundRecord[] = [...(restoredReviewState?.rounds ?? [])];
@@ -2191,8 +2207,8 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             : "";
         return await parkReviewBlock([
           {
-            code: "review-exhausted",
-            detail: `review did not approve after ${String(fixCyclesRun)} / ${String(maxFixCycles)} fix cycle(s); remaining findings: ${remainingIds || "(accounting violation)"}${accountingNote}`,
+            code: deps.fixBudget?.exhaustedCode ?? "review-exhausted",
+            detail: `review did not approve after ${String(fixCyclesRun)} / ${String(maxFixCycles)} fix cycle(s); remaining findings: ${remainingIds || "(accounting violation)"}${accountingNote}${deps.fixBudget === undefined ? "" : `. ${deps.fixBudget.exhaustedAdvice}`}`,
           },
         ]);
       }

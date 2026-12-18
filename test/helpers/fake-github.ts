@@ -57,6 +57,9 @@ export interface FixtureReview {
   readonly login?: string;
   readonly type?: "User" | "Bot";
   readonly association?: string;
+  readonly body?: string;
+  /** Inline comments submitted as part of this formal review. */
+  readonly comments?: readonly { readonly path: string; readonly line?: number | null; readonly body: string }[];
 }
 
 export interface FixturePull {
@@ -103,6 +106,13 @@ export interface FakeGitHubOptions {
   readonly stacks?: readonly FixtureStack[];
   readonly stacksStatus?: number;
   readonly pullsStatus?: number;
+  /**
+   * Reads live branch tips from a real git remote. As on GitHub, an open pull's
+   * `base.sha` is refreshed only when its head moves or its base is changed.
+   */
+  readonly branchTip?: (branch: string) => string | null;
+  /** Check runs reported by CI on every open runner head. */
+  readonly ciChecks?: readonly FixtureCheck[];
 }
 
 export interface RecordedRequest {
@@ -119,13 +129,28 @@ export interface FakeGitHub {
   readonly fetchFn: typeof fetch;
   readonly setBranchSha: (branch: string, sha: string) => void;
   readonly mutatePull: (number: number, patch: { baseSha?: string; headSha?: string; draft?: boolean; state?: "open" | "closed"; title?: string; body?: string }) => void;
+  /** Submits a formal review on a pull's current head, as a person would. */
+  readonly addReview: (number: number, review: Omit<FixtureReview, "commit"> & { readonly commit?: string }) => void;
+  /** Adds an ordinary (non-review) comment on the pull's conversation. */
+  readonly addPullComment: (number: number, login: string, body: string) => void;
+  /** Marks a pull as merged by a person. */
+  readonly markMerged: (number: number) => void;
+  readonly pull: (number: number) => { readonly state: string; readonly merged: boolean; readonly baseRef: string; readonly baseSha: string; readonly headSha: string; readonly body: string };
+  readonly labels: (issue: number) => readonly string[];
+  readonly removeLabel: (issue: number, label: string) => void;
+  readonly closeIssue: (issue: number) => void;
+  readonly commentsOn: (issue: number) => readonly string[];
+  /** Open and merged members of every stack created through the API, bottom to top. */
+  readonly stackMembers: () => readonly { readonly number: number; readonly pulls: readonly number[] }[];
+  /** Makes the next request whose URL ends with `suffix` return `status`. */
+  readonly failNextMutation: (suffix: string, status: number) => void;
 }
 
 interface MutableIssue {
   readonly number: number;
   readonly title: string;
   readonly body: string;
-  readonly state: "open" | "closed";
+  state: "open" | "closed";
   labels: string[];
   readonly parent: number | null;
   readonly subIssues: number;
@@ -296,6 +321,26 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
   const extraChecksBySha = new Map<string, FixtureCheck[]>();
 
   const branchOf = (p: MutablePull): string => p.headRefOverride ?? `${p.branchPrefix ?? "factory/issue-"}${p.issue}`;
+  const liveTip = (branch: string): string | undefined => options.branchTip?.(branch) ?? branches.get(branch);
+  /** Mirrors GitHub's synchronize behaviour for pulls backed by a real git remote. */
+  const synchronise = (p: MutablePull): void => {
+    if (options.branchTip === undefined || p.state !== "open") return;
+    const head = liveTip(branchOf(p));
+    if (head === undefined || head === p.headSha) return;
+    p.headSha = head;
+    p.baseSha = liveTip(p.baseRef) ?? p.baseSha;
+  };
+  const registered: { readonly number: number; readonly createdAt: string; readonly pulls: number[] }[] = [];
+  const registeredStackOf = (pullNumber: number) => registered.find((stack) => stack.pulls.includes(pullNumber));
+  const stackRefOf = (p: MutablePull): { readonly number: number; readonly position: number; readonly size: number } | undefined => {
+    if (p.stack !== undefined) return p.stack;
+    const stack = registeredStackOf(p.number);
+    return stack === undefined
+      ? undefined
+      : { number: stack.number, position: stack.pulls.indexOf(p.number) + 1, size: stack.pulls.length };
+  };
+  const pendingFailures: { readonly suffix: string; readonly status: number }[] = [];
+
   const pullJson = (p: MutablePull) => ({
     number: p.number,
     html_url: `https://github.com/${repo}/pull/${p.number}`,
@@ -308,14 +353,33 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
     user: { login: "runner-app[bot]", type: "Bot" },
     head: { ref: branchOf(p), sha: p.headSha, repo: { full_name: p.headRepo } },
     base: { ref: p.baseRef, sha: p.baseSha },
-    ...(p.stack === undefined
+    ...(stackRefOf(p) === undefined
       ? {}
-      : { stack: { id: 9000 + p.stack.number, ...p.stack, base: { ref: defaultBranch, sha: defaultBranchSha } } }),
+      : { stack: { id: 9000 + (stackRefOf(p)?.number ?? 0), ...stackRefOf(p), base: { ref: defaultBranch, sha: defaultBranchSha } } }),
+  });
+
+  const stackJson = (stack: { readonly number: number; readonly createdAt: string; readonly pulls: readonly number[] }) => ({
+    id: 9000 + stack.number,
+    number: stack.number,
+    base: { ref: defaultBranch },
+    open: stack.pulls.some((n) => pullByNumber.get(n)?.state === "open"),
+    created_at: stack.createdAt,
+    pull_requests: stack.pulls
+      .map((n) => pullByNumber.get(n))
+      .filter((p): p is MutablePull => p !== undefined)
+      .map((p) => ({
+        number: p.number,
+        state: p.state,
+        draft: p.draft,
+        merged_at: p.merged ? "2026-12-02T00:00:00Z" : null,
+        head: { ref: branchOf(p), sha: p.headSha },
+      })),
   });
   const pullForSha = (headSha: string): MutablePull | undefined => pulls.find((p) => p.headSha === headSha);
 
   const routeGet = (target: string): GitHubResponse => {
     requests.push({ method: "GET", url: target });
+    for (const p of pulls) synchronise(p);
     const url = new URL(target);
     const prefix = `/repos/${repo}`;
     if (url.origin !== API || (url.pathname !== prefix && !url.pathname.startsWith(`${prefix}/`))) {
@@ -327,7 +391,7 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
     const branchMatch = /^\/branches\/(.+)$/.exec(path);
     if (branchMatch !== null) {
       const branchName = decodeURIComponent(branchMatch[1] ?? "");
-      const sha = branches.get(branchName);
+      const sha = liveTip(branchName);
       if (sha === undefined) return { status: 404, headers: {}, body: { message: "Branch not found" } };
       return { status: 200, headers: {}, body: { name: branchName, commit: { sha } } };
     }
@@ -359,6 +423,13 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
     const commentsMatch = /^\/issues\/(\d+)\/comments$/.exec(path);
     if (commentsMatch !== null) {
       const issue = byNumber.get(Number(commentsMatch[1]));
+      const onPull = pullComments.filter((c) => c.number === Number(commentsMatch[1]));
+      if (onPull.length > 0) {
+        return page(
+          url,
+          onPull.map((c, index) => ({ id: index + 1, body: c.body, author_association: "MEMBER", user: { login: c.login, type: "User" } })),
+        );
+      }
       if (issue === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
       return page(
         url,
@@ -411,23 +482,10 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
 
     if (path === "/stacks") {
       if (options.stacksStatus !== undefined) return { status: options.stacksStatus, headers: {}, body: { message: "Not Found" } };
-      const stackRows = (options.stacks ?? []).map((stack) => ({
-        id: 9000 + stack.number,
-        number: stack.number,
-        base: { ref: defaultBranch },
-        open: true,
-        created_at: stack.createdAt ?? "2026-12-01T00:00:00Z",
-        pull_requests: stack.pulls
-          .map((n) => pullByNumber.get(n))
-          .filter((p): p is MutablePull => p !== undefined)
-          .map((p) => ({
-            number: p.number,
-            state: p.state,
-            draft: p.draft,
-            merged_at: null,
-            head: { ref: branchOf(p), sha: p.headSha },
-          })),
-      }));
+      const stackRows = [
+        ...(options.stacks ?? []).map((stack) => ({ ...stack, createdAt: stack.createdAt ?? "2026-12-01T00:00:00Z" })),
+        ...registered,
+      ].map(stackJson);
       return page(url, stackRows);
     }
 
@@ -448,11 +506,24 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
       );
     }
 
+    const reviewMatch = /^\/pulls\/(\d+)\/reviews\/(\d+)(\/comments)?$/.exec(path);
+    if (reviewMatch !== null) {
+      const review = pullByNumber.get(Number(reviewMatch[1]))?.reviews.find((r) => r.id === Number(reviewMatch[2]));
+      if (review === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
+      if (reviewMatch[3] === undefined) {
+        return { status: 200, headers: {}, body: { id: review.id, state: review.state, body: review.body ?? "" } };
+      }
+      return page(
+        url,
+        (review.comments ?? []).map((c, index) => ({ id: index + 1, path: c.path, line: c.line ?? null, body: c.body })),
+      );
+    }
+
     const checksMatch = /^\/commits\/([0-9a-f]+)\/check-runs$/.exec(path);
     if (checksMatch !== null) {
       const sha = checksMatch[1] ?? "";
       const p = pullForSha(sha);
-      const combined = [...(p?.checks ?? []), ...(extraChecksBySha.get(sha) ?? [])];
+      const combined = [...(p?.checks ?? []), ...(p === undefined ? [] : (options.ciChecks ?? [])), ...(extraChecksBySha.get(sha) ?? [])];
       const runs = combined.map((c, index) => ({
         id: c.id ?? index + 1,
         name: c.name,
@@ -486,6 +557,11 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
       return { status: 404, headers: {}, body: { message: "Not Found" } };
     }
     const path = url.pathname.slice(prefix.length);
+    const failureIndex = pendingFailures.findIndex((failure) => path.endsWith(failure.suffix));
+    if (failureIndex >= 0) {
+      const [failure] = pendingFailures.splice(failureIndex, 1);
+      return { status: failure?.status ?? 500, headers: {}, body: { message: "Simulated failure" } };
+    }
 
     const addLabels = /^\/issues\/(\d+)\/labels$/.exec(path);
     if (method === "POST" && addLabels !== null) {
@@ -561,10 +637,10 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
         state: "open",
         merged: false,
         draft,
-        headSha: branches.get(head) ?? "",
+        headSha: liveTip(head) ?? "",
         headRepo: repo,
         baseRef: base,
-        baseSha: branches.get(base) ?? defaultBranchSha,
+        baseSha: liveTip(base) ?? defaultBranchSha,
         createdAt: `2026-12-18T00:00:${String(number % 60).padStart(2, "0")}Z`,
         reviews: [],
         checks: [],
@@ -581,7 +657,43 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
       const rec = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
       if (typeof rec.title === "string") p.title = rec.title;
       if (typeof rec.body === "string") p.body = rec.body;
+      if (typeof rec.base === "string") {
+        p.baseRef = rec.base;
+        p.baseSha = liveTip(rec.base) ?? p.baseSha;
+      }
       return { status: 200, headers: {}, body: pullJson(p) };
+    }
+
+    // Mirrors the documented validation of https://docs.github.com/rest/pulls/stacks.
+    const stackAdd = /^\/stacks\/(\d+)\/add$/.exec(path);
+    if (method === "POST" && (path === "/stacks" || stackAdd !== null)) {
+      const invalid: GitHubResponse = { status: 422, headers: {}, body: { message: "Validation failed" } };
+      const numbers =
+        typeof body === "object" && body !== null && "pull_requests" in body && Array.isArray(body.pull_requests)
+          ? body.pull_requests.filter((n): n is number => typeof n === "number")
+          : [];
+      const target = stackAdd === null ? undefined : registered.find((stack) => stack.number === Number(stackAdd[1]));
+      if (stackAdd !== null && target === undefined) return { status: 404, headers: {}, body: { message: "Not Found" } };
+      if (numbers.length < (target === undefined ? 2 : 1)) return invalid;
+      let below = target?.pulls.at(-1);
+      for (const number of numbers) {
+        const p = pullByNumber.get(number);
+        const parent = below === undefined ? undefined : pullByNumber.get(below);
+        if (p === undefined || p.state !== "open" || registeredStackOf(number) !== undefined) return invalid;
+        if (parent !== undefined && p.baseRef !== branchOf(parent)) return invalid;
+        below = number;
+      }
+      if (target !== undefined) {
+        target.pulls.push(...numbers);
+        return { status: 200, headers: {}, body: stackJson(target) };
+      }
+      const created = {
+        number: registered.length + 1,
+        createdAt: `2026-12-18T00:00:${String(registered.length).padStart(2, "0")}Z`,
+        pulls: numbers,
+      };
+      registered.push(created);
+      return { status: 201, headers: {}, body: stackJson(created) };
     }
 
     if (method === "POST" && path === "/check-runs") {
@@ -623,6 +735,19 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
     }
 
     return { status: 404, headers: {}, body: { message: "Not Found" } };
+  };
+
+  const pullComments: { readonly number: number; readonly login: string; readonly body: string }[] = [];
+  const mustFindPull = (number: number): MutablePull => {
+    for (const p of pulls) synchronise(p);
+    const p = pullByNumber.get(number);
+    if (p === undefined) throw new Error(`PR #${number} not found in fake GitHub`);
+    return p;
+  };
+  const mustFindIssue = (number: number): MutableIssue => {
+    const issue = byNumber.get(number);
+    if (issue === undefined) throw new Error(`Issue #${number} not found in fake GitHub`);
+    return issue;
   };
 
   const client: GitHubHttpClient = {
@@ -669,6 +794,35 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
       if (patch.state !== undefined) p.state = patch.state;
       if (patch.title !== undefined) p.title = patch.title;
       if (patch.body !== undefined) p.body = patch.body;
+    },
+    addReview: (number, review) => {
+      const p = mustFindPull(number);
+      p.reviews.push({ ...review, commit: review.commit ?? p.headSha });
+    },
+    addPullComment: (number, login, body) => {
+      pullComments.push({ number, login, body });
+    },
+    markMerged: (number) => {
+      const p = mustFindPull(number);
+      p.state = "closed";
+      p.merged = true;
+    },
+    pull: (number) => {
+      const p = mustFindPull(number);
+      return { state: p.state, merged: p.merged, baseRef: p.baseRef, baseSha: p.baseSha, headSha: p.headSha, body: p.body };
+    },
+    labels: (issue) => mustFindIssue(issue).labels,
+    removeLabel: (issue, label) => {
+      const found = mustFindIssue(issue);
+      found.labels = found.labels.filter((existing) => existing !== label);
+    },
+    closeIssue: (issue) => {
+      mustFindIssue(issue).state = "closed";
+    },
+    commentsOn: (issue) => mustFindIssue(issue).comments.map((comment) => comment.body),
+    stackMembers: () => registered.map((stack) => ({ number: stack.number, pulls: [...stack.pulls] })),
+    failNextMutation: (suffix, status) => {
+      pendingFailures.push({ suffix, status });
     },
   };
 };

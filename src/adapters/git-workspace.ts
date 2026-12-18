@@ -99,7 +99,7 @@ export interface GitWorkspaceOptions {
 
 const REMOTE = "origin";
 const ZERO_OID = "0".repeat(40);
-const ORCHESTRATOR_GIT_FLAGS = [
+export const ORCHESTRATOR_GIT_FLAGS = [
   "-c",
   "core.hooksPath=/dev/null",
   "-c",
@@ -107,7 +107,7 @@ const ORCHESTRATOR_GIT_FLAGS = [
   "-c",
   "tag.gpgsign=false",
 ] as const;
-const ORCHESTRATOR_IDENTITY = [
+export const ORCHESTRATOR_IDENTITY = [
   ...ORCHESTRATOR_GIT_FLAGS,
   "-c",
   "user.name=Sandcastle Factory",
@@ -127,7 +127,7 @@ const FETCH_FROM_AGENT = [
 
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
 
-const parseCommitLog = (stdout: string): BranchCommit[] =>
+export const parseCommitLog = (stdout: string): BranchCommit[] =>
   stdout
     .split("\0")
     .slice(0, -1)

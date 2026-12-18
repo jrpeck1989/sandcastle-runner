@@ -136,6 +136,10 @@ export interface StackConfig {
   readonly maxStacks: number;
   readonly maxPullsPerStack: number;
   readonly autoDrain: boolean;
+  /** Fix cycles allowed per formal change request in `github-native` mode (default 2). */
+  readonly maxChangeRequestFixCycles?: number;
+  /** Engine runs allowed in one `autoDrain` pass (default 10). */
+  readonly maxTicketsPerDrain?: number;
 }
 
 export interface BookendConfig {
@@ -1280,7 +1284,23 @@ const parseStack = (raw: unknown, issues: ConfigIssue[]): StackConfig => {
       autoDrain = raw.autoDrain;
     }
   }
-  return { mode, maxStacks, maxPullsPerStack, autoDrain };
+  const optionalLimit = (key: "maxChangeRequestFixCycles" | "maxTicketsPerDrain", max: number): number | undefined => {
+    const value = raw[key];
+    if (value === undefined) return undefined;
+    if (isPositiveInteger(value) && value <= max) return value;
+    issues.push({ code: "CONFIG_INVALID_VALUE", path: `stack.${key}`, message: `stack.${key} must be an integer between 1 and ${max}.` });
+    return undefined;
+  };
+  const maxChangeRequestFixCycles = optionalLimit("maxChangeRequestFixCycles", 10);
+  const maxTicketsPerDrain = optionalLimit("maxTicketsPerDrain", 100);
+  return {
+    mode,
+    maxStacks,
+    maxPullsPerStack,
+    autoDrain,
+    ...(maxChangeRequestFixCycles === undefined ? {} : { maxChangeRequestFixCycles }),
+    ...(maxTicketsPerDrain === undefined ? {} : { maxTicketsPerDrain }),
+  };
 };
 
 const parseBookend = (raw: unknown, issues: ConfigIssue[]): BookendConfig => {
