@@ -5,9 +5,9 @@
  * Configuration mistakes become warnings at startup and delivery errors become
  * `onFailure` calls. Neither ever stops a run.
  */
-import { appendFileSync, mkdirSync } from "node:fs";
-import { dirname, resolve } from "node:path";
-import type { NotifierTarget } from "../core/config-schema.ts";
+import { appendFileSync, existsSync, mkdirSync, realpathSync } from "node:fs";
+import { dirname, relative, resolve } from "node:path";
+import { isSafeRelativePath, type NotifierTarget } from "../core/config-schema.ts";
 import type { Notifier } from "../core/engine-ports.ts";
 import {
   buildWebhookPayload,
@@ -105,14 +105,37 @@ export interface LocalAlertNotifierOptions {
   readonly timeoutMs?: number;
 }
 
+const isContainedPath = (targetPath: string, rootDir: string): boolean => {
+  const absRoot = resolve(rootDir);
+  const absTarget = resolve(targetPath);
+  const realRoot = existsSync(absRoot) ? realpathSync(absRoot) : absRoot;
+
+  let current = absTarget;
+  const tail: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) break;
+    tail.unshift(current.slice(parent.length).replace(/^[/\\]+/, ""));
+    current = parent;
+  }
+  const realBase = existsSync(current) ? realpathSync(current) : current;
+  const resolvedReal = tail.length > 0 ? resolve(realBase, ...tail) : realBase;
+  const rel = relative(realRoot, resolvedReal).replace(/\\/g, "/");
+  return rel !== "" && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("/");
+};
+
 export const createLocalAlertNotifier = (options: LocalAlertNotifierOptions): Notifier =>
   onAlert(async (event) => {
     const problems: string[] = [];
-    try {
-      mkdirSync(dirname(options.file), { recursive: true });
-      appendFileSync(options.file, renderLocalAlertEntry(event, options.secrets), { mode: 0o600 });
-    } catch (error) {
-      problems.push(`could not write ${options.file}: ${error instanceof Error ? error.message : String(error)}`);
+    if (!isContainedPath(options.file, options.cwd)) {
+      problems.push(`refused to write alert outside workspace: ${options.file}`);
+    } else {
+      try {
+        mkdirSync(dirname(options.file), { recursive: true });
+        appendFileSync(options.file, renderLocalAlertEntry(event, options.secrets), { mode: 0o600 });
+      } catch (error) {
+        problems.push(`could not write ${options.file}: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
     if (options.command !== undefined) {
       const { title, message } = renderDesktopAlert(event, options.secrets);
@@ -209,11 +232,21 @@ export const createNotifierFromConfig = (options: ConfiguredNotifierOptions): Co
         });
         break;
       }
-      case "local":
+      case "local": {
+        const relativeFile = target.file ?? DEFAULT_LOCAL_ALERT_FILE;
+        if (!isSafeRelativePath(relativeFile)) {
+          warnings.push(`local alerts are off: "${relativeFile}" must be a relative path inside the workspace.`);
+          break;
+        }
+        const resolvedFile = resolve(cwd, relativeFile);
+        if (!isContainedPath(resolvedFile, cwd)) {
+          warnings.push(`local alerts are off: "${relativeFile}" resolves outside the workspace.`);
+          break;
+        }
         targets.push({
           name: "local",
           notifier: createLocalAlertNotifier({
-            file: resolve(cwd, target.file ?? DEFAULT_LOCAL_ALERT_FILE),
+            file: resolvedFile,
             ...(target.command === undefined ? {} : { command: target.command }),
             cwd,
             env,
@@ -221,6 +254,7 @@ export const createNotifierFromConfig = (options: ConfiguredNotifierOptions): Co
           }),
         });
         break;
+      }
     }
   }
 

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -194,6 +194,25 @@ describe("local target", () => {
     const env = readFileSync(join(dir, "env.txt"), "utf8");
     expect(env).toContain("HOME=/home/example");
     expect(env).not.toContain("dummy-");
+  });
+
+  it("refuses local alert files that traverse outside the workspace or escape via symlink (STD-5)", async () => {
+    const outsideDir = mkdtempSync(join(tmpdir(), "sandcastle-notifier-outside-"));
+    try {
+      const linkDir = join(dir, "escape-link");
+      symlinkSync(outsideDir, linkDir);
+      const { notifier, warnings } = setup([
+        { type: "local", file: "../outside.log" },
+        { type: "local", file: join(outsideDir, "abs.log") },
+        { type: "local", file: "escape-link/via-symlink.log" },
+      ]);
+      expect(warnings.length).toBe(3);
+      await notifier.notify(published);
+      expect(existsSync(join(outsideDir, "abs.log"))).toBe(false);
+      expect(existsSync(join(outsideDir, "via-symlink.log"))).toBe(false);
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
   });
 });
 

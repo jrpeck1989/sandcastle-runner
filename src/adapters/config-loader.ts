@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   CONFIG_FILENAMES,
@@ -20,6 +20,12 @@ export interface LoadRunnerConfigOptions {
 export type LoadRunnerConfigResult =
   | { readonly ok: true; readonly config: ResolvedRunnerConfig; readonly sourcePath?: string }
   | { readonly ok: false; readonly issues: readonly ConfigIssue[]; readonly sourcePath?: string };
+
+/** A symlink inside the repository must not lead to a file outside it. */
+const symlinkEscape = (targetPath: string, rootDir: string): ConfigIssue | undefined => {
+  const check = validateConfigPath(realpathSync(targetPath), realpathSync(rootDir));
+  return check.ok ? undefined : check.issue;
+};
 
 /** Discovers, reads, and validates project configuration from disk. */
 export const loadRunnerConfig = (options: LoadRunnerConfigOptions): LoadRunnerConfigResult => {
@@ -55,6 +61,11 @@ export const loadRunnerConfig = (options: LoadRunnerConfigOptions): LoadRunnerCo
       };
     }
     targetPath = found[0];
+  }
+
+  if (targetPath !== undefined) {
+    const escape = symlinkEscape(targetPath, rootDir);
+    if (escape !== undefined) return { ok: false, issues: [escape], sourcePath: targetPath };
   }
 
   if (targetPath === undefined) {

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -94,5 +94,21 @@ describe("filesystem config loader", () => {
     if (!loaded.ok) return;
     expect(loaded.sourcePath).toBeUndefined();
     expect(loaded.config.container.resources).toEqual({ memory: "4g", cpus: 2, pidsLimit: 512 });
+  });
+
+  it("rejects path traversal, external absolute paths, and symlink escapes (STD-5)", () => {
+    const outside = makeTempRepo();
+    const outsideConfig = join(outside, "outside.json");
+    writeFileSync(outsideConfig, JSON.stringify({ schemaVersion: 1 }));
+
+    const repo = makeTempRepo();
+    symlinkSync(outsideConfig, join(repo, "linked.json"));
+    symlinkSync(outsideConfig, join(repo, "sandcastle-runner.config.json"));
+
+    for (const configPath of ["../outside.json", outsideConfig, "linked.json", undefined]) {
+      const loaded = loadRunnerConfig({ rootDir: repo, ...(configPath === undefined ? {} : { configPath }) });
+      expect(loaded.ok, `configPath ${String(configPath)} should be refused`).toBe(false);
+      if (!loaded.ok) expect(loaded.issues.map((issue) => issue.code)).toContain("CONFIG_FORBIDDEN_PATH");
+    }
   });
 });
