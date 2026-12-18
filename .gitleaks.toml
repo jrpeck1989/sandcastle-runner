@@ -1,0 +1,15 @@
+# Default gitleaks rules, plus one narrow exception for obviously fake test credentials.
+# Keep the exception on the rule itself: a top-level allowlist exempts every key under
+# test/ when gitleaks runs in directory mode.
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Placeholder credentials in tests: the value must start with 'dummy-' and live under test/"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^test/.*\.test\.ts$''']
+regexes = ['''^dummy-[a-z0-9-]+$''']
