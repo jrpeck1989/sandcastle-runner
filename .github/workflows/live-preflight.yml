@@ -81,6 +81,14 @@ on:
 
 permissions: {}
 
+# The preflight runs each model inside a `sandcastle-runner:local` container.
+# Each provider job builds it from docker/node24 with the runner's own UID/GID
+# (the sandbox refuses an image whose user does not match the host user), on
+# top of the published harness-binaries image pinned by digest. To roll out new
+# harness CLIs, update this digest from the Container Images workflow output.
+env:
+  HARNESS_BINARIES_IMAGE: ghcr.io/jrpeck1989/sandcastle-runner-harness-binaries@sha256:901b4140ffb84f215c56d5f73c3747c67b5eb4602cf30836e690762fc577447f
+
 concurrency:
   group: sandcastle-live-preflight
   cancel-in-progress: false
@@ -190,6 +198,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the sandbox image for this runner's user (no credentials)
+        run: >-
+          docker build --quiet --tag sandcastle-runner:local
+          --build-arg HARNESS_BINARIES_IMAGE="$HARNESS_BINARIES_IMAGE"
+          --build-arg AGENT_UID="$(id -u)" --build-arg AGENT_GID="$(id -g)"
+          docker/node24
       - name: Run missing-access check (zero credentials)
         if: needs.verify-guard.outputs.check == 'missing-access'
         uses: ./
@@ -234,6 +248,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the sandbox image for this runner's user (no credentials)
+        run: >-
+          docker build --quiet --tag sandcastle-runner:local
+          --build-arg HARNESS_BINARIES_IMAGE="$HARNESS_BINARIES_IMAGE"
+          --build-arg AGENT_UID="$(id -u)" --build-arg AGENT_GID="$(id -g)"
+          docker/node24
       - name: Run missing-access check (zero credentials)
         if: needs.verify-guard.outputs.check == 'missing-access'
         uses: ./
@@ -278,6 +298,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the sandbox image for this runner's user (no credentials)
+        run: >-
+          docker build --quiet --tag sandcastle-runner:local
+          --build-arg HARNESS_BINARIES_IMAGE="$HARNESS_BINARIES_IMAGE"
+          --build-arg AGENT_UID="$(id -u)" --build-arg AGENT_GID="$(id -g)"
+          docker/node24
       - name: Run missing-access check (zero credentials)
         if: needs.verify-guard.outputs.check == 'missing-access'
         uses: ./
@@ -321,6 +347,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the sandbox image for this runner's user (no credentials)
+        run: >-
+          docker build --quiet --tag sandcastle-runner:local
+          --build-arg HARNESS_BINARIES_IMAGE="$HARNESS_BINARIES_IMAGE"
+          --build-arg AGENT_UID="$(id -u)" --build-arg AGENT_GID="$(id -g)"
+          docker/node24
       - name: Run missing-access check (zero credentials)
         if: needs.verify-guard.outputs.check == 'missing-access'
         uses: ./
