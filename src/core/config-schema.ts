@@ -1125,7 +1125,7 @@ const parseForwardedEnvName = (raw: unknown, path: string, issues: ConfigIssue[]
     issues.push({ code: "CONFIG_INVALID_VALUE", path, message: `${path} must be an environment variable name.` });
     return undefined;
   }
-  if ((HOST_ONLY_SECRET_KEYS as readonly string[]).includes(raw) || (PROVIDER_SECRET_KEYS as readonly string[]).includes(raw)) {
+  if (raw.startsWith("SANDCASTLE_") || (HOST_ONLY_SECRET_KEYS as readonly string[]).includes(raw) || (PROVIDER_SECRET_KEYS as readonly string[]).includes(raw)) {
     issues.push({
       code: "CONFIG_INVALID_VALUE",
       path,

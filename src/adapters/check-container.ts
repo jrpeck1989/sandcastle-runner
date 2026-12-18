@@ -19,6 +19,10 @@ export interface ContainerExecCall {
   readonly args: readonly string[];
   readonly env: Readonly<Record<string, string>>;
   readonly timeoutMs: number;
+  /** Sent to the container CLI's standard input. Without it the input is closed. */
+  readonly stdin?: string;
+  /** Cleanup calls set this so they still run after the operator interrupted the run. */
+  readonly evenIfInterrupted?: boolean;
 }
 
 export type ContainerExecFn = (call: ContainerExecCall) => Promise<ProcessResult>;
@@ -43,42 +47,83 @@ export interface ContainerCheckRunnerOptions {
 
 const DEFAULT_CLEANUP_TIMEOUT_MS = 10_000;
 
-/** Default argv-only process executor for invoking `docker` or `podman` without a shell. */
-export const execContainerCli: ContainerExecFn = ({ command, args, env, timeoutMs }): Promise<ProcessResult> =>
-  new Promise((resolve) => {
-    const child = spawn(command, [...args], {
-      env: { ...env },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let out = "";
-    let timedOut = false;
-    let settled = false;
-    const finish = (exitCode: number | undefined, error?: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      const lines = out.split("\n").filter((line) => line.trim() !== "");
-      resolve({
-        lines,
-        exitCode,
-        timedOut,
-        ...(error === undefined ? {} : { error }),
+/** Collects whole lines per stream, so stderr can never split a long JSON line on stdout. */
+const lineCollector = () => {
+  const lines: string[] = [];
+  const push = (line: string): void => {
+    if (line.trim() !== "") lines.push(line);
+  };
+  const flushes: (() => void)[] = [];
+  return {
+    lines,
+    stream: (): ((chunk: string) => void) => {
+      let rest = "";
+      flushes.push(() => {
+        push(rest);
+        rest = "";
       });
-    };
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-      finish(undefined);
-    }, timeoutMs);
-    child.stdout.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
-    child.stderr.on("data", (chunk: Buffer) => (out += chunk.toString("utf8")));
-    child.on("error", (error) => {
-      finish(undefined, error.message);
+      return (chunk) => {
+        const parts = (rest + chunk).split("\n");
+        rest = parts.pop() ?? "";
+        parts.forEach(push);
+      };
+    },
+    flush: (): void => {
+      for (const flush of flushes) flush();
+    },
+  };
+};
+
+/**
+ * Argv-only process executor for invoking `docker` or `podman` without a shell.
+ * Aborting `interrupt` kills the running CLI call and refuses later ones,
+ * except cleanup.
+ */
+export const createContainerCliExec = (interrupt?: AbortSignal): ContainerExecFn =>
+  ({ command, args, env, timeoutMs, stdin, evenIfInterrupted }): Promise<ProcessResult> =>
+    new Promise((resolve) => {
+      const signal = evenIfInterrupted === true ? undefined : interrupt;
+      const interrupted = "the run was interrupted";
+      if (signal?.aborted === true) {
+        resolve({ lines: [], exitCode: undefined, timedOut: false, error: interrupted });
+        return;
+      }
+      // Its own process group, so a terminal Ctrl-C reaches only the orchestrator, which then cleans up.
+      const child = spawn(command, [...args], { env: { ...env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
+      const output = lineCollector();
+      let timedOut = false;
+      let settled = false;
+      const finish = (exitCode: number | undefined, error?: string) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        output.flush();
+        resolve({ lines: output.lines, exitCode, timedOut, ...(error === undefined ? {} : { error }) });
+      };
+      const onAbort = () => {
+        child.kill("SIGKILL");
+        finish(undefined, interrupted);
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill("SIGKILL");
+        finish(undefined);
+      }, timeoutMs);
+      child.stdout.setEncoding("utf8").on("data", output.stream());
+      child.stderr.setEncoding("utf8").on("data", output.stream());
+      child.stdin.on("error", () => undefined);
+      child.stdin.end(stdin ?? "");
+      child.on("error", (error) => {
+        finish(undefined, error.message);
+      });
+      child.on("close", (code) => {
+        finish(code ?? undefined);
+      });
     });
-    child.on("close", (code) => {
-      finish(code ?? undefined);
-    });
-  });
+
+export const execContainerCli: ContainerExecFn = createContainerCliExec();
 
 /**
  * Creates a `CheckCommandRunner` that runs every verification check inside a
@@ -122,13 +167,14 @@ export const createContainerCheckRunner = (options: ContainerCheckRunnerOptions)
       timeoutMs,
     });
 
-    if (result.timedOut) {
+    if (result.timedOut || (result.exitCode === undefined && result.error !== undefined)) {
       // Killing the CLI client does not always stop the daemon's container; force-remove it by name.
       await exec({
         command: built.runtime,
         args: ["rm", "-f", built.containerName],
         env: cliEnv,
         timeoutMs: cleanupTimeoutMs,
+        evenIfInterrupted: true,
       });
     }
 

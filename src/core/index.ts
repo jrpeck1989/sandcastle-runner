@@ -28,6 +28,7 @@ export * from "./credential-guard.ts";
 export * from "./teardown.ts";
 export * from "./bounded-sandbox.ts";
 export * from "./sandbox-policy.ts";
+export * from "./agent-container.ts";
 export * from "./sandbox-runner.ts";
 export * from "./live-proof.ts";
 export * from "./claim-gate.ts";
