@@ -623,3 +623,111 @@ describe("crash recovery and read-only leftover cleanup", () => {
     expect(readdirSync(p.worktreeRoot)).toEqual([]);
   });
 });
+
+describe("independent review isolation, diff scoping, mutation detection, and multi-cycle publish", () => {
+  it("computes diffAgainstBase strictly for baseSha..headSha without inherited parent commits", async () => {
+    const p = await start();
+    const stackedSha = await p.pushAsPerson("factory/issue-6", "parent-only.txt", "from parent branch\n");
+    const ws = gitWorkspace({
+      repoDir: p.repoDir,
+      worktreeRoot: p.worktreeRoot,
+      checkCommand: p.checkCommand,
+      checkLimitMs: 10_000,
+      gitEnv: p.gitEnv,
+      runAgent: async (cwd, request) =>
+        runProcess({ cwd, command: request.prompt, env: p.gitEnv, timeoutMs: 10_000 }),
+    });
+    const facts = await ws.inspect(7, { branch: "factory/issue-6", sha: stackedSha });
+    const plan = planBranch(facts);
+    expect(plan.kind).toBe("create");
+    if (plan.kind !== "create") return;
+    const session = await ws.open(plan);
+    await runAgent(session, [...FAILING_TEST, ...CODE]);
+    const state = await session.state();
+    const diff = await session.diffAgainstBase();
+    await session.close();
+
+    expect(diff.baseBranch).toBe("factory/issue-6");
+    expect(diff.baseSha).toBe(stackedSha);
+    expect(diff.headSha).toBe(state.head);
+    expect(diff.changedFiles).toEqual(["greeting.sh", "tests/greeting.sh"]);
+    expect(diff.diff).toContain("greeting.sh");
+    expect(diff.diff).not.toContain("parent-only.txt");
+  });
+
+  it("runs reviewer in a fresh isolated directory and rejects file edits, untracked files, commits, or branch mutations", async () => {
+    const p = await start();
+    const seenDirs: string[] = [];
+    const ws = gitWorkspace({
+      repoDir: p.repoDir,
+      worktreeRoot: p.worktreeRoot,
+      checkCommand: p.checkCommand,
+      checkLimitMs: 10_000,
+      gitEnv: p.gitEnv,
+      runAgent: async (cwd, request) => {
+        seenDirs.push(cwd);
+        return runProcess({ cwd, command: request.prompt, env: p.gitEnv, timeoutMs: 10_000 });
+      },
+    });
+    const baseSha = await p.remoteTip("main");
+    const plan = planBranch(await ws.inspect(7, { branch: "main", sha: baseSha }));
+    if (plan.kind !== "create") throw new Error("expected create plan");
+    const session = await ws.open(plan);
+
+    await runAgent(session, [...FAILING_TEST, ...CODE]);
+    await session.state();
+
+    // Clean read-only review passes without mutation and uses a fresh directory separate from implementer.
+    const cleanReview = await session.runReview({ prompt: "git status --short" });
+    expect(cleanReview.mutated).toBe(false);
+    expect(cleanReview.mutatedFiles).toEqual([]);
+    expect(seenDirs[1]).not.toBe(seenDirs[0]);
+    expect(existsSync(seenDirs[1] ?? "")).toBe(false);
+
+    // Reviewer editing a file is rejected fail-closed.
+    const editedReview = await session.runReview({ prompt: "echo bad >> greeting.sh" });
+    expect(editedReview.mutated).toBe(true);
+    expect(editedReview.mutatedFiles).toContain("greeting.sh");
+
+    // Reviewer creating a commit is rejected fail-closed.
+    const committedReview = await session.runReview({
+      prompt: `echo extra > extra.txt && git add extra.txt && ${COMMIT} 'Rogue reviewer commit'`,
+    });
+    expect(committedReview.mutated).toBe(true);
+    expect(committedReview.mutationDetail).toMatch(/commit|HEAD|branch/i);
+
+    // Reviewer switching/creating a branch is rejected fail-closed.
+    const switchedReview = await session.runReview({
+      prompt: "git checkout -q -b rogue-review-branch",
+    });
+    expect(switchedReview.mutated).toBe(true);
+    expect(switchedReview.mutationDetail).toMatch(/branch|HEAD/i);
+
+    await session.close();
+  });
+
+  it("supports multi-cycle publish after fix commits and detects base drift via checkBaseTip", async () => {
+    const p = await start();
+    const initialBase = await p.remoteTip("main");
+    const session = await openSession(p);
+
+    // Cycle 0: implement and publish.
+    await runAgent(session, [...FAILING_TEST, ...CODE]);
+    await session.state();
+    expect(await session.publish()).toEqual({ status: "pushed" });
+    expect(await session.checkBaseTip()).toBe(initialBase);
+
+    // Cycle 1: fixer adds another commit and publishes again cleanly.
+    await runAgent(session, ["echo '# fixed' >> greeting.sh", "git add greeting.sh", `${COMMIT} 'Fix review finding'`]);
+    const fixState = await session.state();
+    expect(fixState.branchStatus).toBe("ok");
+    expect(await session.publish()).toEqual({ status: "pushed" });
+    expect(await p.remoteTip(BRANCH)).toBe(fixState.head);
+
+    // Maintainer pushes parent-only commit on main -> checkBaseTip detects drift!
+    const movedBase = await p.pushAsPerson("main", "README.md", "# Moved base\n");
+    expect(await session.checkBaseTip()).toBe(movedBase);
+
+    await session.close();
+  });
+});

@@ -22,9 +22,14 @@ import { shortSha } from "./primitives.ts";
 import { fenceSafe } from "./redaction.ts";
 import { readSimulationReport } from "./simulated-clients.ts";
 import type { ImplementerBehaviour } from "./simulated-implementer.ts";
+import type { FixerBehaviour, ReviewerBehaviour } from "./simulated-reviewer.ts";
 
 export const IMPLEMENT_SCENARIOS = [
   "success",
+  "review-fix-approve",
+  "review-exhausted",
+  "review-malformed-retry",
+  "reviewer-mutated",
   "blocked",
   "blocked-precedence",
   "empty-diff",
@@ -42,6 +47,8 @@ export interface ScenarioStep {
   /** Operator or environment action performed before this step runs. */
   readonly before?: "hand-back" | "move-base-and-hand-back";
   readonly behaviour: ImplementerBehaviour;
+  readonly reviewerBehaviour?: ReviewerBehaviour;
+  readonly fixerBehaviour?: FixerBehaviour;
   /** Marks the implementer model unverified for this step. */
   readonly unverifiedImplementModel?: boolean;
   /** Simulates a crash during verification after the implemented checkpoint is saved. */
@@ -49,6 +56,12 @@ export interface ScenarioStep {
 }
 
 export type ExpectedOutcome =
+  | {
+      readonly outcome: "approved";
+      readonly resumed: boolean;
+      readonly resumedFromCheckpoint?: boolean;
+      readonly fixCyclesRun?: number;
+    }
   | { readonly outcome: "ready-for-review"; readonly resumed: boolean; readonly resumedFromCheckpoint?: boolean }
   | { readonly outcome: "blocked"; readonly reasons: readonly BlockCode[] }
   | { readonly outcome: "refused"; readonly stage: RefusalStage };
@@ -69,10 +82,43 @@ const DEFAULT_LABELS = resolveLabelVocabulary();
 
 const PLANS: Readonly<Record<ImplementScenario, ImplementScenarioPlan>> = {
   success: {
-    description: "The agent writes a failing test, implements the feature, passes checks, and signals completion.",
-    steps: [{ label: "Run", behaviour: "complete" }],
-    expected: { outcome: "ready-for-review", resumed: false },
-    stageLabel: DEFAULT_LABELS.implementing,
+    description:
+      "The agent implements the feature, passes checks, and the independent reviewer approves immediately on round 1.",
+    steps: [{ label: "Run", behaviour: "complete", reviewerBehaviour: "approve-first" }],
+    expected: { outcome: "approved", resumed: false, fixCyclesRun: 0 },
+    stageLabel: DEFAULT_LABELS.reviewing,
+    remoteCommits: 3,
+  },
+  "review-fix-approve": {
+    description:
+      "Round 1 review raises finding F-1; fix cycle 1 resolves it and passes checks; re-review approves with full finding accounting.",
+    steps: [{ label: "Run", behaviour: "complete", reviewerBehaviour: "approve-after-fix-1", fixerBehaviour: "fix-clean" }],
+    expected: { outcome: "approved", resumed: false, fixCyclesRun: 1 },
+    stageLabel: DEFAULT_LABELS.reviewing,
+    remoteCommits: 4,
+  },
+  "review-exhausted": {
+    description:
+      "Review stays unapproved across all 3 bounded fix cycles; fix 3 is verified and re-reviewed (no 4th fix) before parking as blocked.",
+    steps: [{ label: "Run", behaviour: "complete", reviewerBehaviour: "exhaust-fixes", fixerBehaviour: "fix-clean" }],
+    expected: { outcome: "blocked", reasons: ["review-exhausted"] },
+    stageLabel: DEFAULT_LABELS.blocked,
+    remoteCommits: 6,
+  },
+  "review-malformed-retry": {
+    description:
+      "Re-review produces malformed output twice (2 independent retries without consuming fix budget) and approves on attempt 3.",
+    steps: [{ label: "Run", behaviour: "complete", reviewerBehaviour: "malformed-then-approve", fixerBehaviour: "fix-clean" }],
+    expected: { outcome: "approved", resumed: false, fixCyclesRun: 1 },
+    stageLabel: DEFAULT_LABELS.reviewing,
+    remoteCommits: 4,
+  },
+  "reviewer-mutated": {
+    description:
+      "Independent reviewer attempts to mutate a file in its read-only checkout; the engine rejects it fail-closed.",
+    steps: [{ label: "Run", behaviour: "complete", reviewerBehaviour: "mutate-branch" }],
+    expected: { outcome: "blocked", reasons: ["reviewer-mutated-branch"] },
+    stageLabel: DEFAULT_LABELS.blocked,
     remoteCommits: 3,
   },
   blocked: {
@@ -111,13 +157,13 @@ const PLANS: Readonly<Record<ImplementScenario, ImplementScenarioPlan>> = {
     remoteCommits: 4,
   },
   resume: {
-    description: "Run 1 blocks; a maintainer removes factory:blocked; Run 2 resumes the same branch and succeeds.",
+    description: "Run 1 blocks; a maintainer removes factory:blocked; Run 2 resumes the same branch, passes review, and is approved.",
     steps: [
       { label: "First run", behaviour: "blocked" },
-      { label: "Second run after hand-back", before: "hand-back", behaviour: "complete" },
+      { label: "Second run after hand-back", before: "hand-back", behaviour: "complete", reviewerBehaviour: "approve-first" },
     ],
-    expected: { outcome: "ready-for-review", resumed: true },
-    stageLabel: DEFAULT_LABELS.implementing,
+    expected: { outcome: "approved", resumed: true, fixCyclesRun: 0 },
+    stageLabel: DEFAULT_LABELS.reviewing,
     remoteCommits: 3,
   },
   "base-drift": {
@@ -132,13 +178,13 @@ const PLANS: Readonly<Record<ImplementScenario, ImplementScenarioPlan>> = {
   },
   "checkpoint-resume": {
     description:
-      "Run 1 crashes during verification after saving the implemented checkpoint; Run 2 resumes from checkpoint without re-running the implementer, verifies, and publishes.",
+      "Run 1 crashes during verification after saving the implemented checkpoint; Run 2 resumes from checkpoint without re-running the implementer, verifies, and passes independent review.",
     steps: [
       { label: "First run (crashes during verify)", behaviour: "complete", crashDuringVerify: true },
-      { label: "Second run (resumes from checkpoint)", before: "hand-back", behaviour: "complete" },
+      { label: "Second run (resumes from checkpoint)", before: "hand-back", behaviour: "complete", reviewerBehaviour: "approve-first" },
     ],
-    expected: { outcome: "ready-for-review", resumed: true, resumedFromCheckpoint: true },
-    stageLabel: DEFAULT_LABELS.implementing,
+    expected: { outcome: "approved", resumed: true, resumedFromCheckpoint: true, fixCyclesRun: 0 },
+    stageLabel: DEFAULT_LABELS.reviewing,
     remoteCommits: 3,
     expectedLastStepAgentRuns: 0,
   },
@@ -186,6 +232,26 @@ export const evaluateImplementScenario = (
 
   if (result.outcome !== expected.outcome) {
     mismatches.push(`Expected the last run to be "${expected.outcome}" but it was "${result.outcome}".`);
+  } else if (result.outcome === "approved" && expected.outcome === "approved") {
+    if (result.resumed !== expected.resumed) {
+      mismatches.push(`Expected resumed to be ${String(expected.resumed)} but got ${String(result.resumed)}.`);
+    }
+    if (
+      expected.resumedFromCheckpoint !== undefined &&
+      result.resumedFromCheckpoint !== expected.resumedFromCheckpoint
+    ) {
+      mismatches.push(
+        `Expected resumedFromCheckpoint to be ${String(expected.resumedFromCheckpoint)} but got ${String(result.resumedFromCheckpoint)}.`,
+      );
+    }
+    if (expected.fixCyclesRun !== undefined && result.fixCyclesRun !== expected.fixCyclesRun) {
+      mismatches.push(
+        `Expected fixCyclesRun to be ${String(expected.fixCyclesRun)} but got ${String(result.fixCyclesRun)}.`,
+      );
+    }
+    if (observed.remoteTip !== result.head) {
+      mismatches.push("Expected the remote branch to point at the approved commit.");
+    }
   } else if (result.outcome === "ready-for-review" && expected.outcome === "ready-for-review") {
     if (result.resumed !== expected.resumed) {
       mismatches.push(`Expected resumed to be ${String(expected.resumed)} but got ${String(result.resumed)}.`);
@@ -293,6 +359,8 @@ export const simulatedQueue = (labels: LabelVocabulary = DEFAULT_LABELS): Tracke
 export interface ScenarioStepRunOptions {
   readonly ticketId: string;
   readonly behaviour: ImplementerBehaviour;
+  readonly reviewerBehaviour?: ReviewerBehaviour;
+  readonly fixerBehaviour?: FixerBehaviour;
   readonly unverifiedImplementModel?: boolean;
   readonly crashDuringVerify?: boolean;
 }
@@ -345,6 +413,8 @@ export const playImplementScenario = async (
     const result = await world.run({
       ticketId: SIMULATED_ISSUE_ID,
       behaviour: step.behaviour,
+      ...(step.reviewerBehaviour === undefined ? {} : { reviewerBehaviour: step.reviewerBehaviour }),
+      ...(step.fixerBehaviour === undefined ? {} : { fixerBehaviour: step.fixerBehaviour }),
       ...(step.unverifiedImplementModel === true ? { unverifiedImplementModel: true } : {}),
       ...(step.crashDuringVerify === true ? { crashDuringVerify: true } : {}),
     });
@@ -409,6 +479,16 @@ export const describeResult = (
       "```text",
       ...result.reasons.map((reason) => fenceSafe(reason, secrets)),
       "```",
+    ];
+  }
+  if (result.outcome === "approved") {
+    return [
+      `**Approved.** \`${result.branch}\` at \`${shortSha(result.head)}\` passed verification and independent review (${String(result.fixCyclesRun)} fix cycle(s)).`,
+      "",
+      `- Base: \`${result.base.branch}\` at \`${shortSha(result.base.sha)}\`.`,
+      `- ${result.resumed ? "Resumed an existing branch" : "Created the branch"}${result.resumedFromCheckpoint ? " (resumed from checkpoint)" : ""}; ${String(result.newCommits)} new commit(s).`,
+      `- Reviewer: \`${result.approval.reviewerHarness}\` / \`${result.approval.reviewerModelId}\` (round ${String(result.approval.approvedRound)}).`,
+      "- Next: PR copy & publication.",
     ];
   }
   if (result.outcome === "ready-for-review") {

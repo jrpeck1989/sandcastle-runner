@@ -6,7 +6,7 @@
  * container, and process adapters live under `src/adapters/`.
  */
 import type { CheckOutcome, ProcessResult } from "./check-outcome.ts";
-import type { ExecutionLimits, ResolvedRoleAssignment } from "./harness-registry.ts";
+import type { ExecutionLimits, ResolvedRoleAssignment, StructuredOutputMode } from "./harness-registry.ts";
 import type { HarnessInvocationMode } from "./harness-runner.ts";
 import type { BaseRef, BranchFacts, BranchPlan } from "./issue-branch.ts";
 import type { PublishResult } from "./publish-plan.ts";
@@ -18,9 +18,31 @@ export interface AgentRunRequest {
   readonly env?: Readonly<Record<string, string>>;
   readonly limits?: ExecutionLimits;
   readonly mode?: HarnessInvocationMode;
+  /** Native JSON Schema enforced by harnesses supporting `native-json-schema`. */
+  readonly outputSchema?: Readonly<Record<string, unknown>>;
+  readonly structuredOutputMode?: StructuredOutputMode;
 }
 
-export type AgentRunResult = ProcessResult;
+export interface AgentRunResult extends ProcessResult {
+  readonly sandboxFailed?: boolean;
+}
+
+export interface ReviewDiffContext {
+  readonly baseBranch: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly diffStat: string;
+  readonly diff: string;
+  readonly changedFiles: readonly string[];
+}
+
+export interface ReviewRunOutcome {
+  readonly run: AgentRunResult;
+  /** True if the reviewer modified any file, created untracked files, committed, or altered refs/HEAD. */
+  readonly mutated: boolean;
+  readonly mutatedFiles: readonly string[];
+  readonly mutationDetail?: string;
+}
 
 export interface CheckExecutionInput {
   /** Clean, git-less host directory containing a checkout of the exact commit to verify. */
@@ -53,6 +75,12 @@ export interface WorkSession {
   readonly state: () => Promise<BranchState>;
   readonly runCheck: () => Promise<CheckOutcome>;
   readonly publish: () => Promise<PublishResult>;
+  /** Computes the exact diff and stat between the verified immediate parent commit (`base.sha`) and current `head`. */
+  readonly diffAgainstBase: () => Promise<ReviewDiffContext>;
+  /** Runs the independent reviewer in a fresh, isolated checkout and detects any working-tree or git mutation. */
+  readonly runReview: (request: AgentRunRequest) => Promise<ReviewRunOutcome>;
+  /** Reads the current remote tip of the selected base branch to detect parent-only movement / base drift. */
+  readonly checkBaseTip: () => Promise<string | null>;
   readonly close: () => Promise<void>;
 }
 

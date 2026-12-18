@@ -42,7 +42,7 @@ export type ProbeVerdict =
   | { readonly ok: false; readonly failure: ProbeFailure; readonly detail: string };
 
 export type FinalResult =
-  | { readonly kind: "answer"; readonly text: string }
+  | { readonly kind: "answer"; readonly text: string; readonly structuredOutput?: unknown }
   | { readonly kind: "error"; readonly text: string };
 
 const jsonLines = (lines: readonly string[]): Record<string, unknown>[] =>
@@ -72,7 +72,13 @@ const claudeFinal = (events: readonly Record<string, unknown>[]): FinalResult | 
     return { kind: "error", text: apiError === undefined ? text : `${text} (${apiError})` };
   }
   const text = str(result.result);
-  return text === undefined ? undefined : { kind: "answer", text };
+  const structuredOutput = result.structured_output;
+  if (text === undefined && structuredOutput === undefined) return undefined;
+  return {
+    kind: "answer",
+    text: text ?? JSON.stringify(structuredOutput),
+    ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+  };
 };
 
 const codexFinal = (events: readonly Record<string, unknown>[]): FinalResult | undefined => {
