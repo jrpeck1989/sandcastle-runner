@@ -1,5 +1,6 @@
-# Default gitleaks rules, plus one narrow exception for obviously fake test credentials.
-# Keep the exception on the rule itself: a top-level allowlist exempts every key under
+# Default gitleaks rules, plus narrow exceptions for obviously fake test credentials
+# and bundled upstream symbol identifiers.
+# Keep exceptions on the rule itself: a top-level allowlist exempts every key under
 # test/ when gitleaks runs in directory mode.
 [extend]
 useDefault = true
@@ -13,3 +14,10 @@ condition = "AND"
 regexTarget = "secret"
 paths = ['''^test/.*\.test\.ts$''']
 regexes = ['''^dummy-[a-z0-9-]+$''']
+
+[[rules.allowlists]]
+description = "Symbol names of the bundled `effect` library, such as 'effect/ScheduleInterval'"
+condition = "AND"
+regexTarget = "secret"
+paths = ['''^bundle/action/index\.js$''']
+regexes = ['''^effect/[A-Za-z]+$''']

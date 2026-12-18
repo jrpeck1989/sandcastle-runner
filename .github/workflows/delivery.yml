@@ -1,0 +1,1607 @@
+name: Sandcastle Delivery (Reusable)
+
+# Reusable 4-job security-boundary delivery workflow for sandcastle-runner.
+#
+# Security boundaries:
+#   1. Plan & Claim: trusted release bundle only; short-lived GitHub App token
+#      scoped strictly to read + issues:write (never contents/PR/checks write);
+#      verifies caller, actor, event, protected default branch, and eligibility;
+#      never executes candidate code.
+#   2. Engineer: ZERO GitHub tokens/credentials (`permissions: {}`); runs
+#      implement -> verify -> review <-> fix rounds with each agent in a fresh
+#      hardened container holding only its single provider credential and every
+#      verify step in a fresh secret-free container. Uses a single-provider fast
+#      path when all active roles share one provider, and expands into
+#      provider-separated jobs when roles use different providers so no job or
+#      container ever holds two providers' credentials at once.
+#   3. Publish: trusted release bundle only; short-lived GitHub App token scoped
+#      to contents:write, pull-requests:write, issues:write (NEVER checks:write);
+#      validates ancestry, remote tips, redaction, and PR copy; saves branch and
+#      idempotently opens/updates PR; never executes candidate code.
+#   4. Report: trusted release bundle only; short-lived GitHub App token scoped
+#      EXCLUSIVELY to checks:write (+ pull-requests:read); revalidates trusted
+#      review record against remote PR number, base SHA, and head SHA; posts
+#      independent review check.
+
+on:
+  workflow_call:
+    inputs:
+      config-path:
+        description: Relative path to sandcastle-runner.config.json in the consumer workspace
+        type: string
+        required: false
+        default: sandcastle-runner.config.json
+      issue:
+        description: Optional explicit ticket identifier (blank picks next eligible ticket)
+        type: string
+        required: false
+        default: ""
+      mode:
+        description: Execution mode (simulated or live)
+        type: string
+        required: false
+        default: simulated
+      default-branch:
+        description: Protected default branch name
+        type: string
+        required: false
+        default: main
+      stack-drain:
+        description: Run opt-in github-native stack sync after publication
+        type: boolean
+        required: false
+        default: false
+      review-check-name:
+        description: Optional independent review check name override
+        type: string
+        required: false
+        default: ""
+    secrets:
+      SANDCASTLE_APP_CLIENT_ID:
+        description: GitHub App client ID for Plan & Claim and Publish (never Checks write)
+        required: false
+      SANDCASTLE_APP_PRIVATE_KEY:
+        description: GitHub App private key for Plan & Claim and Publish
+        required: false
+      SANDCASTLE_REVIEW_APP_CLIENT_ID:
+        description: Dedicated Checks-write-only GitHub App client ID for Report
+        required: false
+      SANDCASTLE_REVIEW_APP_PRIVATE_KEY:
+        description: Dedicated Checks-write-only GitHub App private key for Report
+        required: false
+      LINEAR_API_KEY:
+        description: Optional Linear API key when tracker.type is linear
+        required: false
+      SANDCASTLE_CLAUDE_API_KEY:
+        description: Claude Code API key (keep exclusively one Claude mode set)
+        required: false
+      SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN:
+        description: Claude Code subscription token (keep exclusively one Claude mode set)
+        required: false
+      SANDCASTLE_CODEX_API_KEY:
+        description: Codex API key (keep exclusively one Codex mode set)
+        required: false
+      SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN:
+        description: Codex workspace subscription token (keep exclusively one Codex mode set)
+        required: false
+      SANDCASTLE_ANTIGRAVITY_API_KEY:
+        description: Antigravity Gemini API key
+        required: false
+      SANDCASTLE_OPENROUTER_API_KEY:
+        description: OpenCode OpenRouter API key
+        required: false
+
+# Deny all default permissions; each job declares its strict minimum.
+permissions: {}
+
+jobs:
+  # ============================================================================
+  # Job 1: Plan & Claim (trusted release code only, read + issues:write)
+  # ============================================================================
+  plan-claim:
+    name: Plan & Claim
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      should_run: ${{ steps.plan.outputs.should_run }}
+      ticket_id: ${{ steps.plan.outputs.ticket_id }}
+      branch: ${{ steps.plan.outputs.branch }}
+      base_branch: ${{ steps.plan.outputs.base_branch }}
+      base_sha: ${{ steps.plan.outputs.base_sha }}
+      provider_mode: ${{ steps.plan.outputs.provider_mode }}
+      single_provider: ${{ steps.plan.outputs.single_provider }}
+      implement_provider: ${{ steps.plan.outputs.implement_provider }}
+      review_provider: ${{ steps.plan.outputs.review_provider }}
+      fix_provider: ${{ steps.plan.outputs.fix_provider }}
+      pr_writer_provider: ${{ steps.plan.outputs.pr_writer_provider }}
+      stack_mode: ${{ steps.plan.outputs.stack_mode }}
+    steps:
+      - name: Resolve trusted runner repository from workflow_ref
+        id: runner-ref
+        env:
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -eu
+          repo="${WORKFLOW_REF%%/.github/workflows/*}"
+          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout trusted sandcastle-runner release bundle
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ steps.runner-ref.outputs.repo }}
+          ref: ${{ github.workflow_sha }}
+          path: _runner
+          sparse-checkout: |
+            action.yml
+            bundle
+          persist-credentials: false
+
+      - name: Setup Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+
+      - name: Mint short-lived Plan & Claim GitHub App token (read + issues:write only)
+        if: inputs.mode == 'live'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
+          permission-contents: read
+          permission-issues: write
+          permission-pull-requests: read
+          permission-checks: read
+          permission-statuses: read
+          permission-administration: read
+
+      - name: Checkout consumer repository (read-only, no persisted credentials)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: workspace
+          token: ${{ inputs.mode == 'live' && steps.app-token.outputs.token || github.token }}
+          persist-credentials: false
+
+      - name: Upload trusted release bundle artifact for downstream jobs
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: _runner/bundle
+          retention-days: 1
+
+      - name: Run Plan & Claim stage from trusted release bundle (simulated)
+        id: plan-sim
+        if: inputs.mode == 'simulated'
+        working-directory: workspace
+        env:
+          INPUT_STAGE: plan-claim
+          INPUT_MODE: simulated
+          INPUT_CONFIG-PATH: ${{ inputs.config-path }}
+          INPUT_TICKET: ${{ inputs.issue }}
+          INPUT_DEFAULT-BRANCH: ${{ inputs.default-branch }}
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/delivery-plan
+        run: node "$GITHUB_WORKSPACE/_runner/bundle/action/index.js"
+
+      - name: Run Plan & Claim stage from trusted release bundle (live)
+        id: plan-live
+        if: inputs.mode == 'live'
+        working-directory: workspace
+        env:
+          INPUT_STAGE: plan-claim
+          INPUT_MODE: live
+          INPUT_CONFIG-PATH: ${{ inputs.config-path }}
+          INPUT_TICKET: ${{ inputs.issue }}
+          INPUT_DEFAULT-BRANCH: ${{ inputs.default-branch }}
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/delivery-plan
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+        run: node "$GITHUB_WORKSPACE/_runner/bundle/action/index.js"
+
+      - name: Export Plan & Claim outputs
+        id: plan
+        env:
+          SHOULD_RUN: ${{ inputs.mode == 'live' && steps.plan-live.outputs.should_run || steps.plan-sim.outputs.should_run }}
+          TICKET_ID: ${{ inputs.mode == 'live' && steps.plan-live.outputs.ticket_id || steps.plan-sim.outputs.ticket_id }}
+          BRANCH: ${{ inputs.mode == 'live' && steps.plan-live.outputs.branch || steps.plan-sim.outputs.branch }}
+          BASE_BRANCH: ${{ inputs.mode == 'live' && steps.plan-live.outputs.base_branch || steps.plan-sim.outputs.base_branch }}
+          BASE_SHA: ${{ inputs.mode == 'live' && steps.plan-live.outputs.base_sha || steps.plan-sim.outputs.base_sha }}
+          PROVIDER_MODE: ${{ inputs.mode == 'live' && steps.plan-live.outputs.provider_mode || steps.plan-sim.outputs.provider_mode }}
+          SINGLE_PROVIDER: ${{ inputs.mode == 'live' && steps.plan-live.outputs.single_provider || steps.plan-sim.outputs.single_provider }}
+          IMPLEMENT_PROVIDER: ${{ inputs.mode == 'live' && steps.plan-live.outputs.implement_provider || steps.plan-sim.outputs.implement_provider }}
+          REVIEW_PROVIDER: ${{ inputs.mode == 'live' && steps.plan-live.outputs.review_provider || steps.plan-sim.outputs.review_provider }}
+          FIX_PROVIDER: ${{ inputs.mode == 'live' && steps.plan-live.outputs.fix_provider || steps.plan-sim.outputs.fix_provider }}
+          PR_WRITER_PROVIDER: ${{ inputs.mode == 'live' && steps.plan-live.outputs.pr_writer_provider || steps.plan-sim.outputs.pr_writer_provider }}
+          STACK_MODE: ${{ inputs.mode == 'live' && steps.plan-live.outputs.stack_mode || steps.plan-sim.outputs.stack_mode }}
+        run: |
+          set -eu
+          {
+            echo "should_run=${SHOULD_RUN}"
+            echo "ticket_id=${TICKET_ID}"
+            echo "branch=${BRANCH}"
+            echo "base_branch=${BASE_BRANCH}"
+            echo "base_sha=${BASE_SHA}"
+            echo "provider_mode=${PROVIDER_MODE}"
+            echo "single_provider=${SINGLE_PROVIDER}"
+            echo "implement_provider=${IMPLEMENT_PROVIDER}"
+            echo "review_provider=${REVIEW_PROVIDER}"
+            echo "fix_provider=${FIX_PROVIDER}"
+            echo "pr_writer_provider=${PR_WRITER_PROVIDER}"
+            echo "stack_mode=${STACK_MODE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload bounded delivery plan and base bundle artifact
+        if: steps.plan.outputs.should_run == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/delivery-plan
+          retention-days: 1
+
+  # ============================================================================
+  # Job 2A: Single-Provider Fast Path Engineer (ZERO GitHub credentials)
+  # Only ONE of these 4 mutually exclusive jobs runs when all active roles
+  # share a single provider, keeping strict single-provider isolation with 1 VM.
+  # ============================================================================
+  engineer-claude:
+    name: Engineer (Claude single-provider)
+    needs: [plan-claim]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'single-provider' &&
+      needs.plan-claim.outputs.single_provider == 'claude-code'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Engineer (simulated, zero credentials)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: all
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Engineer (live, Claude-only credentials)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: all
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
+          SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-codex:
+    name: Engineer (Codex single-provider)
+    needs: [plan-claim]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'single-provider' &&
+      needs.plan-claim.outputs.single_provider == 'codex'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Engineer (simulated, zero credentials)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: all
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Engineer (live, Codex-only credentials)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: all
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
+          SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-antigravity:
+    name: Engineer (Antigravity single-provider)
+    needs: [plan-claim]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'single-provider' &&
+      needs.plan-claim.outputs.single_provider == 'antigravity'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Engineer (simulated, zero credentials)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: all
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Engineer (live, Antigravity-only credentials)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: all
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-opencode:
+    name: Engineer (OpenCode single-provider)
+    needs: [plan-claim]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'single-provider' &&
+      needs.plan-claim.outputs.single_provider == 'opencode'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Engineer (simulated, zero credentials)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: all
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Engineer (live, OpenCode-only credentials)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: all
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  # ============================================================================
+  # Job 2B: Provider-Separated Engineer Jobs (ZERO GitHub credentials)
+  # Runs ONLY when roles use different providers, ensuring no job or container
+  # ever holds two providers' credentials simultaneously.
+  # ============================================================================
+  engineer-implement-claude:
+    name: Engineer Implement (Claude)
+    needs: [plan-claim]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.implement_provider == 'claude-code'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Implement + Secret-Free Verify (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: implement
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Implement + Secret-Free Verify (live, Claude-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: implement
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
+          SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-implement
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-implement-codex:
+    name: Engineer Implement (Codex)
+    needs: [plan-claim]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.implement_provider == 'codex'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Implement + Secret-Free Verify (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: implement
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Implement + Secret-Free Verify (live, Codex-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: implement
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
+          SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-implement
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-implement-antigravity:
+    name: Engineer Implement (Antigravity)
+    needs: [plan-claim]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.implement_provider == 'antigravity'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Implement + Secret-Free Verify (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: implement
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Implement + Secret-Free Verify (live, Antigravity-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: implement
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-implement
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-implement-opencode:
+    name: Engineer Implement (OpenCode)
+    needs: [plan-claim]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.implement_provider == 'opencode'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Implement + Secret-Free Verify (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: implement
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Implement + Secret-Free Verify (live, OpenCode-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: implement
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-implement
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-review-claude:
+    name: Engineer Review (Claude)
+    needs:
+      - plan-claim
+      - engineer-implement-claude
+      - engineer-implement-codex
+      - engineer-implement-antigravity
+      - engineer-implement-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.review_provider == 'claude-code' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      needs_fix: ${{ steps.review.outputs.needs_fix }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-implement
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Independent Review (simulated)
+        id: review-sim
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Independent Review (live, Claude-only)
+        id: review-live
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
+          SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - id: review
+        env:
+          NEEDS_FIX: ${{ inputs.mode == 'live' && steps.review-live.outputs.needs_fix || steps.review-sim.outputs.needs_fix }}
+        run: echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-review
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+      - if: steps.review.outputs.needs_fix != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-review-codex:
+    name: Engineer Review (Codex)
+    needs:
+      - plan-claim
+      - engineer-implement-claude
+      - engineer-implement-codex
+      - engineer-implement-antigravity
+      - engineer-implement-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.review_provider == 'codex' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      needs_fix: ${{ steps.review.outputs.needs_fix }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-implement
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Independent Review (simulated)
+        id: review-sim
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Independent Review (live, Codex-only)
+        id: review-live
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
+          SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - id: review
+        env:
+          NEEDS_FIX: ${{ inputs.mode == 'live' && steps.review-live.outputs.needs_fix || steps.review-sim.outputs.needs_fix }}
+        run: echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-review
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+      - if: steps.review.outputs.needs_fix != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-review-antigravity:
+    name: Engineer Review (Antigravity)
+    needs:
+      - plan-claim
+      - engineer-implement-claude
+      - engineer-implement-codex
+      - engineer-implement-antigravity
+      - engineer-implement-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.review_provider == 'antigravity' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      needs_fix: ${{ steps.review.outputs.needs_fix }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-implement
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Independent Review (simulated)
+        id: review-sim
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Independent Review (live, Antigravity-only)
+        id: review-live
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - id: review
+        env:
+          NEEDS_FIX: ${{ inputs.mode == 'live' && steps.review-live.outputs.needs_fix || steps.review-sim.outputs.needs_fix }}
+        run: echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-review
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+      - if: steps.review.outputs.needs_fix != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-review-opencode:
+    name: Engineer Review (OpenCode)
+    needs:
+      - plan-claim
+      - engineer-implement-claude
+      - engineer-implement-codex
+      - engineer-implement-antigravity
+      - engineer-implement-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.review_provider == 'opencode' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      needs_fix: ${{ steps.review.outputs.needs_fix }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-implement
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Independent Review (simulated)
+        id: review-sim
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Independent Review (live, OpenCode-only)
+        id: review-live
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - id: review
+        env:
+          NEEDS_FIX: ${{ inputs.mode == 'live' && steps.review-live.outputs.needs_fix || steps.review-sim.outputs.needs_fix }}
+        run: echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-review
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+      - if: steps.review.outputs.needs_fix != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-fix-claude:
+    name: Engineer Fix (Claude)
+    needs:
+      - plan-claim
+      - engineer-review-claude
+      - engineer-review-codex
+      - engineer-review-antigravity
+      - engineer-review-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.fix_provider == 'claude-code' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-review-claude.outputs.needs_fix == 'true' ||
+       needs.engineer-review-codex.outputs.needs_fix == 'true' ||
+       needs.engineer-review-antigravity.outputs.needs_fix == 'true' ||
+       needs.engineer-review-opencode.outputs.needs_fix == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-review
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Bounded Fix + Secret-Free Verify (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: fix
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Bounded Fix + Secret-Free Verify (live, Claude-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: fix
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
+          SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-fix
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-fix-codex:
+    name: Engineer Fix (Codex)
+    needs:
+      - plan-claim
+      - engineer-review-claude
+      - engineer-review-codex
+      - engineer-review-antigravity
+      - engineer-review-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.fix_provider == 'codex' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-review-claude.outputs.needs_fix == 'true' ||
+       needs.engineer-review-codex.outputs.needs_fix == 'true' ||
+       needs.engineer-review-antigravity.outputs.needs_fix == 'true' ||
+       needs.engineer-review-opencode.outputs.needs_fix == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-review
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Bounded Fix + Secret-Free Verify (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: fix
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Bounded Fix + Secret-Free Verify (live, Codex-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: fix
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
+          SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-fix
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-fix-antigravity:
+    name: Engineer Fix (Antigravity)
+    needs:
+      - plan-claim
+      - engineer-review-claude
+      - engineer-review-codex
+      - engineer-review-antigravity
+      - engineer-review-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.fix_provider == 'antigravity' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-review-claude.outputs.needs_fix == 'true' ||
+       needs.engineer-review-codex.outputs.needs_fix == 'true' ||
+       needs.engineer-review-antigravity.outputs.needs_fix == 'true' ||
+       needs.engineer-review-opencode.outputs.needs_fix == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-review
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Bounded Fix + Secret-Free Verify (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: fix
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Bounded Fix + Secret-Free Verify (live, Antigravity-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: fix
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-fix
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-fix-opencode:
+    name: Engineer Fix (OpenCode)
+    needs:
+      - plan-claim
+      - engineer-review-claude
+      - engineer-review-codex
+      - engineer-review-antigravity
+      - engineer-review-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.fix_provider == 'opencode' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-review-claude.outputs.needs_fix == 'true' ||
+       needs.engineer-review-codex.outputs.needs_fix == 'true' ||
+       needs.engineer-review-antigravity.outputs.needs_fix == 'true' ||
+       needs.engineer-review-opencode.outputs.needs_fix == 'true')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-review
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Bounded Fix + Secret-Free Verify (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: fix
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Bounded Fix + Secret-Free Verify (live, OpenCode-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: fix
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-fix
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-rereview-claude:
+    name: Engineer Re-review (Claude)
+    needs:
+      - plan-claim
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.review_provider == 'claude-code' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-fix-claude.result == 'success' ||
+       needs.engineer-fix-codex.result == 'success' ||
+       needs.engineer-fix-antigravity.result == 'success' ||
+       needs.engineer-fix-opencode.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-fix
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Final Independent Re-review (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Final Independent Re-review (live, Claude-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: claude-code
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
+          SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-rereview-codex:
+    name: Engineer Re-review (Codex)
+    needs:
+      - plan-claim
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.review_provider == 'codex' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-fix-claude.result == 'success' ||
+       needs.engineer-fix-codex.result == 'success' ||
+       needs.engineer-fix-antigravity.result == 'success' ||
+       needs.engineer-fix-opencode.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-fix
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Final Independent Re-review (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Final Independent Re-review (live, Codex-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: codex
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
+          SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-rereview-antigravity:
+    name: Engineer Re-review (Antigravity)
+    needs:
+      - plan-claim
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.review_provider == 'antigravity' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-fix-claude.result == 'success' ||
+       needs.engineer-fix-codex.result == 'success' ||
+       needs.engineer-fix-antigravity.result == 'success' ||
+       needs.engineer-fix-opencode.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-fix
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Final Independent Re-review (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Final Independent Re-review (live, Antigravity-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: antigravity
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  engineer-rereview-opencode:
+    name: Engineer Re-review (OpenCode)
+    needs:
+      - plan-claim
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
+      needs.plan-claim.outputs.review_provider == 'opencode' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-fix-claude.result == 'success' ||
+       needs.engineer-fix-codex.result == 'success' ||
+       needs.engineer-fix-antigravity.result == 'success' ||
+       needs.engineer-fix-opencode.result == 'success')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-fix
+          path: ${{ runner.temp }}/engineer-artifacts
+      - name: Run Final Independent Re-review (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: simulated
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - name: Run Final Independent Re-review (live, OpenCode-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: engineer
+          INPUT_MODE: live
+          INPUT_ROLE-SCOPE: review
+          INPUT_PROVIDER: opencode
+          INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          SANDCASTLE_PROVIDER_MODE: live
+          SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/engineer-artifacts
+          retention-days: 1
+
+  # ============================================================================
+  # Job 3: Publish (trusted release code only; Contents + PR + Issues write, NEVER Checks)
+  # ============================================================================
+  publish:
+    name: Publish
+    needs:
+      - plan-claim
+      - engineer-claude
+      - engineer-codex
+      - engineer-antigravity
+      - engineer-opencode
+      - engineer-review-claude
+      - engineer-review-codex
+      - engineer-review-antigravity
+      - engineer-review-opencode
+      - engineer-rereview-claude
+      - engineer-rereview-codex
+      - engineer-rereview-antigravity
+      - engineer-rereview-opencode
+    if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.plan-claim.outputs.should_run == 'true' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      published: ${{ steps.pub.outputs.published }}
+      pr_number: ${{ steps.pub.outputs.pr_number }}
+      pr_url: ${{ steps.pub.outputs.pr_url }}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: engineer-output
+          path: ${{ runner.temp }}/publish-artifacts
+
+      - name: Mint short-lived Publish GitHub App token (contents + PR + issues only, NEVER checks)
+        if: inputs.mode == 'live'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+          permission-issues: write
+
+      - name: Run Publish stage from trusted release bundle (simulated)
+        id: pub-sim
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: publish
+          INPUT_MODE: simulated
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/publish-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+
+      - name: Run Publish stage from trusted release bundle (live)
+        id: pub-live
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: publish
+          INPUT_MODE: live
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/publish-artifacts
+          GITHUB_PUBLISH_TOKEN: ${{ steps.app-token.outputs.token }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+
+      - name: Sync opt-in GitHub Native Stacks (when enabled)
+        if: inputs.stack-drain && needs.plan-claim.outputs.stack_mode == 'github-native'
+        env:
+          INPUT_STAGE: stack
+          INPUT_MODE: ${{ inputs.mode }}
+          GITHUB_PUBLISH_TOKEN: ${{ inputs.mode == 'live' && steps.app-token.outputs.token || '' }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+
+      - name: Export Publish outputs
+        id: pub
+        env:
+          PUBLISHED: ${{ inputs.mode == 'live' && steps.pub-live.outputs.published || steps.pub-sim.outputs.published }}
+          PR_NUMBER: ${{ inputs.mode == 'live' && steps.pub-live.outputs.pr_number || steps.pub-sim.outputs.pr_number }}
+          PR_URL: ${{ inputs.mode == 'live' && steps.pub-live.outputs.pr_url || steps.pub-sim.outputs.pr_url }}
+        run: |
+          set -eu
+          {
+            echo "published=${PUBLISHED}"
+            echo "pr_number=${PR_NUMBER}"
+            echo "pr_url=${PR_URL}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: published-checkpoint
+          path: ${{ runner.temp }}/publish-artifacts
+          retention-days: 1
+
+  # ============================================================================
+  # Job 4: Report (trusted release code only; Checks-write-only App token)
+  # ============================================================================
+  report:
+    name: Report
+    needs: [plan-claim, publish]
+    if: >-
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.publish.outputs.published == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: published-checkpoint
+          path: ${{ runner.temp }}/report-artifacts
+
+      - name: Mint short-lived Report GitHub App token (checks:write + PR read ONLY)
+        if: inputs.mode == 'live'
+        id: review-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SANDCASTLE_REVIEW_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SANDCASTLE_REVIEW_APP_PRIVATE_KEY }}
+          permission-checks: write
+          permission-pull-requests: read
+
+      - name: Run Report stage from trusted release bundle (simulated)
+        if: inputs.mode == 'simulated'
+        env:
+          INPUT_STAGE: report
+          INPUT_MODE: simulated
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/report-artifacts
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+
+      - name: Run Report stage from trusted release bundle (live, checks-write-only)
+        if: inputs.mode == 'live'
+        env:
+          INPUT_STAGE: report
+          INPUT_MODE: live
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/report-artifacts
+          INPUT_PR: ${{ needs.publish.outputs.pr_number }}
+          INPUT_CHECK-NAME: ${{ inputs.review-check-name }}
+          GITHUB_REPORT_TOKEN: ${{ steps.review-token.outputs.token }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"

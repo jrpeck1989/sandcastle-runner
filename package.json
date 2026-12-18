@@ -33,6 +33,7 @@
   ],
   "scripts": {
     "build": "node scripts/build.mjs",
+    "bundle": "node scripts/bundle.mjs",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint --max-warnings=0 .",
     "test": "vitest run",
@@ -45,6 +46,7 @@
   "devDependencies": {
     "@eslint/js": "10.0.1",
     "@types/node": "24.19.5",
+    "esbuild": "0.28.2",
     "eslint": "10.17.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.76.0",

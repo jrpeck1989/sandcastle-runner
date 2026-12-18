@@ -5,9 +5,15 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { RunMode } from "../core/claim-gate.ts";
-import type { ContainerRuntime } from "../core/config-schema.ts";
+import type { ContainerRuntime, ResolvedRunnerConfig } from "../core/config-schema.ts";
 import { allProviderCredentialNames } from "../core/credential-guard.ts";
 import { checkSandboxEnvFile } from "../core/env-guard.ts";
+import {
+  sameUnderlyingModel,
+  type HarnessId,
+  type ResolvedRoleAssignment,
+  type Role,
+} from "../core/harness-registry.ts";
 import {
   DEFAULT_LIVE_CONFIRMATION,
   liveHostEnvForHarnesses,
@@ -51,10 +57,53 @@ export interface PreflightCommandOptions {
   readonly scenario?: string;
   readonly check?: string;
   readonly configPath?: string;
+  readonly provider?: HarnessId;
+  readonly defaultBranch?: string;
   readonly confirmation?: string;
   readonly requireVerifiedModels?: boolean;
   readonly json?: boolean;
 }
+
+const scopeConfigToProvider = (config: ResolvedRunnerConfig, provider: HarnessId): ResolvedRunnerConfig => {
+  const presets = Object.values(config.registry.models).filter((preset) => preset.harness === provider);
+  const implementPreset =
+    presets.find((p) => p.allowedRoles.includes("implement")) ?? presets[0];
+  if (implementPreset === undefined) {
+    throw new Error(`No model preset is registered for harness "${provider}".`);
+  }
+  const distinctReviewPreset = presets.find(
+    (p) =>
+      p.allowedRoles.includes("review") &&
+      !sameUnderlyingModel(
+        p.underlyingModel ?? p.modelId,
+        implementPreset.underlyingModel ?? implementPreset.modelId,
+      ),
+  );
+  const reviewPreset = distinctReviewPreset ?? implementPreset;
+  const harnessDef = config.registry.harnesses[provider];
+  const makeRole = (role: Role, preset: typeof implementPreset): ResolvedRoleAssignment => ({
+    role,
+    preset: preset.key,
+    harness: provider,
+    modelId: preset.modelId,
+    underlyingModel: preset.underlyingModel ?? preset.modelId,
+    verified: preset.verified,
+    credentialMode: harnessDef.defaultCredentialMode,
+    effortSupport: preset.defaultEffort !== undefined ? harnessDef.effortSupport : "not-requested",
+    limits: config.roles[role === "pr-writer" ? "implement" : role].limits,
+    ...(preset.defaultEffort !== undefined ? { effort: preset.defaultEffort } : {}),
+  });
+  return {
+    ...config,
+    prCopyMode: "deterministic",
+    requireDistinctReviewer: distinctReviewPreset !== undefined,
+    roles: {
+      implement: makeRole("implement", implementPreset),
+      fix: makeRole("fix", implementPreset),
+      review: makeRole("review", reviewPreset),
+    },
+  };
+};
 
 export interface PreflightCommandResult {
   readonly exitCode: number;
@@ -93,13 +142,26 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
 
   const loaded = loadRunnerConfig({
     rootDir: options.cwd,
+    allowMissingDefaults: options.configPath === undefined,
     ...(options.configPath !== undefined ? { configPath: options.configPath } : {}),
   });
   if (!loaded.ok) {
     const problems = loaded.issues.map((issue) => `[${issue.code}] ${issue.path || "<root>"}: ${issue.message}`);
     return formatRefusal(options.mode, problems, secrets, asJson);
   }
-  const { config } = loaded;
+  let config = loaded.config;
+  if (options.provider !== undefined) {
+    try {
+      config = scopeConfigToProvider(config, options.provider);
+    } catch (error) {
+      return formatRefusal(
+        options.mode,
+        [error instanceof Error ? error.message : String(error)],
+        secrets,
+        asJson,
+      );
+    }
+  }
 
   const envFilePath = join(options.cwd, ".sandcastle", ".env");
   const sandboxEnvFile = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : undefined;
@@ -190,6 +252,7 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
     activeHarnesses,
     registry: config.registry,
     expectedConfirmation: DEFAULT_LIVE_CONFIRMATION,
+    ...(options.defaultBranch !== undefined ? { defaultBranch: options.defaultBranch } : {}),
     ...(options.confirmation !== undefined ? { confirmationInput: options.confirmation } : {}),
     ...(sandboxEnvFile !== undefined ? { sandboxEnvFile } : {}),
   });
