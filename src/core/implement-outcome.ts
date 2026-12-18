@@ -140,6 +140,8 @@ export const BLOCK_CODES = [
   "reviewer-mutated-branch",
   "reviewer-not-distinct",
   "review-error",
+  "pr-copy-failed",
+  "publish-failed",
   "orchestrator-error",
 ] as const;
 export type BlockCode = (typeof BLOCK_CODES)[number];

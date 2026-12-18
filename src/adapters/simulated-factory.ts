@@ -31,10 +31,13 @@ import {
 } from "../core/simulated-implementer.ts";
 import {
   simulatedFixerCommand,
+  simulatedPrWriterCommand,
   simulatedReviewerCommand,
   type FixerBehaviour,
+  type PrWriterBehaviour,
   type ReviewerBehaviour,
 } from "../core/simulated-reviewer.ts";
+import { createSimulatedGitHost, type SimulatedGitHost } from "../core/simulated-git-host.ts";
 import { createSimulatedTracker, type SimulatedTracker } from "../core/simulated-tracker.ts";
 import { createFileCheckpointStore, type FileCheckpointStore } from "./checkpoint-store.ts";
 import { gitTry } from "./git.ts";
@@ -53,6 +56,8 @@ export interface SimulatedFactoryOptions {
   readonly config?: ResolvedRunnerConfig;
   readonly policy?: QueuePolicy;
   readonly notifier?: Notifier;
+  /** When true, wires separated in-memory Publish and Report boundaries backed by the real temp git remote. */
+  readonly enablePublishReport?: boolean;
 }
 
 export interface SimulatedRunOptions {
@@ -60,7 +65,9 @@ export interface SimulatedRunOptions {
   readonly behaviour?: ImplementerBehaviour;
   readonly reviewerBehaviour?: ReviewerBehaviour;
   readonly fixerBehaviour?: FixerBehaviour;
+  readonly prWriterBehaviour?: PrWriterBehaviour;
   readonly stopAfterVerify?: boolean;
+  readonly stopAfterReview?: boolean;
   readonly config?: ResolvedRunnerConfig;
   readonly unverifiedImplementModel?: boolean;
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
@@ -68,6 +75,7 @@ export interface SimulatedRunOptions {
   readonly agentLimits?: ExecutionLimits;
   readonly reviewLimits?: ExecutionLimits;
   readonly fixLimits?: ExecutionLimits;
+  readonly prWriterLimits?: ExecutionLimits;
   readonly baseOverride?: BaseRef;
   readonly crashDuringVerify?: boolean;
   readonly runId?: string;
@@ -80,6 +88,7 @@ export interface SimulatedFactory {
   readonly checkpoints: FileCheckpointStore;
   readonly config: ResolvedRunnerConfig;
   readonly skills: PinnedSkills;
+  readonly simulatedGitHost?: SimulatedGitHost;
   readonly agentRuns: { readonly request: AgentRunRequest; readonly run: AgentRunResult }[];
   readonly probes: { count: number };
   readonly run: (options: SimulatedRunOptions) => Promise<RunTicketResult>;
@@ -150,7 +159,40 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
     defaultBranch: async () => ({ name: "main", sha: await project.remoteTip("main") }),
   });
   const checkpoints = createFileCheckpointStore(join(project.root, "checkpoints"));
-  const gitHost = createLocalRecoveryGitHost(project);
+  const simulatedGitHost =
+    options.enablePublishReport === true
+      ? createSimulatedGitHost({
+          repo,
+          appSlug: "sandcastle-review-app",
+          ciChecks: [{ name: "ci/check", conclusion: "success" }],
+        })
+      : undefined;
+
+  const gitHost: GitHost = {
+    ...createLocalRecoveryGitHost(project),
+    ...(simulatedGitHost === undefined
+      ? {}
+      : {
+          publisher: {
+            findOpenPullRequests: (headBranch) => simulatedGitHost.publisher.findOpenPullRequests(headBranch),
+            createPullRequest: async (input) => {
+              if (await project.remoteHas(input.baseBranch)) {
+                simulatedGitHost.setBranchTip(input.baseBranch, await project.remoteTip(input.baseBranch));
+              }
+              if (await project.remoteHas(input.headBranch)) {
+                simulatedGitHost.setBranchTip(input.headBranch, await project.remoteTip(input.headBranch));
+              }
+              return simulatedGitHost.publisher.createPullRequest(input);
+            },
+            updatePullRequest: (prNumber, input) => simulatedGitHost.publisher.updatePullRequest(prNumber, input),
+            verifyRemoteBranch: async (branchName) =>
+              (await project.remoteHas(branchName))
+                ? { branch: branchName, sha: await project.remoteTip(branchName) }
+                : null,
+          },
+          checkReporter: simulatedGitHost.checkReporter,
+        }),
+  };
   const agentRuns: { readonly request: AgentRunRequest; readonly run: AgentRunResult }[] = [];
   const probes = { count: 0 };
   let runCounter = 0;
@@ -189,11 +231,25 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
             ? effectiveConfig.roles.review
             : request.mode === "fix"
               ? effectiveConfig.roles.fix
-              : effectiveConfig.roles.implement);
-        const title = tracker.ticket(runOptions.ticketId)?.title ?? "";
+              : request.mode === "pr-writer"
+                ? (effectiveConfig.roles["pr-writer"] ?? effectiveConfig.roles.implement)
+                : effectiveConfig.roles.implement);
+        const ticketObj = tracker.ticket(runOptions.ticketId);
+        const title = ticketObj?.title ?? "";
 
         let spec;
-        if (request.mode === "review") {
+        if (request.mode === "pr-writer") {
+          spec = simulatedPrWriterCommand({
+            harness: assignment.harness,
+            modelId: assignment.modelId,
+            behaviour: runOptions.prWriterBehaviour ?? "valid-json",
+            displayId: ticketObj?.displayId ?? `#${runOptions.ticketId}`,
+            title,
+            structuredOutputMode:
+              request.structuredOutputMode ?? effectiveConfig.registry.harnesses[assignment.harness].structuredOutput,
+            env: request.env ?? {},
+          });
+        } else if (request.mode === "review") {
           const idx = reviewCallIndex;
           reviewCallIndex += 1;
           spec = simulatedReviewerCommand({
@@ -290,7 +346,9 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       ...(runOptions.agentLimits === undefined ? {} : { agentLimits: runOptions.agentLimits }),
       ...(runOptions.reviewLimits === undefined ? {} : { reviewLimits: runOptions.reviewLimits }),
       ...(runOptions.fixLimits === undefined ? {} : { fixLimits: runOptions.fixLimits }),
+      ...(runOptions.prWriterLimits === undefined ? {} : { prWriterLimits: runOptions.prWriterLimits }),
       ...(runOptions.stopAfterVerify === undefined ? {} : { stopAfterVerify: runOptions.stopAfterVerify }),
+      ...(runOptions.stopAfterReview === undefined ? {} : { stopAfterReview: runOptions.stopAfterReview }),
       ...(runOptions.runUrl === undefined ? {} : { runUrl: runOptions.runUrl }),
     });
   };
@@ -301,6 +359,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
     checkpoints,
     config,
     skills,
+    ...(simulatedGitHost === undefined ? {} : { simulatedGitHost }),
     agentRuns,
     probes,
     run,

@@ -13,6 +13,7 @@ import type { ExecutionProfile } from "../core/live-preflight.ts";
 import { runDoctorCommand, type DoctorCliOptions } from "./doctor.ts";
 import { runInitCommand } from "./init.ts";
 import { runPreviewCommand, type PreviewCliOptions } from "./preview.ts";
+import { runDeliveryCommand, runPublishCommand, runReportCommand, type RunCliOptions } from "./run.ts";
 import { runSimulateCommand } from "./simulate.ts";
 
 export interface CliResult {
@@ -21,7 +22,7 @@ export interface CliResult {
   readonly stderr: string;
 }
 
-export type CliRunOptions = PreviewCliOptions & DoctorCliOptions;
+export type CliRunOptions = PreviewCliOptions & DoctorCliOptions & RunCliOptions;
 
 const USAGE = [
   "sandcastle-runner — reusable multi-harness delivery platform",
@@ -47,6 +48,10 @@ const USAGE = [
   "                              [--runner process|docker|podman] [--profile ci|local] [--config <path>]",
   "                              [--confirm <text>] [--require-verified-models] [--json]",
   "  sandcastle-runner simulate [--scenario <name|all>] [--list] [--keep] [--config <path>] [--json]",
+  "  sandcastle-runner run [--mode simulated|live] [--ticket <id>] [--repo <owner/name>] [--config <path>]",
+  "                        [--base-branch <branch> --base-sha <sha>] [--stop-after-verify] [--stop-after-review] [--json]",
+  "  sandcastle-runner publish --checkpoint <path> [--repo <owner/name>] [--json]",
+  "  sandcastle-runner report --checkpoint <path> [--repo <owner/name>] [--pr <n>] [--check-name <name>] [--json]",
   "  sandcastle-runner --help",
 ].join("\n");
 
@@ -97,6 +102,18 @@ export const runCli = async (
 
   if (command === "simulate") {
     return runSimulateCommand(args.slice(1), { cwd, env });
+  }
+
+  if (command === "run") {
+    return runDeliveryCommand(args.slice(1), { cwd, env });
+  }
+
+  if (command === "publish") {
+    return runPublishCommand(args.slice(1), { cwd, env });
+  }
+
+  if (command === "report") {
+    return runReportCommand(args.slice(1), { cwd, env });
   }
 
   if (command === "preflight") {
@@ -157,6 +174,15 @@ export const runCliAsync = async (args: readonly string[], options: CliRunOption
   }
   if (command === "simulate") {
     return runSimulateCommand(args.slice(1), options);
+  }
+  if (command === "run") {
+    return runDeliveryCommand(args.slice(1), options);
+  }
+  if (command === "publish") {
+    return runPublishCommand(args.slice(1), options);
+  }
+  if (command === "report") {
+    return runReportCommand(args.slice(1), options);
   }
   return runCli(args, options.cwd, options.env);
 };

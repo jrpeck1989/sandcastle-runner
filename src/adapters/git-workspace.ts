@@ -728,7 +728,7 @@ const session = (ctx: SessionContext): WorkSession => {
           inReviewDir,
         );
 
-        const run = await ctx.runAgent(reviewDir, { ...request, mode: "review" });
+        const run = await ctx.runAgent(reviewDir, { ...request, mode: request.mode ?? "review" });
 
         // Fail-closed mutation checks: inspect working tree, HEAD symref, HEAD commit, and all branch refs.
         const mutationReasons: string[] = [];

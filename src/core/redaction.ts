@@ -18,6 +18,7 @@ const FALLBACK_SECRET_SHAPES: readonly RegExp[] = [
   /\bsk-proj-[A-Za-z0-9_-]{16,}/g,
   /\blin_api_[A-Za-z0-9]{16,}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
 ];
 
@@ -27,12 +28,46 @@ export const secretValuesFrom = (env: Readonly<Record<string, string | undefined
     .filter(([key, value]) => SECRET_NAME.test(key) && value !== undefined && value.trim().length >= MIN_SECRET_LENGTH)
     .map(([, value]) => value as string);
 
+export interface RedactableValueSources {
+  readonly hostEnv?: Readonly<Record<string, string | undefined>>;
+  readonly sandboxEnv?: Readonly<Record<string, string | undefined>>;
+  readonly namedSecretKeys?: Iterable<string>;
+  readonly extraSecrets?: Iterable<string>;
+}
+
 /**
- * Strips ANSI colour codes, redacts known secrets (longest-first) and known
- * provider token shapes, then truncates. Redacting before truncating prevents
- * a secret straddling the truncation boundary from leaking its prefix.
+ * Collects every value worth redacting: all non-empty sandbox-forwarded values
+ * (agents can see and quote them), secret-named host environment values, any
+ * explicitly named secret keys, and caller-supplied extra secrets. Ordinary
+ * host variables (`PWD`, `HOME`, `NODE_ENV`, `npm_lifecycle_event`) are excluded
+ * so paths and prose are never mangled.
  */
-export const sanitise = (text: string, secrets: readonly string[], maxChars = DEFAULT_MAX_CHARS): string => {
+export const collectRedactableValues = ({
+  hostEnv = {},
+  sandboxEnv = {},
+  namedSecretKeys = [],
+  extraSecrets = [],
+}: RedactableValueSources): string[] => {
+  const named = new Set(namedSecretKeys);
+  const values = new Set<string>();
+  for (const value of Object.values(sandboxEnv)) {
+    if (value !== undefined && value.trim().length >= MIN_SECRET_LENGTH) values.add(value);
+  }
+  for (const [key, value] of Object.entries(hostEnv)) {
+    if (value === undefined || value.trim().length < MIN_SECRET_LENGTH) continue;
+    if (named.has(key) || SECRET_NAME.test(key)) values.add(value);
+  }
+  for (const value of extraSecrets) {
+    if (value.trim().length >= MIN_SECRET_LENGTH) values.add(value);
+  }
+  return [...values];
+};
+
+/**
+ * Strips ANSI colour codes and redacts known secrets (longest-first literal
+ * replacement) plus known provider token shapes without truncating.
+ */
+export const redactSecrets = (text: string, secrets: readonly string[]): string => {
   let out = text.replace(ANSI, "");
   const uniqueSecrets = [...new Set(secrets.filter((value) => value.trim().length >= MIN_SECRET_LENGTH))].sort(
     (a, b) => b.length - a.length,
@@ -43,8 +78,18 @@ export const sanitise = (text: string, secrets: readonly string[], maxChars = DE
   for (const pattern of FALLBACK_SECRET_SHAPES) {
     out = out.replace(pattern, REDACTED);
   }
+  return out;
+};
+
+/**
+ * Strips ANSI colour codes, redacts known secrets (longest-first) and known
+ * provider token shapes, then truncates. Redacting before truncating prevents
+ * a secret straddling the truncation boundary from leaking its prefix.
+ */
+export const sanitise = (text: string, secrets: readonly string[], maxChars = DEFAULT_MAX_CHARS): string => {
+  const out = redactSecrets(text, secrets);
   if (out.length > maxChars) {
-    out = `${out.slice(0, maxChars)}… [truncated ${out.length - maxChars} characters]`;
+    return `${out.slice(0, maxChars)}… [truncated ${out.length - maxChars} characters]`;
   }
   return out;
 };
