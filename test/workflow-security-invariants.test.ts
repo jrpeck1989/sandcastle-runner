@@ -17,8 +17,11 @@
  *      or scripts from the consumer workspace).
  *    - Exact input/secret contract parity with `buildInitScaffold()` caller workflows.
  * 4. Standalone live-preflight workflow (`live-preflight.yml`):
- *    - `workflow_dispatch` trigger ONLY.
- *    - Protected default branch + typed confirmation enforced before requesting any environment.
+ *    - `workflow_dispatch` and a weekly `schedule` are the ONLY triggers (never push, PR,
+ *      pull_request_target, or workflow_call).
+ *    - Protected default branch enforced before requesting any environment; typed confirmation
+ *      required for every event except `schedule`.
+ *    - Scheduled providers come from one repository variable, limited to the four known names.
  *    - Single dedicated environment per provider, holding ONLY that provider's credential.
  *    - Zero GitHub write credentials (`permissions: { contents: read }` max).
  * 5. Simulation CI workflow (`simulation-ci.yml`):
@@ -392,13 +395,22 @@ describe("reusable 4-job delivery workflow (.github/workflows/delivery.yml)", ()
   });
 });
 
-describe("standalone manual-only live-preflight workflow (.github/workflows/live-preflight.yml)", () => {
+describe("standalone live-preflight workflow (.github/workflows/live-preflight.yml)", () => {
   const { raw, parsed } = readWorkflow("live-preflight.yml");
+  const guardRun = (): string =>
+    (parsed.jobs["verify-guard"]?.steps ?? []).map((step) => step.run ?? "").join("\n");
 
-  it("triggers exclusively on manual workflow_dispatch with typed confirmation and protected default branch check", () => {
-    expect(Object.keys(parsed.on)).toEqual(["workflow_dispatch"]);
+  it("triggers only on workflow_dispatch and a weekly schedule, never on push, PR, or workflow_call", () => {
+    expect(Object.keys(parsed.on).sort()).toEqual(["schedule", "workflow_dispatch"]);
+    for (const forbidden of ["push", "pull_request", "pull_request_target", "workflow_call", "workflow_run"]) {
+      expect(parsed.on, `live-preflight.yml must never trigger on ${forbidden}`).not.toHaveProperty(forbidden);
+    }
+    expect(parsed.on.schedule).toEqual([{ cron: "0 6 * * 1" }]);
     expect(parsed.permissions).toEqual({});
+    expect(raw).toMatch(/concurrency:\n\s+group: sandcastle-live-preflight\n\s+cancel-in-progress: false/);
+  });
 
+  it("keeps the manual dispatch inputs required, with confirmation demanded whenever the event is not schedule", () => {
     const dispatch = parsed.on.workflow_dispatch as { readonly inputs: Record<string, { readonly required?: boolean }> };
     expect(dispatch.inputs.confirm?.required).toBe(true);
     expect(dispatch.inputs.provider?.required).toBe(true);
@@ -411,7 +423,26 @@ describe("standalone manual-only live-preflight workflow (.github/workflows/live
     expect(collectSecretsReferenced(guard)).toEqual([]);
     expect(raw).toContain("github.ref_protected");
     expect(raw).toContain("github.event.repository.default_branch");
-    expect(raw).toContain("run live preflight");
+
+    const run = guardRun();
+    // Only the two allowed events get past the guard.
+    expect(run).toMatch(/workflow_dispatch\|schedule\)/);
+    // The typed confirmation is checked on every path except the scheduled one.
+    expect(run).toMatch(/if \[ "\$EVENT_NAME" != "schedule" \]; then[\s\S]*"\$CONFIRM" != "run live preflight"/);
+    expect(run).toContain('RUNNER_DEBUG:-}" = "1"');
+  });
+
+  it("reads scheduled providers only from the repository variable and refuses unknown names", () => {
+    const guard = parsed.jobs["verify-guard"];
+    expect(guard?.steps?.[0]?.env?.SCHEDULED_PROVIDERS).toBe("${{ vars.SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS }}");
+    const run = guardRun();
+    expect(run).toContain("::notice");
+    expect(run).toMatch(/Unknown provider/);
+    // Scheduled runs pin the check mode to a real live probe.
+    expect(run).toMatch(/CHECK=live/);
+    for (const harness of HARNESS_IDS) {
+      expect(guard?.outputs?.[harness], `verify-guard must expose a run flag for ${harness}`).toBeDefined();
+    }
   });
 
   it("isolates each provider into its own single-provider environment with zero GitHub write credentials", () => {
@@ -422,11 +453,15 @@ describe("standalone manual-only live-preflight workflow (.github/workflows/live
       ["preflight-opencode", "sandcastle-opencode", "opencode"],
     ];
 
+    const providerJobIds = Object.keys(parsed.jobs).filter((id) => id !== "verify-guard");
+    expect(providerJobIds.sort()).toEqual(expected.map(([jobId]) => jobId).sort());
+
     for (const [jobId, envName, harness] of expected) {
       const job = parsed.jobs[jobId];
       expect(job).toBeDefined();
       if (job === undefined) continue;
       expect(job.needs).toEqual(["verify-guard"]);
+      expect(job.if).toBe(`needs.verify-guard.outputs.${harness} == 'true'`);
       expect(job.environment).toBe(envName);
       expect(job.permissions).toEqual({ contents: "read" });
       expect(appTokenStepsOf(job)).toEqual([]);
