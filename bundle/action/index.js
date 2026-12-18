@@ -92683,7 +92683,11 @@ var runReportStage = async ({ cwd, env, fetchFn }) => {
   writeOutputs(env, { outcome: "reported" });
   return result2;
 };
+var RUNNER_INJECTED_ACTION_TOKENS = ["ACTIONS_RUNTIME_TOKEN"];
 var runPreflightStage = async ({ cwd, env }) => {
+  for (const name of RUNNER_INJECTED_ACTION_TOKENS) {
+    Reflect.deleteProperty(env, name);
+  }
   const mode = parseMode(actionInput(env, "mode"));
   const configPath = actionInput(env, "config-path");
   const provider = parseProvider(actionInput(env, "provider"));
