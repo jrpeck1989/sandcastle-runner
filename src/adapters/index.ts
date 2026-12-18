@@ -31,3 +31,5 @@ export * from "./preflight-probes.ts";
 export * from "./preflight-runner.ts";
 export * from "./checkpoint-store.ts";
 export * from "./simulated-factory.ts";
+export * from "./github-branch-protection.ts";
+export * from "./doctor-repo.ts";

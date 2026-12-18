@@ -50,3 +50,6 @@ export * from "./simulated-implementer.ts";
 export * from "./simulated-reviewer.ts";
 export * from "./delivery-engine.ts";
 export * from "./implement-scenarios.ts";
+export * from "./init-scaffold.ts";
+export * from "./workflow-audit.ts";
+export * from "./doctor.ts";
