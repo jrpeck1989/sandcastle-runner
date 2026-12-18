@@ -791,6 +791,23 @@ export const applyRegistryOverrides = (base: HarnessRegistry, overrides?: Regist
   };
 };
 
+/**
+ * The credential mode a container env holds for a harness: the first supported
+ * mode whose container variable is set, else the harness default.
+ */
+export const credentialModeFromEnv = (
+  registry: HarnessRegistry,
+  harness: HarnessId,
+  env: Readonly<Record<string, string>>,
+): CredentialMode => {
+  const definition = registry.harnesses[harness];
+  for (const mode of definition.supportedCredentialModes) {
+    const slot = definition.credentials[mode];
+    if (slot !== undefined && (env[slot.containerEnvVar] ?? "").trim() !== "") return mode;
+  }
+  return definition.defaultCredentialMode;
+};
+
 /** Whether a model counts as verified, after the config's `verifiedCapabilities.models` overrides. */
 export const lookupModelVerification = (
   harness: HarnessId,

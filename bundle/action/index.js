@@ -8102,6 +8102,14 @@ var applyRegistryOverrides = (base, overrides) => {
     }
   };
 };
+var credentialModeFromEnv = (registry, harness, env) => {
+  const definition = registry.harnesses[harness];
+  for (const mode of definition.supportedCredentialModes) {
+    const slot = definition.credentials[mode];
+    if (slot !== void 0 && (env[slot.containerEnvVar] ?? "").trim() !== "") return mode;
+  }
+  return definition.defaultCredentialMode;
+};
 var lookupModelVerification = (harness, modelId, presetKey, defaultVerified, verifiedCapabilities) => {
   const entries = verifiedCapabilities?.models;
   if (entries === void 0) return defaultVerified;
@@ -75381,86 +75389,6 @@ var locateSandboxSessionFile = async (handle, sessionsDir, nameGlob) => {
 };
 var transferCodexSession = (jsonl, fromCwd, toCwd) => rewriteSessionCwd(jsonl, fromCwd, toCwd);
 var isRecord3 = (value2) => typeof value2 === "object" && value2 !== null;
-var opencodeHostSessionsDir = () => join8(homeDir(), ".local", "share", "opencode", "sandcastle-sessions");
-var opencodeHostDatabase = () => join8(homeDir(), ".local", "share", "opencode", "opencode.db");
-var sandboxCommandError = (command, result2) => new Error(
-  `\`${command}\` exited with code ${result2.exitCode}: ${result2.stderr.trim()}`
-);
-var captureSessionFile = (layout) => async (transfer) => {
-  const { hostCwd, sandboxCwd, sessionId, handle } = transfer;
-  const source = layout.sandboxPath(
-    sandboxCwd,
-    sessionId,
-    sandboxDirsOf(handle)
-  );
-  if (layout.sandboxInterchange !== void 0) {
-    const interchange = await layout.sandboxInterchange(handle);
-    const command = interchange.export(sessionId, source);
-    const result2 = await handle.exec(command, { cwd: sandboxCwd });
-    if (result2.exitCode !== 0) {
-      throw sandboxCommandError(command, result2);
-    }
-  }
-  const target = layout.hostPath(hostCwd, sessionId);
-  await mkdir3(dirname4(target), { recursive: true });
-  await handle.copyFileOut(source, target);
-  if (layout.rewrite !== void 0) {
-    const content = await readFile3(target, "utf8");
-    await writeFile4(target, layout.rewrite(content, sandboxCwd, hostCwd));
-  }
-};
-var resumeSessionFile = (layout) => async (transfer) => {
-  const { hostCwd, sandboxCwd, sessionId, handle } = transfer;
-  const source = layout.hostPath(hostCwd, sessionId);
-  const target = layout.sandboxPath(
-    sandboxCwd,
-    sessionId,
-    sandboxDirsOf(handle)
-  );
-  const dir3 = JSON.stringify(posix3.dirname(target));
-  if (layout.rewrite === void 0) {
-    await handle.exec(`mkdir -p ${dir3}`);
-    await handle.copyFileIn(source, target);
-    if (layout.sandboxInterchange !== void 0) {
-      const interchange = await layout.sandboxInterchange(handle);
-      const command = interchange.import(sessionId, target);
-      const result22 = await handle.exec(command, { cwd: sandboxCwd });
-      if (result22.exitCode !== 0) {
-        throw sandboxCommandError(command, result22);
-      }
-    }
-    return;
-  }
-  const content = await readFile3(source, "utf8");
-  const result2 = await handle.exec(
-    `mkdir -p ${dir3} && cat > ${JSON.stringify(target)}`,
-    { stdin: layout.rewrite(content, hostCwd, sandboxCwd) }
-  );
-  if (result2.exitCode !== 0) {
-    throw new Error(`writing ${target} failed: ${result2.stderr}`);
-  }
-};
-var makeSessionFileStorage = (layout) => ({
-  hostSessionFilePath: (cwd, id3) => layout.hostPath(cwd, id3),
-  existsOnHost: async (cwd, id3) => pathExists(layout.hostPath(cwd, id3)),
-  readHostSession: async (cwd, id3) => {
-    const path2 = layout.hostPath(cwd, id3);
-    return await pathExists(path2) ? readFile3(path2, "utf8") : void 0;
-  },
-  findByIdOnHost: async (id3) => {
-    let subdirs = [];
-    try {
-      subdirs = await readdir2(layout.hostRoot);
-    } catch {
-    }
-    return {
-      path: await firstExistingPath(layout.hostPathsById(id3, subdirs)),
-      searchedRoot: layout.hostRoot
-    };
-  },
-  captureToHost: captureSessionFile(layout),
-  resumeIntoSandbox: resumeSessionFile(layout)
-});
 var CODEX_OWNED_KEYS = {
   model: "`codex(model)`",
   model_reasoning_effort: "the `effort` option",
@@ -75539,18 +75467,6 @@ var OPENCODE_OWNED_KEYS = {
 var OPENCODE_OWNED = Object.entries(
   OPENCODE_OWNED_KEYS
 ).map(([key, use]) => ({ path: [key], use }));
-var assertNoOwnedOpenCodeKeys = (config2) => {
-  assertNoOwnedConfigKeys("opencode", config2, OPENCODE_OWNED);
-};
-var OPENCODE_CONFIG_CONTENT = "OPENCODE_CONFIG_CONTENT";
-var assertOneOpenCodeConfig = (config2, env) => {
-  if (config2 !== void 0 && env !== void 0 && OPENCODE_CONFIG_CONTENT in env) {
-    throw new Error(
-      `opencode(): pass OpenCode configuration through either \`config\` or \`env.${OPENCODE_CONFIG_CONTENT}\`, not both. \`config\` is sent as ${OPENCODE_CONFIG_CONTENT}, so one would overwrite the other.`
-    );
-  }
-};
-var openCodeConfigEnv = (config2) => config2 === void 0 ? {} : { [OPENCODE_CONFIG_CONTENT]: JSON.stringify(config2) };
 var shellEscape = (s) => `'${s.replaceAll("'", String.raw`'\''`)}'`;
 var renderExtraArgs = (extraArgs) => {
   const args2 = typeof extraArgs === "function" ? extraArgs() : extraArgs;
@@ -75960,115 +75876,6 @@ var makeCodexProvider = (model, options) => ({
 var codex = (model, options) => {
   assertNoOwnedCodexKeys(options?.config);
   return makeCodexProvider(model, options);
-};
-var OPENCODE_TOOL_ARG_FIELDS = {
-  bash: "command",
-  webfetch: "url",
-  task: "description"
-};
-var parseOpenCodeStreamLine = (line) => {
-  if (!line.startsWith("{")) return [];
-  try {
-    const obj = JSON.parse(line);
-    const { part } = obj;
-    if (obj.type === "step_start" && typeof obj.sessionID === "string") {
-      return [{ type: "session_id", sessionId: obj.sessionID }];
-    }
-    if (obj.type === "step_finish" && part?.tokens) {
-      const t2 = part.tokens;
-      return contextWindowEvent(t2.input, t2.cache?.read, t2.cache?.write);
-    }
-    if (obj.type === "text" && part?.type === "text" && typeof part.text === "string") {
-      return [
-        { type: "text", text: part.text },
-        { type: "result", result: part.text }
-      ];
-    }
-    if (obj.type === "tool_use" && part?.type === "tool") {
-      if (typeof part.tool !== "string") return [];
-      const state = part.state;
-      if (state?.status !== "completed") return [];
-      const { input } = state;
-      if (!input) return [];
-      const argField = OPENCODE_TOOL_ARG_FIELDS[part.tool];
-      const argValue = argField === void 0 ? void 0 : input[argField];
-      const args2 = typeof argValue === "string" ? argValue : JSON.stringify(input);
-      return [{ type: "tool_call", name: part.tool, args: args2 }];
-    }
-    if (obj.type === "error") {
-      const msg = extractErrorMessage(obj);
-      return msg ? [{ type: "error", message: msg }] : [];
-    }
-  } catch {
-  }
-  return [];
-};
-var OPENCODE_V1_INTERCHANGE = {
-  export: (id3, path2) => `opencode export ${shellEscape(id3)} > ${shellEscape(path2)}`,
-  import: (_id, path2) => `opencode import ${shellEscape(path2)}`
-};
-var OPENCODE_V2_INTERCHANGE = {
-  export: (id3, path2) => `opencode session export ${shellEscape(id3)} --standalone > ${shellEscape(path2)}`,
-  import: (_id, path2) => `opencode session import ${shellEscape(path2)} --standalone`
-};
-var openCodeMajorVersion = (output) => {
-  const major = /(?:^|[\sv])(?<major>\d+)\.\d+\.\d+/u.exec(output)?.groups?.["major"];
-  return major === void 0 ? void 0 : Number(major);
-};
-var openCodeInterchange = (handle) => handle.exec("opencode --version").then(
-  (result2) => result2.exitCode === 0 && (openCodeMajorVersion(result2.stdout) ?? 1) >= 2 ? OPENCODE_V2_INTERCHANGE : OPENCODE_V1_INTERCHANGE
-);
-var makeOpenCodeSessionStorage = (options) => {
-  const hostDir = options?.sessionStorage?.hostSessionsDir ?? opencodeHostSessionsDir();
-  const exportDirOverride = options?.sessionStorage?.sandboxExportDir;
-  const hostPath = (id3) => join8(hostDir, `${id3}.json`);
-  return makeSessionFileStorage({
-    hostRoot: hostDir,
-    hostPath: (_cwd, id3) => hostPath(id3),
-    // A no-sandbox run resumes from OpenCode's own database, which can't be
-    // queried by id from here; OpenCode reports an unknown id itself.
-    hostPathsById: (id3) => [hostPath(id3), opencodeHostDatabase()],
-    sandboxPath: (_cwd, id3, dirs) => posix3.join(exportDirOverride ?? dirs.tmp, `${id3}.json`),
-    sandboxInterchange: openCodeInterchange
-  });
-};
-var renderPrintEnv = (env) => Object.entries(env).map(([key, value2]) => `export ${key}=${shellEscape(value2)}; `).join("");
-var buildOpenCodePrintCommand = (model, options, {
-  prompt,
-  dangerouslySkipPermissions,
-  resumeSession,
-  forkSession
-}) => {
-  const printEnv = renderPrintEnv(openCodeConfigEnv(options?.config));
-  const variantFlag = options?.variant ? ` --variant ${shellEscape(options.variant)}` : "";
-  const agentFlag = options?.agent ? ` --agent ${shellEscape(options.agent)}` : "";
-  const permissionsFlag = dangerouslySkipPermissions ? " --dangerously-skip-permissions" : "";
-  const sessionFlags = resumeSession === void 0 ? "" : ` --session ${shellEscape(resumeSession)}${forkSession === true ? " --fork" : ""}`;
-  return {
-    command: `${printEnv}opencode run --format json --model ${shellEscape(model)}${variantFlag}${agentFlag}${permissionsFlag}${sessionFlags}${renderExtraArgs(options?.extraArgs)} -- ${shellEscape(prompt)}`
-  };
-};
-var opencode = (model, options) => {
-  assertOneOpenCodeConfig(options?.config, options?.env);
-  assertNoOwnedOpenCodeKeys(options?.config);
-  return {
-    name: "opencode",
-    env: options?.env ?? {},
-    captureSessions: options?.captureSessions ?? true,
-    sessionStorage: makeOpenCodeSessionStorage(options),
-    buildPrintCommand(commandOptions) {
-      return buildOpenCodePrintCommand(model, options, commandOptions);
-    },
-    buildInteractiveArgs({ prompt }) {
-      const args2 = ["opencode", "--model", model];
-      if (options?.agent) args2.push("--agent", options.agent);
-      if (prompt) args2.push("--prompt", prompt);
-      return args2;
-    },
-    parseStreamLine(line) {
-      return parseOpenCodeStreamLine(line);
-    }
-  };
 };
 var COPILOT_PRINT_PROMPT_MAX_BYTES = 120 * 1024;
 var buildClaudePrintCommand = (model, options, {
@@ -78650,12 +78457,1974 @@ var forceRemoveContainer = async (runtime5, containerId) => {
   await execFileAsync(runtime5, ["rm", "-f", containerId]);
 };
 
+// src/core/harness-credentials.ts
+var hasValue = (value2) => value2 !== void 0 && value2.trim() !== "";
+var CLAUDE_API_KEY_PREFIX = ["sk", "ant", "api"].join("-");
+var CLAUDE_OAUTH_TOKEN_PREFIX = ["sk", "ant", "oat"].join("-");
+var checkClaudePrefixMismatch = (mode, value2) => {
+  const trimmed2 = value2.trim();
+  if (mode === "subscription" && trimmed2.startsWith(CLAUDE_API_KEY_PREFIX)) {
+    return "credential mismatch: an API key is stored in the subscription token slot";
+  }
+  if (mode === "api-key" && trimmed2.startsWith(CLAUDE_OAUTH_TOKEN_PREFIX)) {
+    return "credential mismatch: a subscription token is stored in the API key slot";
+  }
+  return void 0;
+};
+var containerVarsForHarness = (harness) => harness.supportedCredentialModes.flatMap((mode) => {
+  const slot = harness.credentials[mode];
+  return slot === void 0 ? [] : [slot.containerEnvVar];
+});
+var validateContainerEnv = (harnessId, env, requestedMode, registry = getDefaultRegistry()) => {
+  const harness = registry.harnesses[harnessId];
+  const problems = [];
+  if (requestedMode !== void 0 && !harness.supportedCredentialModes.includes(requestedMode)) {
+    problems.push(
+      `Harness "${harnessId}" does not support "${requestedMode}" credential mode (supported: ${harness.supportedCredentialModes.join(", ")}).`
+    );
+  }
+  const ownContainerVars = containerVarsForHarness(harness);
+  const allProviderVars = allProviderCredentialNames(registry);
+  for (const name of Object.keys(env)) {
+    if (isGitHubCredentialName(name)) {
+      problems.push(`${name} is a GitHub credential and must never reach a model container.`);
+    } else if (!ownContainerVars.includes(name) && (allProviderVars.includes(name) || SECRET_NAME.test(name))) {
+      problems.push(`${name} is not ${harnessId}'s credential and must not reach its container.`);
+    }
+  }
+  const presentOwn = ownContainerVars.filter((name) => name in env);
+  if (presentOwn.length > 1) {
+    problems.push(
+      `${presentOwn.join(" and ")} are both present in ${harnessId}'s container environment; pass exclusively one credential.`
+    );
+  } else if (requestedMode !== void 0 && harness.supportedCredentialModes.includes(requestedMode)) {
+    const expectedSlot = harness.credentials[requestedMode];
+    if (expectedSlot !== void 0) {
+      const expectedVar = expectedSlot.containerEnvVar;
+      const presentOther = presentOwn.find((name) => name !== expectedVar);
+      if (presentOther !== void 0) {
+        problems.push(
+          `${harnessId} requested "${requestedMode}" mode (${expectedVar}), but received ${presentOther}; refusing to silently fall back between credential modes.`
+        );
+      } else if (!(expectedVar in env) || !hasValue(env[expectedVar])) {
+        problems.push(`${expectedVar} is missing or empty, so ${harnessId} cannot authenticate in "${requestedMode}" mode.`);
+      } else if (harnessId === "claude-code") {
+        const prefixProblem = checkClaudePrefixMismatch(requestedMode, env[expectedVar]);
+        if (prefixProblem !== void 0) problems.push(`${expectedVar}: ${prefixProblem}.`);
+      }
+    }
+  } else if (presentOwn.length === 0) {
+    problems.push(`${ownContainerVars.join(" or ")} is missing, so ${harnessId} cannot authenticate.`);
+  } else {
+    const activeVar = presentOwn[0];
+    if (activeVar !== void 0 && !hasValue(env[activeVar])) {
+      problems.push(`${activeVar} is empty, so ${harnessId} cannot authenticate.`);
+    } else if (harnessId === "claude-code" && activeVar !== void 0) {
+      const mode = activeVar === harness.credentials.subscription?.containerEnvVar ? "subscription" : "api-key";
+      const prefixProblem = checkClaudePrefixMismatch(mode, env[activeVar] ?? "");
+      if (prefixProblem !== void 0) problems.push(`${activeVar}: ${prefixProblem}.`);
+    }
+  }
+  return problems;
+};
+
+// src/core/harness-runner.ts
+var KNOWN_ROUTING_PREFIXES2 = /* @__PURE__ */ new Set([
+  "openrouter",
+  "anthropic",
+  "openai",
+  "google",
+  "gemini",
+  "models",
+  "deepseek",
+  "x-ai",
+  "xai",
+  "meta-llama",
+  "mistralai",
+  "qwen",
+  "cohere",
+  "vertex",
+  "bedrock",
+  "azure"
+]);
+var EFFORT_SUFFIX_NAMES = /* @__PURE__ */ new Set(["none", "low", "medium", "high", "xhigh", "max"]);
+var parseModelIdentity = (modelId) => {
+  const trimmed2 = modelId.trim();
+  if (trimmed2 === "") return { raw: modelId, base: "" };
+  let normalized = trimmed2.toLowerCase();
+  const segments = normalized.split("/").filter((segment) => segment.length > 0);
+  while (segments.length > 1 && KNOWN_ROUTING_PREFIXES2.has(segments[0] ?? "")) {
+    segments.shift();
+  }
+  normalized = segments.join("/");
+  let snapshot;
+  let contextWindow;
+  let effort;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const bracketMatch = /\[([^\]]+)\]$/.exec(normalized);
+    if (bracketMatch !== null) {
+      contextWindow ??= bracketMatch[1]?.trim();
+      normalized = normalized.slice(0, bracketMatch.index).trim();
+      changed = true;
+      continue;
+    }
+    const parenEffort = /\s*\((none|low|medium|high|xhigh|max)\)$/.exec(normalized);
+    if (parenEffort !== null) {
+      effort ??= parenEffort[1];
+      normalized = normalized.slice(0, parenEffort.index).trim();
+      changed = true;
+      continue;
+    }
+    const colonIndex = normalized.lastIndexOf(":");
+    if (colonIndex > 0) {
+      const suffix = normalized.slice(colonIndex + 1);
+      if (EFFORT_SUFFIX_NAMES.has(suffix)) {
+        effort ??= suffix;
+        normalized = normalized.slice(0, colonIndex);
+        changed = true;
+        continue;
+      }
+    }
+    const isoDate = /-(\d{4}-\d{2}-\d{2})$/.exec(normalized);
+    if (isoDate !== null) {
+      snapshot ??= isoDate[1]?.replaceAll("-", "");
+      normalized = normalized.slice(0, isoDate.index);
+      changed = true;
+      continue;
+    }
+    const compactDate = /-(\d{8})$/.exec(normalized);
+    if (compactDate !== null) {
+      snapshot ??= compactDate[1];
+      normalized = normalized.slice(0, compactDate.index);
+      changed = true;
+      continue;
+    }
+    const dashEffort = /-(none|low|medium|high|xhigh|max)$/.exec(normalized);
+    if (dashEffort !== null) {
+      effort ??= dashEffort[1];
+      normalized = normalized.slice(0, dashEffort.index);
+      changed = true;
+    }
+  }
+  const base = normalized.replace(/(\d)\.(\d)/g, "$1-$2");
+  return {
+    raw: modelId,
+    base,
+    ...snapshot !== void 0 ? { snapshot } : {},
+    ...contextWindow !== void 0 ? { contextWindow } : {},
+    ...effort !== void 0 ? { effort } : {}
+  };
+};
+var matchesAnsweringModel = (requested, reported, options) => {
+  const req = parseModelIdentity(requested);
+  const rep = parseModelIdentity(reported);
+  if (req.base === "" || rep.base === "") return false;
+  if (req.base !== rep.base) return false;
+  if (req.snapshot !== void 0 && rep.snapshot !== req.snapshot) {
+    return false;
+  }
+  if (req.contextWindow !== void 0 && rep.contextWindow !== void 0 && req.contextWindow !== rep.contextWindow) {
+    return false;
+  }
+  const requiredEffort = req.effort ?? options?.expectedEffort;
+  if (requiredEffort !== void 0 && rep.effort !== void 0 && requiredEffort !== rep.effort) {
+    return false;
+  }
+  return true;
+};
+var verifyAnsweringModel = (requestedModelId, evidence, options) => {
+  const { answeredBy, usageFor } = evidence;
+  const named2 = answeredBy.length > 0 ? answeredBy : usageFor;
+  if (named2.length === 0) {
+    return {
+      ok: false,
+      errorCode: "malformed-result",
+      detail: `harness answered without reporting an answering model, so "${requestedModelId}" could not be verified`
+    };
+  }
+  const matched = answeredBy.length > 0 ? answeredBy.every((model) => matchesAnsweringModel(requestedModelId, model, options)) : usageFor.some((model) => matchesAnsweringModel(requestedModelId, model, options));
+  if (!matched) {
+    return {
+      ok: false,
+      errorCode: "model-mismatch",
+      detail: `requested model "${requestedModelId}" but the harness reported ${named2.map((m) => `"${m}"`).join(", ")}`
+    };
+  }
+  return { ok: true, answeringModels: named2 };
+};
+var MODEL_UNAVAILABLE_CODES = /* @__PURE__ */ new Set([
+  "model_not_found",
+  "not_found_error",
+  "invalid_model",
+  "unknown_model"
+]);
+var MISSING_ACCESS_CODES = /* @__PURE__ */ new Set([
+  "authentication_error",
+  "authentication_failed",
+  "no_credential",
+  "permission_error",
+  "permission_denied",
+  "invalid_api_key",
+  "api_key_invalid",
+  "unauthenticated",
+  "unauthorized",
+  "auth_error"
+]);
+var UNAVAILABLE_PATTERN = /model[^\n]{0,60}(not[ _]found|not available|unavailable|does not exist|unknown|not supported|no access)|model_not_found|not_found_error|unknown model|invalid model|issue with the selected model|does not have access to model/i;
+var NO_ACCESS_PATTERN = /authenticat|unauthori[sz]ed|api[ _-]?key|invalid[ _]credential|permission[ _]denied|permission_error|\b401\b|\b403\b|not logged in|log ?in required|oauth|access token/i;
+var TIMEOUT_PATTERN = /\b(timed?\s*out|deadline exceeded|print[- ]timeout)\b/i;
+var classifyHarnessErrorText = (message, errorTypeOrCode) => {
+  const normalizedCode = errorTypeOrCode?.trim().toLowerCase();
+  if (normalizedCode !== void 0) {
+    if (MODEL_UNAVAILABLE_CODES.has(normalizedCode)) return "model-unavailable";
+    if (MISSING_ACCESS_CODES.has(normalizedCode)) return "missing-access";
+    if (normalizedCode === "timeout" || normalizedCode === "deadline_exceeded") return "timeout";
+    if (normalizedCode === "error_max_structured_output_retries") return "malformed-result";
+  }
+  if (UNAVAILABLE_PATTERN.test(message)) return "model-unavailable";
+  if (NO_ACCESS_PATTERN.test(message)) return "missing-access";
+  if (TIMEOUT_PATTERN.test(message)) return "timeout";
+  return "provider-error";
+};
+var buildLimitReport = (harnessId, limits, registry = getDefaultRegistry()) => {
+  const enforcement = registry.harnesses[harnessId].limitEnforcement;
+  return {
+    timeoutMs: limits.timeoutMs,
+    timeoutEnforcement: enforcement.timeout === "client-flag" ? "orchestrator-and-client-flag" : "orchestrator-abort",
+    maxTurns: limits.maxTurns,
+    maxTurnsEnforcement: enforcement.maxTurns,
+    maxBudgetUsd: limits.maxBudgetUsd,
+    maxBudgetUsdEnforcement: enforcement.maxBudgetUsd
+  };
+};
+var validateHarnessInvocation = (expectedHarness, invocation) => {
+  if (invocation.harness !== expectedHarness) {
+    return {
+      ok: false,
+      errorCode: "provider-error",
+      detail: `adapter "${expectedHarness}" cannot execute invocation for harness "${invocation.harness}"`
+    };
+  }
+  const rawModelId = invocation.modelId;
+  if (!isValidModelId(rawModelId)) {
+    return {
+      ok: false,
+      errorCode: "model-unavailable",
+      detail: `invalid model ID "${String(rawModelId)}"`
+    };
+  }
+  if (!isValidLimits(invocation.limits)) {
+    return {
+      ok: false,
+      errorCode: "provider-error",
+      detail: "execution limits require positive timeoutMs, positive integer maxTurns, and positive maxBudgetUsd"
+    };
+  }
+  const registry = invocation.registry ?? getDefaultRegistry();
+  const envProblems = validateContainerEnv(expectedHarness, invocation.env, invocation.credentialMode, registry);
+  if (envProblems.length > 0) {
+    return {
+      ok: false,
+      errorCode: "missing-access",
+      detail: envProblems.join(" ")
+    };
+  }
+  return void 0;
+};
+var parseJsonObjectLines = (lines) => lines.flatMap((line) => {
+  const trimmed2 = line.trim();
+  if (!trimmed2.startsWith("{")) return [];
+  try {
+    const value2 = JSON.parse(trimmed2);
+    return isRecord(value2) ? [value2] : [];
+  } catch {
+    return [];
+  }
+});
+var resolveStructuredOutput = (text2, nativeStructured, schemaRequested) => {
+  if (nativeStructured !== void 0) {
+    return { ok: true, structuredOutput: nativeStructured };
+  }
+  if (!schemaRequested) {
+    return { ok: true };
+  }
+  try {
+    const parsed = JSON.parse(text2.trim());
+    return { ok: true, structuredOutput: parsed };
+  } catch {
+    return { ok: false, detail: "harness returned non-JSON output when a JSON output schema was required" };
+  }
+};
+
+// src/adapters/shell-quote.ts
+var shellQuote2 = (value2) => `'${value2.replaceAll("'", "'\\''")}'`;
+
+// src/adapters/antigravity.ts
+var ANTIGRAVITY_INLINE_SETTINGS = '{"modelProvider":"gemini"}';
+var asString = (value2) => typeof value2 === "string" ? value2 : void 0;
+var asFiniteNumber = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
+var unique2 = (values) => [...new Set(values)];
+var antigravityStdin = (prompt) => `${JSON.stringify({ type: "user", message: { role: "user", content: prompt } })}
+`;
+var buildAntigravityCommand = (invocation) => {
+  const timeoutSeconds = Math.max(1, Math.ceil(invocation.limits.timeoutMs / 1e3));
+  const args2 = [
+    "agy",
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--settings",
+    shellQuote2(ANTIGRAVITY_INLINE_SETTINGS),
+    "--model",
+    shellQuote2(invocation.modelId),
+    ...invocation.effort !== void 0 ? ["--effort", invocation.effort] : [],
+    "--print-timeout",
+    `${timeoutSeconds}s`
+  ];
+  if (invocation.mode === "implement" || invocation.mode === "fix") {
+    args2.push("--mode", "auto", "--dangerously-skip-permissions");
+  } else if (invocation.mode === "probe") {
+    args2.push("--mode", "plan", "--disable-slash-commands");
+  } else {
+    args2.push("--mode", "plan");
+  }
+  if (invocation.outputSchema !== void 0) {
+    args2.push("--json-schema", shellQuote2(JSON.stringify(invocation.outputSchema)));
+  }
+  return args2.join(" ");
+};
+var parseAgyErrorLine = (line) => {
+  const trimmed2 = line.trim();
+  const jsonStart = trimmed2.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(trimmed2.slice(jsonStart));
+      if (isRecord(parsed)) {
+        const message = asString(parsed.message) ?? trimmed2;
+        const code = asString(parsed.code) ?? asString(parsed.type);
+        return { message, ...code !== void 0 ? { code } : {} };
+      }
+    } catch {
+    }
+  }
+  return { message: trimmed2 };
+};
+var extractTokenBlock = (source) => {
+  const input = asFiniteNumber(source.input) ?? asFiniteNumber(source.input_tokens) ?? asFiniteNumber(source.inputTokens) ?? asFiniteNumber(source.prompt) ?? asFiniteNumber(source.prompt_token_count);
+  const output = asFiniteNumber(source.output) ?? asFiniteNumber(source.output_tokens) ?? asFiniteNumber(source.outputTokens) ?? asFiniteNumber(source.candidates) ?? asFiniteNumber(source.candidates_token_count);
+  const cacheRead = asFiniteNumber(source.cached) ?? asFiniteNumber(source.cached_input_tokens) ?? asFiniteNumber(source.cache_read_input_tokens) ?? asFiniteNumber(source.cacheReadInputTokens) ?? asFiniteNumber(source.cached_content_token_count) ?? 0;
+  const cacheCreation = asFiniteNumber(source.cache_creation_input_tokens) ?? asFiniteNumber(source.cacheCreationInputTokens) ?? 0;
+  const reasoning = asFiniteNumber(source.thoughts) ?? asFiniteNumber(source.thoughts_token_count) ?? asFiniteNumber(source.reasoning_tokens) ?? asFiniteNumber(source.reasoningTokens);
+  if (input === void 0 && output === void 0 && cacheRead === 0 && reasoning === void 0) {
+    return void 0;
+  }
+  return {
+    inputTokens: input ?? 0,
+    outputTokens: output ?? 0,
+    cacheReadInputTokens: cacheRead,
+    cacheCreationInputTokens: cacheCreation,
+    ...reasoning !== void 0 ? { reasoningTokens: reasoning } : {}
+  };
+};
+var extractAntigravityUsage = (resultEvent) => {
+  if (resultEvent === void 0) return void 0;
+  const stats = isRecord(resultEvent.stats) ? resultEvent.stats : void 0;
+  const topCost = asFiniteNumber(resultEvent.total_cost_usd) ?? asFiniteNumber(resultEvent.cost_usd) ?? asFiniteNumber(stats?.total_cost_usd) ?? asFiniteNumber(stats?.cost_usd);
+  if (stats !== void 0 && isRecord(stats.models)) {
+    const byModel = [];
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let cacheReadInputTokens = 0;
+    let cacheCreationInputTokens = 0;
+    let reasoningTokens = 0;
+    let hasReasoning = false;
+    let costSum = 0;
+    let hasCost = false;
+    for (const [modelId, rawModel] of Object.entries(stats.models)) {
+      if (!isRecord(rawModel)) continue;
+      const tokenSource = isRecord(rawModel.tokens) ? rawModel.tokens : rawModel;
+      const tokens = extractTokenBlock(tokenSource);
+      const cost = asFiniteNumber(rawModel.cost_usd) ?? asFiniteNumber(rawModel.costUSD);
+      if (cost !== void 0) {
+        costSum += cost;
+        hasCost = true;
+      }
+      if (tokens === void 0) continue;
+      inputTokens += tokens.inputTokens;
+      outputTokens += tokens.outputTokens;
+      cacheReadInputTokens += tokens.cacheReadInputTokens;
+      cacheCreationInputTokens += tokens.cacheCreationInputTokens;
+      if (tokens.reasoningTokens !== void 0) {
+        reasoningTokens += tokens.reasoningTokens;
+        hasReasoning = true;
+      }
+      const modelTotal = tokens.inputTokens + tokens.outputTokens + tokens.cacheReadInputTokens + tokens.cacheCreationInputTokens + (tokens.reasoningTokens ?? 0);
+      byModel.push({
+        modelId,
+        inputTokens: tokens.inputTokens,
+        outputTokens: tokens.outputTokens,
+        cacheReadInputTokens: tokens.cacheReadInputTokens,
+        cacheCreationInputTokens: tokens.cacheCreationInputTokens,
+        ...tokens.reasoningTokens !== void 0 ? { reasoningTokens: tokens.reasoningTokens } : {},
+        totalTokens: modelTotal,
+        ...cost !== void 0 ? { reportedCostUsd: cost } : {}
+      });
+    }
+    if (byModel.length > 0) {
+      const reportedCostUsd = topCost ?? (hasCost ? costSum : void 0);
+      return {
+        inputTokens,
+        outputTokens,
+        cacheReadInputTokens,
+        cacheCreationInputTokens,
+        ...hasReasoning ? { reasoningTokens } : {},
+        totalTokens: inputTokens + outputTokens + cacheReadInputTokens + cacheCreationInputTokens + (hasReasoning ? reasoningTokens : 0),
+        ...reportedCostUsd !== void 0 ? { reportedCostUsd } : {},
+        byModel
+      };
+    }
+  }
+  const usageSource = isRecord(resultEvent.usage) ? resultEvent.usage : stats;
+  if (usageSource !== void 0) {
+    const tokens = extractTokenBlock(usageSource);
+    const usageCost = topCost ?? asFiniteNumber(usageSource.total_cost_usd) ?? asFiniteNumber(usageSource.cost_usd) ?? asFiniteNumber(usageSource.costUSD);
+    if (tokens !== void 0) {
+      return {
+        ...tokens,
+        totalTokens: tokens.inputTokens + tokens.outputTokens + tokens.cacheReadInputTokens + tokens.cacheCreationInputTokens + (tokens.reasoningTokens ?? 0),
+        ...usageCost !== void 0 ? { reportedCostUsd: usageCost } : {}
+      };
+    }
+    if (usageCost !== void 0) {
+      return {
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        totalTokens: 0,
+        reportedCostUsd: usageCost
+      };
+    }
+  }
+  return void 0;
+};
+var extractAntigravityEvidence = (events, resultEvent) => {
+  const init = events.find((e) => e.type === "init");
+  const clientVersion = asString(init?.cli_version) ?? asString(init?.version) ?? asString(resultEvent?.cli_version);
+  const sessionId = asString(init?.session_id) ?? asString(resultEvent?.session_id);
+  const answeredBy = [];
+  for (const event of events) {
+    if (event.type === "assistant" || event.type === "message" && event.role === "assistant") {
+      const model = asString(event.model) ?? (isRecord(event.message) ? asString(event.message.model) : void 0);
+      if (model !== void 0 && model !== "") answeredBy.push(model);
+    }
+  }
+  const resultModel = asString(resultEvent?.model);
+  if (resultModel !== void 0 && resultModel !== "") {
+    answeredBy.push(resultModel);
+  }
+  const usageFor = [];
+  if (resultEvent !== void 0 && isRecord(resultEvent.stats) && isRecord(resultEvent.stats.models)) {
+    for (const modelId of Object.keys(resultEvent.stats.models)) {
+      usageFor.push(modelId);
+    }
+  }
+  if (resultModel !== void 0 && resultModel !== "" && !usageFor.includes(resultModel)) {
+    usageFor.push(resultModel);
+  }
+  const turns = asFiniteNumber(resultEvent?.num_turns) ?? asFiniteNumber(resultEvent?.turns);
+  return {
+    ...clientVersion !== void 0 ? { clientVersion } : {},
+    ...sessionId !== void 0 ? { sessionId } : {},
+    answeredBy: unique2(answeredBy),
+    usageFor: unique2(usageFor),
+    ...turns !== void 0 ? { turns } : {}
+  };
+};
+var parseAntigravityStreamLine = (line) => {
+  const trimmed2 = line.trim();
+  if (trimmed2 === "") return [];
+  if (trimmed2.includes("AGY_ERROR")) {
+    return [{ type: "error", message: parseAgyErrorLine(trimmed2).message }];
+  }
+  if (!trimmed2.startsWith("{")) return [];
+  let value2;
+  try {
+    value2 = JSON.parse(trimmed2);
+  } catch {
+    return [];
+  }
+  if (!isRecord(value2)) return [];
+  if (value2.type === "init" && typeof value2.session_id === "string") {
+    return [{ type: "session_id", sessionId: value2.session_id }];
+  }
+  if (value2.type === "error") {
+    const errObj2 = isRecord(value2.error) ? value2.error : value2;
+    const message = asString(errObj2.message) ?? "antigravity error";
+    return [{ type: "error", message }];
+  }
+  if (value2.type !== "result") return [];
+  if (value2.status === "success" && typeof value2.response === "string") {
+    return [{ type: "result", result: value2.response }];
+  }
+  const errObj = isRecord(value2.error) ? value2.error : void 0;
+  return [{ type: "error", message: asString(errObj?.message) ?? `status ${String(value2.status)}` }];
+};
+var antigravityAdapter = {
+  id: "antigravity",
+  prepareCommand(invocation) {
+    const invalid = validateHarnessInvocation("antigravity", invocation);
+    if (invalid !== void 0) return invalid;
+    return {
+      ok: true,
+      prepared: {
+        harness: "antigravity",
+        command: buildAntigravityCommand(invocation),
+        stdin: antigravityStdin(invocation.prompt),
+        env: { ...invocation.env },
+        captureSessions: false,
+        limitReport: buildLimitReport("antigravity", invocation.limits, invocation.registry)
+      }
+    };
+  },
+  parseStreamLine(line) {
+    return parseAntigravityStreamLine(line);
+  },
+  parseOutput(raw, invocation) {
+    const limitReport = buildLimitReport("antigravity", invocation.limits, invocation.registry);
+    const events = parseJsonObjectLines(raw.lines);
+    const resultEvent = events.findLast((e) => e.type === "result");
+    const evidence = extractAntigravityEvidence(events, resultEvent);
+    const usage = extractAntigravityUsage(resultEvent);
+    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
+    const usagePart = usage !== void 0 ? { usage } : {};
+    if (raw.timedOut) {
+      return {
+        ok: false,
+        harness: "antigravity",
+        errorCode: "timeout",
+        detail: raw.error ?? `antigravity exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const agyErrorLine = raw.lines.find((line) => line.includes("AGY_ERROR"));
+    if (agyErrorLine !== void 0) {
+      const { message, code } = parseAgyErrorLine(agyErrorLine);
+      return {
+        ok: false,
+        harness: "antigravity",
+        errorCode: classifyHarnessErrorText(message, code),
+        detail: message,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const errorEvent = events.find((e) => e.type === "error");
+    if (errorEvent !== void 0) {
+      const errObj = isRecord(errorEvent.error) ? errorEvent.error : errorEvent;
+      const message = asString(errObj.message) ?? "antigravity error";
+      const code = asString(errObj.code) ?? asString(errObj.type);
+      return {
+        ok: false,
+        harness: "antigravity",
+        errorCode: classifyHarnessErrorText(message, code),
+        detail: message,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    if (resultEvent !== void 0) {
+      if (resultEvent.status !== "success") {
+        const errObj = isRecord(resultEvent.error) ? resultEvent.error : void 0;
+        const message = asString(errObj?.message) ?? asString(resultEvent.error) ?? `status ${String(resultEvent.status)}`;
+        const code = asString(errObj?.code) ?? asString(errObj?.type);
+        return {
+          ok: false,
+          harness: "antigravity",
+          errorCode: classifyHarnessErrorText(message, code),
+          detail: message,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      const rawText = asString(resultEvent.response);
+      const nativeStructured = resultEvent.structured_output;
+      if (rawText === void 0 && nativeStructured === void 0) {
+        return {
+          ok: false,
+          harness: "antigravity",
+          errorCode: "malformed-result",
+          detail: "antigravity result event contained neither response text nor structured_output",
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
+        return {
+          ok: false,
+          harness: "antigravity",
+          errorCode: "provider-error",
+          detail: `antigravity reported a result but exited with code ${raw.exitCode}`,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      if (invocation.verifyAnsweringModel !== false) {
+        const modelCheck = verifyAnsweringModel(
+          invocation.modelId,
+          evidence,
+          invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
+        );
+        if (!modelCheck.ok) {
+          return {
+            ok: false,
+            harness: "antigravity",
+            errorCode: modelCheck.errorCode,
+            detail: modelCheck.detail,
+            evidence,
+            ...usagePart,
+            limitReport,
+            ...durationPart
+          };
+        }
+      }
+      const outputText = rawText ?? JSON.stringify(nativeStructured);
+      const structured = resolveStructuredOutput(outputText, nativeStructured, invocation.outputSchema !== void 0);
+      if (!structured.ok) {
+        return {
+          ok: false,
+          harness: "antigravity",
+          errorCode: "malformed-result",
+          detail: structured.detail,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      return {
+        ok: true,
+        harness: "antigravity",
+        output: outputText,
+        ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
+    if (fallbackText !== "") {
+      return {
+        ok: false,
+        harness: "antigravity",
+        errorCode: classifyHarnessErrorText(fallbackText),
+        detail: fallbackText,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
+      return {
+        ok: false,
+        harness: "antigravity",
+        errorCode: "provider-error",
+        detail: `antigravity exited with code ${raw.exitCode} and produced no result`,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    return {
+      ok: false,
+      harness: "antigravity",
+      errorCode: "malformed-result",
+      detail: "no antigravity result event could be parsed from output",
+      evidence,
+      ...usagePart,
+      limitReport,
+      ...durationPart
+    };
+  }
+};
+
+// src/adapters/claude-code.ts
+var CLAUDE_PROBE_ARGS = ["--tools", "", "--strict-mcp-config", "--no-session-persistence"];
+var SYNTHETIC_MODEL = "<synthetic>";
+var asString2 = (value2) => typeof value2 === "string" ? value2 : void 0;
+var asFiniteNumber2 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
+var unique3 = (values) => [...new Set(values)];
+var buildClaudeProvider = (invocation) => {
+  const extraArgs = [];
+  if (invocation.mode === "probe") {
+    extraArgs.push(...CLAUDE_PROBE_ARGS);
+  } else if (invocation.mode === "review" || invocation.mode === "pr-writer") {
+    extraArgs.push("--no-session-persistence");
+  }
+  if (invocation.outputSchema !== void 0) {
+    extraArgs.push("--json-schema", JSON.stringify(invocation.outputSchema));
+  }
+  return claudeCode(invocation.modelId, {
+    env: { ...invocation.env },
+    captureSessions: false,
+    maxTurns: invocation.limits.maxTurns,
+    maxBudgetUsd: invocation.limits.maxBudgetUsd,
+    ...invocation.effort !== void 0 ? { effort: invocation.effort } : {},
+    ...invocation.mode === "review" || invocation.mode === "pr-writer" ? { permissionMode: "plan" } : {},
+    ...extraArgs.length > 0 ? { extraArgs } : {}
+  });
+};
+var extractClaudeUsage = (events, resultEvent) => {
+  const totalCostUsd = asFiniteNumber2(resultEvent?.total_cost_usd);
+  if (resultEvent !== void 0 && isRecord(resultEvent.modelUsage)) {
+    const byModel = [];
+    let inputTokens2 = 0;
+    let outputTokens2 = 0;
+    let cacheReadInputTokens2 = 0;
+    let cacheCreationInputTokens2 = 0;
+    let costSum = 0;
+    let hasPerModelCost = false;
+    for (const [modelId, rawModelUsage] of Object.entries(resultEvent.modelUsage)) {
+      if (!isRecord(rawModelUsage)) continue;
+      const input = asFiniteNumber2(rawModelUsage.inputTokens) ?? asFiniteNumber2(rawModelUsage.input_tokens) ?? 0;
+      const output = asFiniteNumber2(rawModelUsage.outputTokens) ?? asFiniteNumber2(rawModelUsage.output_tokens) ?? 0;
+      const cacheRead = asFiniteNumber2(rawModelUsage.cacheReadInputTokens) ?? asFiniteNumber2(rawModelUsage.cache_read_input_tokens) ?? 0;
+      const cacheCreation = asFiniteNumber2(rawModelUsage.cacheCreationInputTokens) ?? asFiniteNumber2(rawModelUsage.cache_creation_input_tokens) ?? 0;
+      const cost = asFiniteNumber2(rawModelUsage.costUSD) ?? asFiniteNumber2(rawModelUsage.cost_usd);
+      if (cost !== void 0) {
+        costSum += cost;
+        hasPerModelCost = true;
+      }
+      inputTokens2 += input;
+      outputTokens2 += output;
+      cacheReadInputTokens2 += cacheRead;
+      cacheCreationInputTokens2 += cacheCreation;
+      byModel.push({
+        modelId,
+        inputTokens: input,
+        outputTokens: output,
+        cacheReadInputTokens: cacheRead,
+        cacheCreationInputTokens: cacheCreation,
+        totalTokens: input + output + cacheRead + cacheCreation,
+        ...cost !== void 0 ? { reportedCostUsd: cost } : {}
+      });
+    }
+    if (byModel.length > 0) {
+      const reportedCostUsd = totalCostUsd ?? (hasPerModelCost ? costSum : void 0);
+      return {
+        inputTokens: inputTokens2,
+        outputTokens: outputTokens2,
+        cacheReadInputTokens: cacheReadInputTokens2,
+        cacheCreationInputTokens: cacheCreationInputTokens2,
+        totalTokens: inputTokens2 + outputTokens2 + cacheReadInputTokens2 + cacheCreationInputTokens2,
+        ...reportedCostUsd !== void 0 ? { reportedCostUsd } : {},
+        byModel
+      };
+    }
+  }
+  if (resultEvent !== void 0 && isRecord(resultEvent.usage)) {
+    const u3 = resultEvent.usage;
+    const input = asFiniteNumber2(u3.input_tokens) ?? asFiniteNumber2(u3.inputTokens);
+    const output = asFiniteNumber2(u3.output_tokens) ?? asFiniteNumber2(u3.outputTokens);
+    const cacheRead = asFiniteNumber2(u3.cache_read_input_tokens) ?? asFiniteNumber2(u3.cacheReadInputTokens) ?? 0;
+    const cacheCreation = asFiniteNumber2(u3.cache_creation_input_tokens) ?? asFiniteNumber2(u3.cacheCreationInputTokens) ?? 0;
+    if (input !== void 0 || output !== void 0) {
+      const safeInput = input ?? 0;
+      const safeOutput = output ?? 0;
+      return {
+        inputTokens: safeInput,
+        outputTokens: safeOutput,
+        cacheReadInputTokens: cacheRead,
+        cacheCreationInputTokens: cacheCreation,
+        totalTokens: safeInput + safeOutput + cacheRead + cacheCreation,
+        ...totalCostUsd !== void 0 ? { reportedCostUsd: totalCostUsd } : {}
+      };
+    }
+  }
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadInputTokens = 0;
+  let cacheCreationInputTokens = 0;
+  let foundUsage = false;
+  for (const event of events) {
+    if (event.type !== "assistant" || !isRecord(event.message) || !isRecord(event.message.usage)) continue;
+    const u3 = event.message.usage;
+    const input = asFiniteNumber2(u3.input_tokens);
+    const output = asFiniteNumber2(u3.output_tokens);
+    if (input === void 0 && output === void 0) continue;
+    foundUsage = true;
+    inputTokens += input ?? 0;
+    outputTokens += output ?? 0;
+    cacheReadInputTokens += asFiniteNumber2(u3.cache_read_input_tokens) ?? 0;
+    cacheCreationInputTokens += asFiniteNumber2(u3.cache_creation_input_tokens) ?? 0;
+  }
+  if (!foundUsage && totalCostUsd === void 0) return void 0;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens,
+    totalTokens: inputTokens + outputTokens + cacheReadInputTokens + cacheCreationInputTokens,
+    ...totalCostUsd !== void 0 ? { reportedCostUsd: totalCostUsd } : {}
+  };
+};
+var extractClaudeEvidence = (events, resultEvent) => {
+  const init = events.find((e) => e.type === "system" && e.subtype === "init");
+  const answeredBy = events.flatMap((e) => {
+    const model = e.type === "assistant" && isRecord(e.message) ? asString2(e.message.model) : void 0;
+    return model !== void 0 && model !== "" && model !== SYNTHETIC_MODEL ? [model] : [];
+  });
+  const usageFor = resultEvent !== void 0 && isRecord(resultEvent.modelUsage) ? Object.keys(resultEvent.modelUsage) : [];
+  const clientVersion = asString2(init?.claude_code_version);
+  const sessionId = asString2(init?.session_id) ?? asString2(resultEvent?.session_id);
+  const turns = asFiniteNumber2(resultEvent?.num_turns);
+  return {
+    ...clientVersion !== void 0 ? { clientVersion } : {},
+    ...sessionId !== void 0 ? { sessionId } : {},
+    answeredBy: unique3(answeredBy),
+    usageFor: unique3(usageFor),
+    ...turns !== void 0 ? { turns } : {}
+  };
+};
+var mapSandcastleStreamLine = (line) => {
+  const parsed = claudeCode("placeholder", { captureSessions: false }).parseStreamLine(line);
+  const out = [];
+  for (const event of parsed) {
+    if (event.type === "text") out.push({ type: "text", text: event.text });
+    else if (event.type === "result") out.push({ type: "result", result: event.result });
+    else if (event.type === "error") out.push({ type: "error", message: event.message });
+    else if (event.type === "session_id") out.push({ type: "session_id", sessionId: event.sessionId });
+    else if (event.type === "tool_call") out.push({ type: "tool_call", name: event.name, args: event.args });
+  }
+  return out;
+};
+var claudeCodeAdapter = {
+  id: "claude-code",
+  prepareCommand(invocation) {
+    const invalid = validateHarnessInvocation("claude-code", invocation);
+    if (invalid !== void 0) return invalid;
+    const provider = buildClaudeProvider(invocation);
+    const dangerouslySkipPermissions = invocation.mode !== "review" && invocation.mode !== "pr-writer";
+    const built = provider.buildPrintCommand({
+      prompt: invocation.prompt,
+      dangerouslySkipPermissions
+    });
+    return {
+      ok: true,
+      prepared: {
+        harness: "claude-code",
+        command: built.command,
+        ...built.stdin !== void 0 ? { stdin: built.stdin } : {},
+        env: { ...invocation.env },
+        captureSessions: false,
+        limitReport: buildLimitReport("claude-code", invocation.limits, invocation.registry)
+      }
+    };
+  },
+  parseStreamLine(line) {
+    return mapSandcastleStreamLine(line);
+  },
+  parseOutput(raw, invocation) {
+    const limitReport = buildLimitReport("claude-code", invocation.limits, invocation.registry);
+    const events = parseJsonObjectLines(raw.lines);
+    const resultEvent = events.findLast((e) => e.type === "result");
+    const evidence = extractClaudeEvidence(events, resultEvent);
+    const usage = extractClaudeUsage(events, resultEvent);
+    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
+    const usagePart = usage !== void 0 ? { usage } : {};
+    if (raw.timedOut) {
+      return {
+        ok: false,
+        harness: "claude-code",
+        errorCode: "timeout",
+        detail: raw.error ?? `claude-code exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    if (resultEvent !== void 0) {
+      const subtype = asString2(resultEvent.subtype);
+      if (resultEvent.is_error === true || subtype !== "success") {
+        const text2 = asString2(resultEvent.result) ?? subtype ?? "claude-code returned an error result";
+        const apiErrorType = asString2(resultEvent.api_error_type) ?? asString2(resultEvent.api_error) ?? subtype;
+        const detail = asString2(resultEvent.api_error_type) !== void 0 ? `${text2} (${String(resultEvent.api_error_type)})` : text2;
+        return {
+          ok: false,
+          harness: "claude-code",
+          errorCode: classifyHarnessErrorText(text2, apiErrorType),
+          detail,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      const rawText = asString2(resultEvent.result);
+      const nativeStructured = resultEvent.structured_output;
+      if (rawText === void 0 && nativeStructured === void 0) {
+        return {
+          ok: false,
+          harness: "claude-code",
+          errorCode: "malformed-result",
+          detail: "claude-code result event contained neither text nor structured_output",
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
+        return {
+          ok: false,
+          harness: "claude-code",
+          errorCode: "provider-error",
+          detail: `claude-code returned a result but exited with code ${raw.exitCode}`,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      if (invocation.verifyAnsweringModel !== false) {
+        const modelCheck = verifyAnsweringModel(
+          invocation.modelId,
+          evidence,
+          invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
+        );
+        if (!modelCheck.ok) {
+          return {
+            ok: false,
+            harness: "claude-code",
+            errorCode: modelCheck.errorCode,
+            detail: modelCheck.detail,
+            evidence,
+            ...usagePart,
+            limitReport,
+            ...durationPart
+          };
+        }
+      }
+      const outputText = rawText ?? JSON.stringify(nativeStructured);
+      const structured = resolveStructuredOutput(outputText, nativeStructured, invocation.outputSchema !== void 0);
+      if (!structured.ok) {
+        return {
+          ok: false,
+          harness: "claude-code",
+          errorCode: "malformed-result",
+          detail: structured.detail,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      return {
+        ok: true,
+        harness: "claude-code",
+        output: outputText,
+        ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
+    if (fallbackText !== "") {
+      return {
+        ok: false,
+        harness: "claude-code",
+        errorCode: classifyHarnessErrorText(fallbackText),
+        detail: fallbackText,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
+      return {
+        ok: false,
+        harness: "claude-code",
+        errorCode: "provider-error",
+        detail: `claude-code exited with code ${raw.exitCode} and produced no result`,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    return {
+      ok: false,
+      harness: "claude-code",
+      errorCode: "malformed-result",
+      detail: "no claude-code result event could be parsed from output",
+      evidence,
+      ...usagePart,
+      limitReport,
+      ...durationPart
+    };
+  }
+};
+
+// src/adapters/codex.ts
+var asString3 = (value2) => typeof value2 === "string" ? value2 : void 0;
+var asFiniteNumber3 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
+var unique4 = (values) => [...new Set(values)];
+var isReadOnlyMode = (mode) => mode === "review" || mode === "probe" || mode === "pr-writer";
+var buildCodexCommand = (invocation) => {
+  const extraArgs = ["--ephemeral"];
+  if (invocation.outputSchemaPath !== void 0) {
+    extraArgs.push("--output-schema", invocation.outputSchemaPath);
+  }
+  let execCommand;
+  if (isReadOnlyMode(invocation.mode)) {
+    const parts2 = [
+      "codex",
+      "exec",
+      "--json",
+      "-s",
+      "read-only",
+      "-c",
+      shellQuote2('approval_policy="never"'),
+      "-m",
+      shellQuote2(invocation.modelId),
+      ...invocation.effort !== void 0 ? ["-c", shellQuote2(`model_reasoning_effort="${invocation.effort}"`)] : [],
+      "--ephemeral",
+      ...invocation.outputSchemaPath !== void 0 ? ["--output-schema", shellQuote2(invocation.outputSchemaPath)] : []
+    ];
+    execCommand = parts2.join(" ");
+  } else {
+    const provider = codex(invocation.modelId, {
+      env: { ...invocation.env },
+      captureSessions: false,
+      ...invocation.effort !== void 0 ? { effort: invocation.effort } : {},
+      extraArgs
+    });
+    execCommand = provider.buildPrintCommand({
+      prompt: invocation.prompt,
+      dangerouslySkipPermissions: true
+    }).command;
+  }
+  if (invocation.outputSchema !== void 0 && invocation.outputSchemaPath === void 0) {
+    const schemaJson = JSON.stringify(invocation.outputSchema);
+    const wrapped = [
+      "set -eu",
+      "schema_file=$(mktemp)",
+      `trap 'rm -f "$schema_file"' EXIT`,
+      `printf '%s\\n' ${shellQuote2(schemaJson)} > "$schema_file"`,
+      `${execCommand} --output-schema "$schema_file"`
+    ].join("\n");
+    return { command: wrapped, stdin: invocation.prompt };
+  }
+  return { command: execCommand, stdin: invocation.prompt };
+};
+var extractCodexErrorDetails = (event) => {
+  if (event.type === "error") {
+    const message = asString3(event.message) ?? (isRecord(event.error) ? asString3(event.error.message) : void 0) ?? "codex error";
+    const code = asString3(event.code) ?? (isRecord(event.error) ? asString3(event.error.code) ?? asString3(event.error.type) : void 0);
+    return { message, ...code !== void 0 ? { code } : {} };
+  }
+  const err = event.error;
+  if (typeof err === "string") return { message: err };
+  if (isRecord(err)) {
+    const message = asString3(err.message) ?? asString3(err.type) ?? JSON.stringify(err);
+    const code = asString3(err.code) ?? asString3(err.type);
+    return { message, ...code !== void 0 ? { code } : {} };
+  }
+  return { message: "codex turn failed" };
+};
+var extractCodexUsage = (events) => {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadInputTokens = 0;
+  let reasoningTokens = 0;
+  let hasReasoning = false;
+  let costSum = 0;
+  let hasCost = false;
+  let foundUsage = false;
+  for (const event of events) {
+    if (event.type !== "turn.completed" && event.type !== "response.completed") continue;
+    const usageSource = isRecord(event.usage) ? event.usage : isRecord(event.response) && isRecord(event.response.usage) ? event.response.usage : void 0;
+    if (usageSource !== void 0) {
+      const rawInput = asFiniteNumber3(usageSource.input_tokens);
+      const rawOutput = asFiniteNumber3(usageSource.output_tokens);
+      if (rawInput !== void 0 || rawOutput !== void 0) {
+        foundUsage = true;
+        const cached4 = asFiniteNumber3(usageSource.cached_input_tokens) ?? (isRecord(usageSource.input_tokens_details) ? asFiniteNumber3(usageSource.input_tokens_details.cached_tokens) : void 0) ?? 0;
+        const uncached = Math.max(0, (rawInput ?? 0) - cached4);
+        inputTokens += uncached;
+        cacheReadInputTokens += cached4;
+        outputTokens += rawOutput ?? 0;
+        const reasoning = asFiniteNumber3(usageSource.reasoning_output_tokens) ?? asFiniteNumber3(usageSource.reasoning_tokens) ?? (isRecord(usageSource.output_tokens_details) ? asFiniteNumber3(usageSource.output_tokens_details.reasoning_tokens) : void 0);
+        if (reasoning !== void 0) {
+          reasoningTokens += reasoning;
+          hasReasoning = true;
+        }
+      }
+      const usageCost = asFiniteNumber3(usageSource.cost_usd) ?? asFiniteNumber3(usageSource.total_cost_usd);
+      if (usageCost !== void 0) {
+        costSum += usageCost;
+        hasCost = true;
+      }
+    }
+    const eventCost = asFiniteNumber3(event.total_cost_usd) ?? asFiniteNumber3(event.cost_usd);
+    if (eventCost !== void 0) {
+      costSum += eventCost;
+      hasCost = true;
+    }
+  }
+  if (!foundUsage && !hasCost) return void 0;
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens: 0,
+    ...hasReasoning ? { reasoningTokens } : {},
+    totalTokens: inputTokens + cacheReadInputTokens + outputTokens,
+    ...hasCost ? { reportedCostUsd: costSum } : {}
+  };
+};
+var extractCodexEvidence = (events) => {
+  const threadStart = events.find((e) => e.type === "thread.started");
+  const sessionId = asString3(threadStart?.thread_id);
+  const clientVersion = asString3(threadStart?.cli_version) ?? asString3(threadStart?.codex_version);
+  const answeredBy = [];
+  const usageFor = [];
+  let turns = 0;
+  for (const event of events) {
+    if (event.type === "item.completed" && isRecord(event.item) && event.item.type === "agent_message") {
+      const model = asString3(event.item.model) ?? asString3(event.model);
+      if (model !== void 0 && model !== "") answeredBy.push(model);
+    } else if (event.type === "turn.completed") {
+      turns += 1;
+      const model = asString3(event.model) ?? (isRecord(event.response) ? asString3(event.response.model) : void 0);
+      if (model !== void 0 && model !== "") {
+        answeredBy.push(model);
+        usageFor.push(model);
+      }
+      const usageMap = isRecord(event.modelUsage) ? event.modelUsage : isRecord(event.model_usage) ? event.model_usage : void 0;
+      if (usageMap !== void 0) {
+        for (const key of Object.keys(usageMap)) usageFor.push(key);
+      }
+    } else if (event.type === "response.completed" && isRecord(event.response)) {
+      const model = asString3(event.response.model);
+      if (model !== void 0 && model !== "") {
+        answeredBy.push(model);
+        usageFor.push(model);
+      }
+    }
+  }
+  return {
+    ...clientVersion !== void 0 ? { clientVersion } : {},
+    ...sessionId !== void 0 ? { sessionId } : {},
+    answeredBy: unique4(answeredBy),
+    usageFor: unique4(usageFor),
+    ...turns > 0 ? { turns } : {}
+  };
+};
+var mapCodexStreamLine = (line) => {
+  const parsed = codex("placeholder", { captureSessions: false }).parseStreamLine(line);
+  const out = [];
+  for (const event of parsed) {
+    if (event.type === "text") out.push({ type: "text", text: event.text });
+    else if (event.type === "result") out.push({ type: "result", result: event.result });
+    else if (event.type === "error") out.push({ type: "error", message: event.message });
+    else if (event.type === "session_id") out.push({ type: "session_id", sessionId: event.sessionId });
+    else if (event.type === "tool_call") out.push({ type: "tool_call", name: event.name, args: event.args });
+  }
+  return out;
+};
+var codexAdapter = {
+  id: "codex",
+  prepareCommand(invocation) {
+    const invalid = validateHarnessInvocation("codex", invocation);
+    if (invalid !== void 0) return invalid;
+    const { command, stdin: stdin4 } = buildCodexCommand(invocation);
+    return {
+      ok: true,
+      prepared: {
+        harness: "codex",
+        command,
+        stdin: stdin4,
+        env: { ...invocation.env },
+        captureSessions: false,
+        limitReport: buildLimitReport("codex", invocation.limits, invocation.registry)
+      }
+    };
+  },
+  parseStreamLine(line) {
+    return mapCodexStreamLine(line);
+  },
+  parseOutput(raw, invocation) {
+    const limitReport = buildLimitReport("codex", invocation.limits, invocation.registry);
+    const events = parseJsonObjectLines(raw.lines);
+    const evidence = extractCodexEvidence(events);
+    const usage = extractCodexUsage(events);
+    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
+    const usagePart = usage !== void 0 ? { usage } : {};
+    if (raw.timedOut) {
+      return {
+        ok: false,
+        harness: "codex",
+        errorCode: "timeout",
+        detail: raw.error ?? `codex exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const failure = events.find((e) => e.type === "turn.failed" || e.type === "error");
+    if (failure !== void 0) {
+      const { message, code } = extractCodexErrorDetails(failure);
+      return {
+        ok: false,
+        harness: "codex",
+        errorCode: classifyHarnessErrorText(message, code),
+        detail: message,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const completed = events.some((e) => e.type === "turn.completed");
+    const lastMessage = events.findLast(
+      (e) => e.type === "item.completed" && isRecord(e.item) && e.item.type === "agent_message"
+    );
+    const text2 = lastMessage !== void 0 && isRecord(lastMessage.item) ? asString3(lastMessage.item.text) : void 0;
+    if (completed && text2 !== void 0) {
+      if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
+        return {
+          ok: false,
+          harness: "codex",
+          errorCode: "provider-error",
+          detail: `codex reported an answer but exited with code ${raw.exitCode}`,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      if (invocation.verifyAnsweringModel !== false) {
+        const modelCheck = verifyAnsweringModel(
+          invocation.modelId,
+          evidence,
+          invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
+        );
+        if (!modelCheck.ok) {
+          return {
+            ok: false,
+            harness: "codex",
+            errorCode: modelCheck.errorCode,
+            detail: modelCheck.detail,
+            evidence,
+            ...usagePart,
+            limitReport,
+            ...durationPart
+          };
+        }
+      }
+      const structured = resolveStructuredOutput(text2, void 0, invocation.outputSchema !== void 0);
+      if (!structured.ok) {
+        return {
+          ok: false,
+          harness: "codex",
+          errorCode: "malformed-result",
+          detail: structured.detail,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      return {
+        ok: true,
+        harness: "codex",
+        output: text2,
+        ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
+    if (fallbackText !== "") {
+      return {
+        ok: false,
+        harness: "codex",
+        errorCode: classifyHarnessErrorText(fallbackText),
+        detail: fallbackText,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
+      return {
+        ok: false,
+        harness: "codex",
+        errorCode: "provider-error",
+        detail: `codex exited with code ${raw.exitCode} and produced no completed turn`,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    return {
+      ok: false,
+      harness: "codex",
+      errorCode: "malformed-result",
+      detail: "no completed codex agent_message could be parsed from output",
+      evidence,
+      ...usagePart,
+      limitReport,
+      ...durationPart
+    };
+  }
+};
+
+// src/adapters/opencode.ts
+var OPENROUTER_PREFIX = "openrouter/";
+var OPENCODE_CONFIG_CONTENT_ENV = "OPENCODE_CONFIG_CONTENT";
+var OPENCODE_DISABLE_AUTOUPDATE_ENV = "OPENCODE_DISABLE_AUTOUPDATE";
+var READ_ONLY_PERMISSIONS = {
+  "*": "deny",
+  read: "allow",
+  glob: "allow",
+  grep: "allow",
+  list: "allow",
+  lsp: "allow",
+  edit: "deny",
+  write: "deny",
+  bash: "deny",
+  task: "deny",
+  external_directory: "deny",
+  todowrite: "deny",
+  question: "deny",
+  webfetch: "deny",
+  websearch: "deny"
+};
+var WORK_PERMISSIONS = {
+  "*": "allow"
+};
+var PROBE_PERMISSIONS = {
+  "*": "deny"
+};
+var OPENCODE_TOOL_ARG_FIELDS = {
+  bash: "command",
+  webfetch: "url",
+  task: "description"
+};
+var OPENROUTER_UNAVAILABLE_PATTERN = /no endpoints found|zero data retention|not a valid model|providermodelnotfound|modelnotfound/i;
+var asString4 = (value2) => typeof value2 === "string" ? value2 : void 0;
+var asNonEmptyString = (value2) => typeof value2 === "string" && value2.trim() !== "" ? value2.trim() : void 0;
+var asFiniteNumber4 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
+var unique5 = (values) => [...new Set(values)];
+var sumUsd = (value2) => Number(value2.toPrecision(12));
+var stripOpenRouterPrefix = (modelId) => {
+  const trimmed2 = modelId.trim();
+  if (trimmed2.toLowerCase().startsWith(OPENROUTER_PREFIX)) {
+    return trimmed2.slice(OPENROUTER_PREFIX.length);
+  }
+  return trimmed2;
+};
+var normaliseOpenRouterModelId = (modelId) => {
+  const stripped = stripOpenRouterPrefix(modelId);
+  return stripped === "" ? "" : `${OPENROUTER_PREFIX}${stripped}`;
+};
+var permissionsForMode = (mode) => {
+  if (mode === "implement" || mode === "fix") return WORK_PERMISSIONS;
+  if (mode === "probe") return PROBE_PERMISSIONS;
+  return READ_ONLY_PERMISSIONS;
+};
+var buildOpenCodeRuntimeConfig = (models, mode) => {
+  const declared = {};
+  for (const model of models) {
+    const key = stripOpenRouterPrefix(model);
+    if (key !== "") {
+      declared[key] = {};
+    }
+  }
+  return {
+    autoupdate: false,
+    permission: permissionsForMode(mode),
+    provider: {
+      openrouter: {
+        models: declared
+      }
+    }
+  };
+};
+var buildOpenCodeCommand = (invocation) => {
+  const cliModel = normaliseOpenRouterModelId(invocation.modelId);
+  const agent = invocation.mode === "implement" || invocation.mode === "fix" ? "build" : "plan";
+  const args2 = [
+    "opencode",
+    "run",
+    "--format",
+    "json",
+    "--model",
+    shellQuote2(cliModel),
+    ...invocation.effort !== void 0 ? ["--variant", invocation.effort] : [],
+    "--agent",
+    agent
+  ];
+  return args2.join(" ");
+};
+var parseNestedResponseBody = (rawBody) => {
+  if (rawBody === void 0) return {};
+  const trimmed2 = rawBody.trim();
+  if (!trimmed2.startsWith("{")) return {};
+  try {
+    const parsed = JSON.parse(trimmed2);
+    if (!isRecord(parsed)) return {};
+    const errObj = isRecord(parsed.error) ? parsed.error : parsed;
+    const message = asNonEmptyString(errObj.message);
+    const rawCode = errObj.code;
+    const code = typeof rawCode === "string" ? rawCode : typeof rawCode === "number" ? String(rawCode) : asNonEmptyString(errObj.type);
+    const statusCode = asFiniteNumber4(errObj.status) ?? asFiniteNumber4(rawCode);
+    return {
+      ...message !== void 0 ? { message } : {},
+      ...code !== void 0 ? { code } : {},
+      ...statusCode !== void 0 ? { statusCode } : {}
+    };
+  } catch {
+    return {};
+  }
+};
+var extractOpenCodeError = (event) => {
+  const rawErr = event.error;
+  if (typeof rawErr === "string" && rawErr.trim() !== "") {
+    return { message: rawErr.trim() };
+  }
+  const errObj = isRecord(rawErr) ? rawErr : void 0;
+  const dataObj = errObj !== void 0 && isRecord(errObj.data) ? errObj.data : void 0;
+  const bodyDetails = parseNestedResponseBody(asString4(dataObj?.responseBody) ?? asString4(errObj?.responseBody));
+  const name = asNonEmptyString(errObj?.name);
+  const primaryMessage = asNonEmptyString(dataObj?.message) ?? asNonEmptyString(errObj?.message) ?? asNonEmptyString(event.message);
+  const bodyMessage = bodyDetails.message;
+  let message;
+  if (primaryMessage !== void 0 && bodyMessage !== void 0 && !primaryMessage.includes(bodyMessage)) {
+    message = `${primaryMessage}: ${bodyMessage}`;
+  } else {
+    message = primaryMessage ?? bodyMessage ?? name ?? "opencode error";
+  }
+  const rawCode = asNonEmptyString(dataObj?.code) ?? asNonEmptyString(dataObj?.type) ?? asNonEmptyString(errObj?.code) ?? asNonEmptyString(errObj?.type) ?? asNonEmptyString(event.code) ?? bodyDetails.code;
+  const statusCode = asFiniteNumber4(dataObj?.statusCode) ?? asFiniteNumber4(dataObj?.status) ?? asFiniteNumber4(errObj?.statusCode) ?? asFiniteNumber4(event.statusCode) ?? bodyDetails.statusCode;
+  return {
+    message,
+    ...name !== void 0 ? { name } : {},
+    ...rawCode !== void 0 ? { code: rawCode } : {},
+    ...statusCode !== void 0 ? { statusCode } : {}
+  };
+};
+var classifyOpenCodeError = (details) => {
+  const normalizedName = details.name?.toLowerCase();
+  if (normalizedName === "providerautherror") return "missing-access";
+  if (normalizedName === "modelnotfounderror" || normalizedName === "providermodelnotfounderror") {
+    return "model-unavailable";
+  }
+  if (details.statusCode === 401 || details.statusCode === 403) return "missing-access";
+  if (details.statusCode === 404) return "model-unavailable";
+  if (details.statusCode === 408 || details.statusCode === 504) return "timeout";
+  if (OPENROUTER_UNAVAILABLE_PATTERN.test(details.message)) return "model-unavailable";
+  return classifyHarnessErrorText(details.message, details.code);
+};
+var combineProviderAndModel = (providerId, modelId) => {
+  if (modelId === void 0) return void 0;
+  if (providerId === void 0) return modelId;
+  const prefix = `${providerId.toLowerCase()}/`;
+  return modelId.toLowerCase().startsWith(prefix) ? modelId : `${providerId}/${modelId}`;
+};
+var extractModelFromRecord = (record) => {
+  const direct = asNonEmptyString(record.model);
+  if (direct !== void 0) return direct;
+  const modelId = asNonEmptyString(record.modelID) ?? asNonEmptyString(record.model_id);
+  const providerId = asNonEmptyString(record.providerID) ?? asNonEmptyString(record.provider_id);
+  const combined = combineProviderAndModel(providerId, modelId);
+  if (combined !== void 0) return combined;
+  if (isRecord(record.metadata)) {
+    const openrouterMeta = isRecord(record.metadata.openrouter) ? record.metadata.openrouter : void 0;
+    const metaModel = asNonEmptyString(openrouterMeta?.model) ?? asNonEmptyString(record.metadata.model);
+    if (metaModel !== void 0) return metaModel;
+  }
+  return void 0;
+};
+var extractEventAnsweringModel = (event) => {
+  if (isRecord(event.part)) {
+    const partModel = extractModelFromRecord(event.part);
+    if (partModel !== void 0) return partModel;
+  }
+  if (isRecord(event.message)) {
+    const msgModel = extractModelFromRecord(event.message);
+    if (msgModel !== void 0) return msgModel;
+  }
+  if (isRecord(event.info)) {
+    const infoModel = extractModelFromRecord(event.info);
+    if (infoModel !== void 0) return infoModel;
+  }
+  return extractModelFromRecord(event);
+};
+var extractOpenCodeUsage = (events) => {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadInputTokens = 0;
+  let cacheCreationInputTokens = 0;
+  let reasoningTokens = 0;
+  let hasReasoning = false;
+  let costSum = 0;
+  let hasCost = false;
+  let foundTokens = false;
+  const perModel = /* @__PURE__ */ new Map();
+  for (const event of events) {
+    if (event.type !== "step_finish") continue;
+    const part = isRecord(event.part) ? event.part : void 0;
+    const tokensSource = part !== void 0 && isRecord(part.tokens) ? part.tokens : isRecord(event.tokens) ? event.tokens : void 0;
+    const cost = asFiniteNumber4(part?.cost) ?? asFiniteNumber4(event.cost) ?? asFiniteNumber4(part?.cost_usd) ?? asFiniteNumber4(event.cost_usd) ?? asFiniteNumber4(event.total_cost_usd);
+    let stepInput = 0;
+    let stepOutput = 0;
+    let stepCacheRead = 0;
+    let stepCacheCreation = 0;
+    let stepReasoning;
+    let stepHasTokens = false;
+    if (tokensSource !== void 0) {
+      const rawInput = asFiniteNumber4(tokensSource.input) ?? asFiniteNumber4(tokensSource.input_tokens) ?? asFiniteNumber4(tokensSource.inputTokens);
+      const rawOutput = asFiniteNumber4(tokensSource.output) ?? asFiniteNumber4(tokensSource.output_tokens) ?? asFiniteNumber4(tokensSource.outputTokens);
+      const cacheObj = isRecord(tokensSource.cache) ? tokensSource.cache : void 0;
+      const rawCacheRead = asFiniteNumber4(cacheObj?.read) ?? asFiniteNumber4(tokensSource.cache_read) ?? asFiniteNumber4(tokensSource.cacheRead) ?? asFiniteNumber4(tokensSource.cache_read_input_tokens);
+      const rawCacheCreation = asFiniteNumber4(cacheObj?.write) ?? asFiniteNumber4(tokensSource.cache_write) ?? asFiniteNumber4(tokensSource.cacheWrite) ?? asFiniteNumber4(tokensSource.cache_creation_input_tokens);
+      const rawReasoning = asFiniteNumber4(tokensSource.reasoning) ?? asFiniteNumber4(tokensSource.reasoning_tokens) ?? asFiniteNumber4(tokensSource.reasoningTokens);
+      if (rawInput !== void 0 || rawOutput !== void 0 || rawCacheRead !== void 0 || rawCacheCreation !== void 0 || rawReasoning !== void 0) {
+        stepHasTokens = true;
+        foundTokens = true;
+        stepInput = rawInput ?? 0;
+        stepOutput = rawOutput ?? 0;
+        stepCacheRead = rawCacheRead ?? 0;
+        stepCacheCreation = rawCacheCreation ?? 0;
+        stepReasoning = rawReasoning;
+        inputTokens += stepInput;
+        outputTokens += stepOutput;
+        cacheReadInputTokens += stepCacheRead;
+        cacheCreationInputTokens += stepCacheCreation;
+        if (stepReasoning !== void 0) {
+          reasoningTokens += stepReasoning;
+          hasReasoning = true;
+        }
+      }
+    }
+    if (cost !== void 0) {
+      costSum += cost;
+      hasCost = true;
+    }
+    const modelId = extractEventAnsweringModel(event);
+    if (modelId !== void 0 && (stepHasTokens || cost !== void 0)) {
+      let bucket = perModel.get(modelId);
+      if (bucket === void 0) {
+        bucket = {
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadInputTokens: 0,
+          cacheCreationInputTokens: 0,
+          reasoningTokens: 0,
+          hasReasoning: false,
+          reportedCostUsd: 0,
+          hasCost: false
+        };
+        perModel.set(modelId, bucket);
+      }
+      bucket.inputTokens += stepInput;
+      bucket.outputTokens += stepOutput;
+      bucket.cacheReadInputTokens += stepCacheRead;
+      bucket.cacheCreationInputTokens += stepCacheCreation;
+      if (stepReasoning !== void 0) {
+        bucket.reasoningTokens += stepReasoning;
+        bucket.hasReasoning = true;
+      }
+      if (cost !== void 0) {
+        bucket.reportedCostUsd += cost;
+        bucket.hasCost = true;
+      }
+    }
+  }
+  if (!foundTokens && !hasCost) return void 0;
+  const byModel = [];
+  for (const [modelId, totals] of perModel.entries()) {
+    const modelTotal = totals.inputTokens + totals.outputTokens + totals.cacheReadInputTokens + totals.cacheCreationInputTokens + (totals.hasReasoning ? totals.reasoningTokens : 0);
+    byModel.push({
+      modelId,
+      inputTokens: totals.inputTokens,
+      outputTokens: totals.outputTokens,
+      cacheReadInputTokens: totals.cacheReadInputTokens,
+      cacheCreationInputTokens: totals.cacheCreationInputTokens,
+      ...totals.hasReasoning ? { reasoningTokens: totals.reasoningTokens } : {},
+      totalTokens: modelTotal,
+      ...totals.hasCost ? { reportedCostUsd: sumUsd(totals.reportedCostUsd) } : {}
+    });
+  }
+  const totalTokens = inputTokens + outputTokens + cacheReadInputTokens + cacheCreationInputTokens + (hasReasoning ? reasoningTokens : 0);
+  return {
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens,
+    ...hasReasoning ? { reasoningTokens } : {},
+    totalTokens,
+    ...hasCost ? { reportedCostUsd: sumUsd(costSum) } : {},
+    ...byModel.length > 0 ? { byModel } : {}
+  };
+};
+var extractOpenCodeEvidence = (events) => {
+  let clientVersion;
+  let sessionId;
+  const answeredBy = [];
+  const usageFor = [];
+  let turns = 0;
+  for (const event of events) {
+    clientVersion ??= asNonEmptyString(event.version) ?? asNonEmptyString(event.cli_version);
+    const part = isRecord(event.part) ? event.part : void 0;
+    sessionId ??= asNonEmptyString(event.sessionID) ?? asNonEmptyString(event.session_id) ?? asNonEmptyString(part?.sessionID);
+    if (event.type === "step_start") {
+      continue;
+    }
+    if (event.type === "step_finish") {
+      turns += 1;
+      const model = extractEventAnsweringModel(event);
+      if (model !== void 0) {
+        answeredBy.push(model);
+        usageFor.push(model);
+      }
+      continue;
+    }
+    if (event.type === "text" || event.type === "assistant" || event.type === "message" && event.role === "assistant") {
+      const model = extractEventAnsweringModel(event);
+      if (model !== void 0) {
+        answeredBy.push(model);
+      }
+    }
+  }
+  return {
+    ...clientVersion !== void 0 ? { clientVersion } : {},
+    ...sessionId !== void 0 ? { sessionId } : {},
+    answeredBy: unique5(answeredBy),
+    usageFor: unique5(usageFor),
+    ...turns > 0 ? { turns } : {}
+  };
+};
+var extractFinalStepText = (events) => {
+  let currentStepChunks = [];
+  let lastNonEmptyText;
+  for (const event of events) {
+    if (event.type === "step_start") {
+      currentStepChunks = [];
+      continue;
+    }
+    if (event.type === "text") {
+      const part = isRecord(event.part) ? event.part : void 0;
+      const text2 = part !== void 0 ? asString4(part.text) : asString4(event.text);
+      if (text2 !== void 0) {
+        currentStepChunks.push(text2);
+        const joined = currentStepChunks.join("");
+        if (joined !== "") {
+          lastNonEmptyText = joined;
+        }
+      }
+    }
+  }
+  return lastNonEmptyText;
+};
+var parseOpenCodeStreamLine = (line) => {
+  const trimmed2 = line.trim();
+  if (!trimmed2.startsWith("{")) return [];
+  let value2;
+  try {
+    value2 = JSON.parse(trimmed2);
+  } catch {
+    return [];
+  }
+  if (!isRecord(value2)) return [];
+  const part = isRecord(value2.part) ? value2.part : void 0;
+  if (value2.type === "step_start") {
+    const sessionId = asNonEmptyString(value2.sessionID) ?? asNonEmptyString(value2.session_id) ?? asNonEmptyString(part?.sessionID);
+    return sessionId !== void 0 ? [{ type: "session_id", sessionId }] : [];
+  }
+  if (value2.type === "text" && part?.type === "text" && typeof part.text === "string") {
+    return [
+      { type: "text", text: part.text },
+      { type: "result", result: part.text }
+    ];
+  }
+  if (value2.type === "tool_use" && part?.type === "tool") {
+    const toolName = asNonEmptyString(part.tool);
+    if (toolName === void 0) return [];
+    const state = isRecord(part.state) ? part.state : void 0;
+    if (state?.status !== "completed" || state.input === void 0) return [];
+    const argField = OPENCODE_TOOL_ARG_FIELDS[toolName];
+    const inputObj = isRecord(state.input) ? state.input : void 0;
+    const argValue = argField !== void 0 && inputObj !== void 0 ? inputObj[argField] : void 0;
+    const args2 = typeof argValue === "string" ? argValue : JSON.stringify(state.input);
+    return [{ type: "tool_call", name: toolName, args: args2 }];
+  }
+  if (value2.type === "error") {
+    const details = extractOpenCodeError(value2);
+    return [{ type: "error", message: details.message }];
+  }
+  return [];
+};
+var opencodeAdapter = {
+  id: "opencode",
+  prepareCommand(invocation) {
+    const invalid = validateHarnessInvocation("opencode", invocation);
+    if (invalid !== void 0) return invalid;
+    const strippedModel = stripOpenRouterPrefix(invocation.modelId);
+    if (strippedModel === "") {
+      return {
+        ok: false,
+        errorCode: "model-unavailable",
+        detail: `invalid OpenRouter model ID "${invocation.modelId}"`
+      };
+    }
+    const runtimeConfig = buildOpenCodeRuntimeConfig([invocation.modelId], invocation.mode);
+    return {
+      ok: true,
+      prepared: {
+        harness: "opencode",
+        command: buildOpenCodeCommand(invocation),
+        stdin: invocation.prompt,
+        env: {
+          ...invocation.env,
+          [OPENCODE_CONFIG_CONTENT_ENV]: JSON.stringify(runtimeConfig),
+          [OPENCODE_DISABLE_AUTOUPDATE_ENV]: "1"
+        },
+        captureSessions: false,
+        limitReport: buildLimitReport("opencode", invocation.limits, invocation.registry)
+      }
+    };
+  },
+  parseStreamLine(line) {
+    return parseOpenCodeStreamLine(line);
+  },
+  parseOutput(raw, invocation) {
+    const limitReport = buildLimitReport("opencode", invocation.limits, invocation.registry);
+    const events = parseJsonObjectLines(raw.lines);
+    const evidence = extractOpenCodeEvidence(events);
+    const usage = extractOpenCodeUsage(events);
+    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
+    const usagePart = usage !== void 0 ? { usage } : {};
+    if (raw.timedOut) {
+      return {
+        ok: false,
+        harness: "opencode",
+        errorCode: "timeout",
+        detail: raw.error ?? `opencode exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const errorEvent = events.find((e) => e.type === "error");
+    if (errorEvent !== void 0) {
+      const details = extractOpenCodeError(errorEvent);
+      return {
+        ok: false,
+        harness: "opencode",
+        errorCode: classifyOpenCodeError(details),
+        detail: details.message,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    const lastStepFinish = events.findLast((e) => e.type === "step_finish");
+    if (lastStepFinish !== void 0) {
+      const part = isRecord(lastStepFinish.part) ? lastStepFinish.part : void 0;
+      const reason = asNonEmptyString(part?.reason)?.toLowerCase();
+      if (reason === "error") {
+        const errorRecord = part !== void 0 && part.error !== void 0 ? part : lastStepFinish.error !== void 0 ? lastStepFinish : { error: "opencode step finished with error" };
+        const details = extractOpenCodeError(errorRecord);
+        return {
+          ok: false,
+          harness: "opencode",
+          errorCode: classifyOpenCodeError(details),
+          detail: details.message,
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+      const text2 = extractFinalStepText(events);
+      if (text2 !== void 0) {
+        if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
+          return {
+            ok: false,
+            harness: "opencode",
+            errorCode: "provider-error",
+            detail: `opencode reported an answer but exited with code ${raw.exitCode}`,
+            evidence,
+            ...usagePart,
+            limitReport,
+            ...durationPart
+          };
+        }
+        if (invocation.verifyAnsweringModel !== false) {
+          const modelCheck = verifyAnsweringModel(
+            invocation.modelId,
+            evidence,
+            invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
+          );
+          if (!modelCheck.ok) {
+            return {
+              ok: false,
+              harness: "opencode",
+              errorCode: modelCheck.errorCode,
+              detail: modelCheck.detail,
+              evidence,
+              ...usagePart,
+              limitReport,
+              ...durationPart
+            };
+          }
+        }
+        const structured = resolveStructuredOutput(text2, void 0, invocation.outputSchema !== void 0);
+        if (!structured.ok) {
+          return {
+            ok: false,
+            harness: "opencode",
+            errorCode: "malformed-result",
+            detail: structured.detail,
+            evidence,
+            ...usagePart,
+            limitReport,
+            ...durationPart
+          };
+        }
+        return {
+          ok: true,
+          harness: "opencode",
+          output: text2,
+          ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
+          evidence,
+          ...usagePart,
+          limitReport,
+          ...durationPart
+        };
+      }
+    }
+    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
+    if (fallbackText !== "") {
+      return {
+        ok: false,
+        harness: "opencode",
+        errorCode: classifyOpenCodeError({ message: fallbackText }),
+        detail: fallbackText,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
+      return {
+        ok: false,
+        harness: "opencode",
+        errorCode: "provider-error",
+        detail: `opencode exited with code ${raw.exitCode} and produced no completed step`,
+        evidence,
+        ...usagePart,
+        limitReport,
+        ...durationPart
+      };
+    }
+    return {
+      ok: false,
+      harness: "opencode",
+      errorCode: "malformed-result",
+      detail: "no completed opencode step_finish with text output could be parsed",
+      evidence,
+      ...usagePart,
+      limitReport,
+      ...durationPart
+    };
+  }
+};
+
+// src/adapters/harness-adapters.ts
+var BUILTIN_HARNESS_ADAPTERS = {
+  "claude-code": claudeCodeAdapter,
+  codex: codexAdapter,
+  antigravity: antigravityAdapter,
+  opencode: opencodeAdapter
+};
+var toSandcastleAgentProvider = (adapter3, invocation) => {
+  const initial = adapter3.prepareCommand(invocation);
+  if (!initial.ok) {
+    return { ok: false, errorCode: initial.errorCode, detail: initial.detail };
+  }
+  const provider = {
+    name: adapter3.id,
+    env: { ...initial.prepared.env },
+    captureSessions: false,
+    buildPrintCommand: ({ prompt }) => {
+      const prepared = adapter3.prepareCommand({ ...invocation, prompt });
+      if (!prepared.ok) {
+        throw new Error(`Failed to prepare ${adapter3.id} command: ${prepared.detail}`);
+      }
+      return {
+        command: prepared.prepared.command,
+        ...prepared.prepared.stdin !== void 0 ? { stdin: prepared.prepared.stdin } : {}
+      };
+    },
+    parseStreamLine: (line) => adapter3.parseStreamLine(line).map((event) => {
+      if (event.type === "text") return { type: "text", text: event.text };
+      if (event.type === "result") return { type: "result", result: event.result };
+      if (event.type === "error") return { type: "error", message: event.message };
+      if (event.type === "session_id") return { type: "session_id", sessionId: event.sessionId };
+      return { type: "tool_call", name: event.name, args: event.args };
+    })
+  };
+  return {
+    ok: true,
+    provider,
+    limitReport: initial.prepared.limitReport
+  };
+};
+
 // src/adapters/sandcastle-sandbox.ts
 var execFileAsync2 = promisify2(execFile5);
-var CLAUDE_PROBE_ARGS = ["--tools", "", "--strict-mcp-config", "--no-session-persistence"];
-var shellQuote2 = (value2) => `'${value2.replaceAll("'", "'\\''")}'`;
-var stripOpenRouterPrefix = (modelId) => modelId.toLowerCase().startsWith("openrouter/") ? modelId.slice("openrouter/".length) : modelId;
-var normaliseOpenRouterId = (modelId) => modelId.toLowerCase().startsWith("openrouter/") ? modelId : `openrouter/${modelId}`;
+var HARNESS_MODE = {
+  probe: "probe",
+  work: "implement",
+  review: "review"
+};
 var quietly = async (work) => {
   try {
     await work();
@@ -78692,35 +80461,7 @@ var toSandcastleProviderOptions = (spec) => {
   const dockerOptions = base;
   return dockerOptions;
 };
-var createAntigravityProvider = (modelId, options) => {
-  const settings2 = JSON.stringify({ modelProvider: "gemini" });
-  const args2 = [
-    "agy",
-    "-p",
-    "--input-format",
-    "stream-json",
-    "--output-format",
-    "stream-json",
-    "--settings",
-    shellQuote2(settings2),
-    "--model",
-    shellQuote2(modelId),
-    ...options.effort !== void 0 ? ["--effort", shellQuote2(options.effort)] : [],
-    ...options.mode === "probe" ? ["--disable-slash-commands"] : [],
-    ...options.mode === "review" ? ["--mode", "plan"] : [],
-    ...options.mode === "work" ? ["--mode", "auto"] : [],
-    "--print-timeout",
-    `${Math.max(1, Math.ceil(options.timeoutSeconds))}s`
-  ];
-  return {
-    name: "antigravity",
-    env: { ...options.env },
-    captureSessions: false,
-    buildPrintCommand: ({ prompt }) => ({ command: args2.join(" "), stdin: prompt }),
-    parseStreamLine: () => []
-  };
-};
-var toSandcastleAgentProvider = (agent) => {
+var toSandcastleAgentProvider2 = (agent, options = {}) => {
   if (agent.kind === "command") {
     return {
       name: agent.name,
@@ -78733,47 +80474,21 @@ var toSandcastleAgentProvider = (agent) => {
       parseStreamLine: () => []
     };
   }
-  const shared = { env: { ...agent.env }, captureSessions: false };
-  switch (agent.harness) {
-    case "claude-code":
-      return claudeCode(agent.modelId, {
-        ...shared,
-        ...agent.effort !== void 0 ? { effort: agent.effort } : {},
-        maxTurns: agent.limits.maxTurns,
-        maxBudgetUsd: agent.limits.maxBudgetUsd,
-        ...agent.mode === "review" ? { permissionMode: "plan" } : {},
-        ...agent.mode === "probe" ? { extraArgs: CLAUDE_PROBE_ARGS } : {}
-      });
-    case "codex":
-      return codex(agent.modelId, {
-        ...shared,
-        ...agent.effort !== void 0 ? { effort: agent.effort } : {}
-      });
-    case "opencode": {
-      const normalizedModel = normaliseOpenRouterId(agent.modelId);
-      const unprefixed = stripOpenRouterPrefix(normalizedModel);
-      const permission = agent.mode === "review" ? { "*": "deny", read: "allow", glob: "allow", grep: "allow" } : { "*": "allow" };
-      return opencode(normalizedModel, {
-        ...shared,
-        ...agent.effort !== void 0 ? { variant: agent.effort } : {},
-        config: {
-          permission,
-          provider: {
-            openrouter: {
-              models: { [unprefixed]: {} }
-            }
-          }
-        }
-      });
-    }
-    case "antigravity":
-      return createAntigravityProvider(agent.modelId, {
-        env: agent.env,
-        ...agent.effort !== void 0 ? { effort: agent.effort } : {},
-        mode: agent.mode,
-        timeoutSeconds: agent.limits.timeoutMs / 1e3
-      });
-  }
+  const registry = options.registry ?? getDefaultRegistry();
+  const bridged = toSandcastleAgentProvider(BUILTIN_HARNESS_ADAPTERS[agent.harness], {
+    harness: agent.harness,
+    mode: HARNESS_MODE[agent.mode],
+    modelId: agent.modelId,
+    prompt: "",
+    credentialMode: options.credentialMode ?? credentialModeFromEnv(registry, agent.harness, agent.env),
+    env: agent.env,
+    limits: agent.limits,
+    registry,
+    ...agent.effort === void 0 ? {} : { effort: agent.effort },
+    ...agent.jsonSchema === void 0 ? {} : { outputSchema: agent.jsonSchema }
+  });
+  if (!bridged.ok) throw new Error(`Failed to prepare the ${agent.harness} command: ${bridged.detail}`);
+  return bridged.provider;
 };
 var defaultDeps = {
   createSandbox: (options) => createSandbox(options),
@@ -78858,7 +80573,10 @@ var createSandcastleSandboxRunner = (options, deps = defaultDeps) => ({
           execute: async (runSignal) => {
             const timeouts = sandboxRunTimeouts(request2.limits);
             const runResult = await sandbox3.run({
-              agent: toSandcastleAgentProvider(request2.agent),
+              agent: toSandcastleAgentProvider2(request2.agent, {
+                ...options.registry === void 0 ? {} : { registry: options.registry },
+                ...request2.spec.credentialPolicy.kind === "harness" && request2.spec.credentialPolicy.credentialMode !== void 0 ? { credentialMode: request2.spec.credentialPolicy.credentialMode } : {}
+              }),
               prompt: request2.prompt,
               maxIterations: request2.maxIterations ?? 1,
               ...request2.completionSignals !== void 0 ? { completionSignal: [...request2.completionSignals] } : {},
@@ -86328,1934 +88046,6 @@ var createTempProject = async (options = {}) => {
   };
 };
 
-// src/core/harness-credentials.ts
-var hasValue = (value2) => value2 !== void 0 && value2.trim() !== "";
-var CLAUDE_API_KEY_PREFIX = ["sk", "ant", "api"].join("-");
-var CLAUDE_OAUTH_TOKEN_PREFIX = ["sk", "ant", "oat"].join("-");
-var checkClaudePrefixMismatch = (mode, value2) => {
-  const trimmed2 = value2.trim();
-  if (mode === "subscription" && trimmed2.startsWith(CLAUDE_API_KEY_PREFIX)) {
-    return "credential mismatch: an API key is stored in the subscription token slot";
-  }
-  if (mode === "api-key" && trimmed2.startsWith(CLAUDE_OAUTH_TOKEN_PREFIX)) {
-    return "credential mismatch: a subscription token is stored in the API key slot";
-  }
-  return void 0;
-};
-var containerVarsForHarness = (harness) => harness.supportedCredentialModes.flatMap((mode) => {
-  const slot = harness.credentials[mode];
-  return slot === void 0 ? [] : [slot.containerEnvVar];
-});
-var validateContainerEnv = (harnessId, env, requestedMode, registry = getDefaultRegistry()) => {
-  const harness = registry.harnesses[harnessId];
-  const problems = [];
-  if (requestedMode !== void 0 && !harness.supportedCredentialModes.includes(requestedMode)) {
-    problems.push(
-      `Harness "${harnessId}" does not support "${requestedMode}" credential mode (supported: ${harness.supportedCredentialModes.join(", ")}).`
-    );
-  }
-  const ownContainerVars = containerVarsForHarness(harness);
-  const allProviderVars = allProviderCredentialNames(registry);
-  for (const name of Object.keys(env)) {
-    if (isGitHubCredentialName(name)) {
-      problems.push(`${name} is a GitHub credential and must never reach a model container.`);
-    } else if (!ownContainerVars.includes(name) && (allProviderVars.includes(name) || SECRET_NAME.test(name))) {
-      problems.push(`${name} is not ${harnessId}'s credential and must not reach its container.`);
-    }
-  }
-  const presentOwn = ownContainerVars.filter((name) => name in env);
-  if (presentOwn.length > 1) {
-    problems.push(
-      `${presentOwn.join(" and ")} are both present in ${harnessId}'s container environment; pass exclusively one credential.`
-    );
-  } else if (requestedMode !== void 0 && harness.supportedCredentialModes.includes(requestedMode)) {
-    const expectedSlot = harness.credentials[requestedMode];
-    if (expectedSlot !== void 0) {
-      const expectedVar = expectedSlot.containerEnvVar;
-      const presentOther = presentOwn.find((name) => name !== expectedVar);
-      if (presentOther !== void 0) {
-        problems.push(
-          `${harnessId} requested "${requestedMode}" mode (${expectedVar}), but received ${presentOther}; refusing to silently fall back between credential modes.`
-        );
-      } else if (!(expectedVar in env) || !hasValue(env[expectedVar])) {
-        problems.push(`${expectedVar} is missing or empty, so ${harnessId} cannot authenticate in "${requestedMode}" mode.`);
-      } else if (harnessId === "claude-code") {
-        const prefixProblem = checkClaudePrefixMismatch(requestedMode, env[expectedVar]);
-        if (prefixProblem !== void 0) problems.push(`${expectedVar}: ${prefixProblem}.`);
-      }
-    }
-  } else if (presentOwn.length === 0) {
-    problems.push(`${ownContainerVars.join(" or ")} is missing, so ${harnessId} cannot authenticate.`);
-  } else {
-    const activeVar = presentOwn[0];
-    if (activeVar !== void 0 && !hasValue(env[activeVar])) {
-      problems.push(`${activeVar} is empty, so ${harnessId} cannot authenticate.`);
-    } else if (harnessId === "claude-code" && activeVar !== void 0) {
-      const mode = activeVar === harness.credentials.subscription?.containerEnvVar ? "subscription" : "api-key";
-      const prefixProblem = checkClaudePrefixMismatch(mode, env[activeVar] ?? "");
-      if (prefixProblem !== void 0) problems.push(`${activeVar}: ${prefixProblem}.`);
-    }
-  }
-  return problems;
-};
-
-// src/core/harness-runner.ts
-var KNOWN_ROUTING_PREFIXES2 = /* @__PURE__ */ new Set([
-  "openrouter",
-  "anthropic",
-  "openai",
-  "google",
-  "gemini",
-  "models",
-  "deepseek",
-  "x-ai",
-  "xai",
-  "meta-llama",
-  "mistralai",
-  "qwen",
-  "cohere",
-  "vertex",
-  "bedrock",
-  "azure"
-]);
-var EFFORT_SUFFIX_NAMES = /* @__PURE__ */ new Set(["none", "low", "medium", "high", "xhigh", "max"]);
-var parseModelIdentity = (modelId) => {
-  const trimmed2 = modelId.trim();
-  if (trimmed2 === "") return { raw: modelId, base: "" };
-  let normalized = trimmed2.toLowerCase();
-  const segments = normalized.split("/").filter((segment) => segment.length > 0);
-  while (segments.length > 1 && KNOWN_ROUTING_PREFIXES2.has(segments[0] ?? "")) {
-    segments.shift();
-  }
-  normalized = segments.join("/");
-  let snapshot;
-  let contextWindow;
-  let effort;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const bracketMatch = /\[([^\]]+)\]$/.exec(normalized);
-    if (bracketMatch !== null) {
-      contextWindow ??= bracketMatch[1]?.trim();
-      normalized = normalized.slice(0, bracketMatch.index).trim();
-      changed = true;
-      continue;
-    }
-    const parenEffort = /\s*\((none|low|medium|high|xhigh|max)\)$/.exec(normalized);
-    if (parenEffort !== null) {
-      effort ??= parenEffort[1];
-      normalized = normalized.slice(0, parenEffort.index).trim();
-      changed = true;
-      continue;
-    }
-    const colonIndex = normalized.lastIndexOf(":");
-    if (colonIndex > 0) {
-      const suffix = normalized.slice(colonIndex + 1);
-      if (EFFORT_SUFFIX_NAMES.has(suffix)) {
-        effort ??= suffix;
-        normalized = normalized.slice(0, colonIndex);
-        changed = true;
-        continue;
-      }
-    }
-    const isoDate = /-(\d{4}-\d{2}-\d{2})$/.exec(normalized);
-    if (isoDate !== null) {
-      snapshot ??= isoDate[1]?.replaceAll("-", "");
-      normalized = normalized.slice(0, isoDate.index);
-      changed = true;
-      continue;
-    }
-    const compactDate = /-(\d{8})$/.exec(normalized);
-    if (compactDate !== null) {
-      snapshot ??= compactDate[1];
-      normalized = normalized.slice(0, compactDate.index);
-      changed = true;
-      continue;
-    }
-    const dashEffort = /-(none|low|medium|high|xhigh|max)$/.exec(normalized);
-    if (dashEffort !== null) {
-      effort ??= dashEffort[1];
-      normalized = normalized.slice(0, dashEffort.index);
-      changed = true;
-    }
-  }
-  const base = normalized.replace(/(\d)\.(\d)/g, "$1-$2");
-  return {
-    raw: modelId,
-    base,
-    ...snapshot !== void 0 ? { snapshot } : {},
-    ...contextWindow !== void 0 ? { contextWindow } : {},
-    ...effort !== void 0 ? { effort } : {}
-  };
-};
-var matchesAnsweringModel = (requested, reported, options) => {
-  const req = parseModelIdentity(requested);
-  const rep = parseModelIdentity(reported);
-  if (req.base === "" || rep.base === "") return false;
-  if (req.base !== rep.base) return false;
-  if (req.snapshot !== void 0 && rep.snapshot !== req.snapshot) {
-    return false;
-  }
-  if (req.contextWindow !== void 0 && rep.contextWindow !== void 0 && req.contextWindow !== rep.contextWindow) {
-    return false;
-  }
-  const requiredEffort = req.effort ?? options?.expectedEffort;
-  if (requiredEffort !== void 0 && rep.effort !== void 0 && requiredEffort !== rep.effort) {
-    return false;
-  }
-  return true;
-};
-var verifyAnsweringModel = (requestedModelId, evidence, options) => {
-  const { answeredBy, usageFor } = evidence;
-  const named2 = answeredBy.length > 0 ? answeredBy : usageFor;
-  if (named2.length === 0) {
-    return {
-      ok: false,
-      errorCode: "malformed-result",
-      detail: `harness answered without reporting an answering model, so "${requestedModelId}" could not be verified`
-    };
-  }
-  const matched = answeredBy.length > 0 ? answeredBy.every((model) => matchesAnsweringModel(requestedModelId, model, options)) : usageFor.some((model) => matchesAnsweringModel(requestedModelId, model, options));
-  if (!matched) {
-    return {
-      ok: false,
-      errorCode: "model-mismatch",
-      detail: `requested model "${requestedModelId}" but the harness reported ${named2.map((m) => `"${m}"`).join(", ")}`
-    };
-  }
-  return { ok: true, answeringModels: named2 };
-};
-var MODEL_UNAVAILABLE_CODES = /* @__PURE__ */ new Set([
-  "model_not_found",
-  "not_found_error",
-  "invalid_model",
-  "unknown_model"
-]);
-var MISSING_ACCESS_CODES = /* @__PURE__ */ new Set([
-  "authentication_error",
-  "authentication_failed",
-  "no_credential",
-  "permission_error",
-  "permission_denied",
-  "invalid_api_key",
-  "api_key_invalid",
-  "unauthenticated",
-  "unauthorized",
-  "auth_error"
-]);
-var UNAVAILABLE_PATTERN = /model[^\n]{0,60}(not[ _]found|not available|unavailable|does not exist|unknown|not supported|no access)|model_not_found|not_found_error|unknown model|invalid model|issue with the selected model|does not have access to model/i;
-var NO_ACCESS_PATTERN = /authenticat|unauthori[sz]ed|api[ _-]?key|invalid[ _]credential|permission[ _]denied|permission_error|\b401\b|\b403\b|not logged in|log ?in required|oauth|access token/i;
-var TIMEOUT_PATTERN = /\b(timed?\s*out|deadline exceeded|print[- ]timeout)\b/i;
-var classifyHarnessErrorText = (message, errorTypeOrCode) => {
-  const normalizedCode = errorTypeOrCode?.trim().toLowerCase();
-  if (normalizedCode !== void 0) {
-    if (MODEL_UNAVAILABLE_CODES.has(normalizedCode)) return "model-unavailable";
-    if (MISSING_ACCESS_CODES.has(normalizedCode)) return "missing-access";
-    if (normalizedCode === "timeout" || normalizedCode === "deadline_exceeded") return "timeout";
-    if (normalizedCode === "error_max_structured_output_retries") return "malformed-result";
-  }
-  if (UNAVAILABLE_PATTERN.test(message)) return "model-unavailable";
-  if (NO_ACCESS_PATTERN.test(message)) return "missing-access";
-  if (TIMEOUT_PATTERN.test(message)) return "timeout";
-  return "provider-error";
-};
-var buildLimitReport = (harnessId, limits, registry = getDefaultRegistry()) => {
-  const enforcement = registry.harnesses[harnessId].limitEnforcement;
-  return {
-    timeoutMs: limits.timeoutMs,
-    timeoutEnforcement: enforcement.timeout === "client-flag" ? "orchestrator-and-client-flag" : "orchestrator-abort",
-    maxTurns: limits.maxTurns,
-    maxTurnsEnforcement: enforcement.maxTurns,
-    maxBudgetUsd: limits.maxBudgetUsd,
-    maxBudgetUsdEnforcement: enforcement.maxBudgetUsd
-  };
-};
-var validateHarnessInvocation = (expectedHarness, invocation) => {
-  if (invocation.harness !== expectedHarness) {
-    return {
-      ok: false,
-      errorCode: "provider-error",
-      detail: `adapter "${expectedHarness}" cannot execute invocation for harness "${invocation.harness}"`
-    };
-  }
-  const rawModelId = invocation.modelId;
-  if (!isValidModelId(rawModelId)) {
-    return {
-      ok: false,
-      errorCode: "model-unavailable",
-      detail: `invalid model ID "${String(rawModelId)}"`
-    };
-  }
-  if (!isValidLimits(invocation.limits)) {
-    return {
-      ok: false,
-      errorCode: "provider-error",
-      detail: "execution limits require positive timeoutMs, positive integer maxTurns, and positive maxBudgetUsd"
-    };
-  }
-  const registry = invocation.registry ?? getDefaultRegistry();
-  const envProblems = validateContainerEnv(expectedHarness, invocation.env, invocation.credentialMode, registry);
-  if (envProblems.length > 0) {
-    return {
-      ok: false,
-      errorCode: "missing-access",
-      detail: envProblems.join(" ")
-    };
-  }
-  return void 0;
-};
-var parseJsonObjectLines = (lines) => lines.flatMap((line) => {
-  const trimmed2 = line.trim();
-  if (!trimmed2.startsWith("{")) return [];
-  try {
-    const value2 = JSON.parse(trimmed2);
-    return isRecord(value2) ? [value2] : [];
-  } catch {
-    return [];
-  }
-});
-var resolveStructuredOutput = (text2, nativeStructured, schemaRequested) => {
-  if (nativeStructured !== void 0) {
-    return { ok: true, structuredOutput: nativeStructured };
-  }
-  if (!schemaRequested) {
-    return { ok: true };
-  }
-  try {
-    const parsed = JSON.parse(text2.trim());
-    return { ok: true, structuredOutput: parsed };
-  } catch {
-    return { ok: false, detail: "harness returned non-JSON output when a JSON output schema was required" };
-  }
-};
-
-// src/adapters/shell-quote.ts
-var shellQuote3 = (value2) => `'${value2.replaceAll("'", "'\\''")}'`;
-
-// src/adapters/antigravity.ts
-var ANTIGRAVITY_INLINE_SETTINGS = '{"modelProvider":"gemini"}';
-var asString = (value2) => typeof value2 === "string" ? value2 : void 0;
-var asFiniteNumber = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
-var unique2 = (values) => [...new Set(values)];
-var antigravityStdin = (prompt) => `${JSON.stringify({ type: "user", message: { role: "user", content: prompt } })}
-`;
-var buildAntigravityCommand = (invocation) => {
-  const timeoutSeconds = Math.max(1, Math.ceil(invocation.limits.timeoutMs / 1e3));
-  const args2 = [
-    "agy",
-    "-p",
-    "--input-format",
-    "stream-json",
-    "--output-format",
-    "stream-json",
-    "--settings",
-    shellQuote3(ANTIGRAVITY_INLINE_SETTINGS),
-    "--model",
-    shellQuote3(invocation.modelId),
-    ...invocation.effort !== void 0 ? ["--effort", invocation.effort] : [],
-    "--print-timeout",
-    `${timeoutSeconds}s`
-  ];
-  if (invocation.mode === "implement" || invocation.mode === "fix") {
-    args2.push("--mode", "auto", "--dangerously-skip-permissions");
-  } else if (invocation.mode === "probe") {
-    args2.push("--mode", "plan", "--disable-slash-commands");
-  } else {
-    args2.push("--mode", "plan");
-  }
-  if (invocation.outputSchema !== void 0) {
-    args2.push("--json-schema", shellQuote3(JSON.stringify(invocation.outputSchema)));
-  }
-  return args2.join(" ");
-};
-var parseAgyErrorLine = (line) => {
-  const trimmed2 = line.trim();
-  const jsonStart = trimmed2.indexOf("{");
-  if (jsonStart !== -1) {
-    try {
-      const parsed = JSON.parse(trimmed2.slice(jsonStart));
-      if (isRecord(parsed)) {
-        const message = asString(parsed.message) ?? trimmed2;
-        const code = asString(parsed.code) ?? asString(parsed.type);
-        return { message, ...code !== void 0 ? { code } : {} };
-      }
-    } catch {
-    }
-  }
-  return { message: trimmed2 };
-};
-var extractTokenBlock = (source) => {
-  const input = asFiniteNumber(source.input) ?? asFiniteNumber(source.input_tokens) ?? asFiniteNumber(source.inputTokens) ?? asFiniteNumber(source.prompt) ?? asFiniteNumber(source.prompt_token_count);
-  const output = asFiniteNumber(source.output) ?? asFiniteNumber(source.output_tokens) ?? asFiniteNumber(source.outputTokens) ?? asFiniteNumber(source.candidates) ?? asFiniteNumber(source.candidates_token_count);
-  const cacheRead = asFiniteNumber(source.cached) ?? asFiniteNumber(source.cached_input_tokens) ?? asFiniteNumber(source.cache_read_input_tokens) ?? asFiniteNumber(source.cacheReadInputTokens) ?? asFiniteNumber(source.cached_content_token_count) ?? 0;
-  const cacheCreation = asFiniteNumber(source.cache_creation_input_tokens) ?? asFiniteNumber(source.cacheCreationInputTokens) ?? 0;
-  const reasoning = asFiniteNumber(source.thoughts) ?? asFiniteNumber(source.thoughts_token_count) ?? asFiniteNumber(source.reasoning_tokens) ?? asFiniteNumber(source.reasoningTokens);
-  if (input === void 0 && output === void 0 && cacheRead === 0 && reasoning === void 0) {
-    return void 0;
-  }
-  return {
-    inputTokens: input ?? 0,
-    outputTokens: output ?? 0,
-    cacheReadInputTokens: cacheRead,
-    cacheCreationInputTokens: cacheCreation,
-    ...reasoning !== void 0 ? { reasoningTokens: reasoning } : {}
-  };
-};
-var extractAntigravityUsage = (resultEvent) => {
-  if (resultEvent === void 0) return void 0;
-  const stats = isRecord(resultEvent.stats) ? resultEvent.stats : void 0;
-  const topCost = asFiniteNumber(resultEvent.total_cost_usd) ?? asFiniteNumber(resultEvent.cost_usd) ?? asFiniteNumber(stats?.total_cost_usd) ?? asFiniteNumber(stats?.cost_usd);
-  if (stats !== void 0 && isRecord(stats.models)) {
-    const byModel = [];
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadInputTokens = 0;
-    let cacheCreationInputTokens = 0;
-    let reasoningTokens = 0;
-    let hasReasoning = false;
-    let costSum = 0;
-    let hasCost = false;
-    for (const [modelId, rawModel] of Object.entries(stats.models)) {
-      if (!isRecord(rawModel)) continue;
-      const tokenSource = isRecord(rawModel.tokens) ? rawModel.tokens : rawModel;
-      const tokens = extractTokenBlock(tokenSource);
-      const cost = asFiniteNumber(rawModel.cost_usd) ?? asFiniteNumber(rawModel.costUSD);
-      if (cost !== void 0) {
-        costSum += cost;
-        hasCost = true;
-      }
-      if (tokens === void 0) continue;
-      inputTokens += tokens.inputTokens;
-      outputTokens += tokens.outputTokens;
-      cacheReadInputTokens += tokens.cacheReadInputTokens;
-      cacheCreationInputTokens += tokens.cacheCreationInputTokens;
-      if (tokens.reasoningTokens !== void 0) {
-        reasoningTokens += tokens.reasoningTokens;
-        hasReasoning = true;
-      }
-      const modelTotal = tokens.inputTokens + tokens.outputTokens + tokens.cacheReadInputTokens + tokens.cacheCreationInputTokens + (tokens.reasoningTokens ?? 0);
-      byModel.push({
-        modelId,
-        inputTokens: tokens.inputTokens,
-        outputTokens: tokens.outputTokens,
-        cacheReadInputTokens: tokens.cacheReadInputTokens,
-        cacheCreationInputTokens: tokens.cacheCreationInputTokens,
-        ...tokens.reasoningTokens !== void 0 ? { reasoningTokens: tokens.reasoningTokens } : {},
-        totalTokens: modelTotal,
-        ...cost !== void 0 ? { reportedCostUsd: cost } : {}
-      });
-    }
-    if (byModel.length > 0) {
-      const reportedCostUsd = topCost ?? (hasCost ? costSum : void 0);
-      return {
-        inputTokens,
-        outputTokens,
-        cacheReadInputTokens,
-        cacheCreationInputTokens,
-        ...hasReasoning ? { reasoningTokens } : {},
-        totalTokens: inputTokens + outputTokens + cacheReadInputTokens + cacheCreationInputTokens + (hasReasoning ? reasoningTokens : 0),
-        ...reportedCostUsd !== void 0 ? { reportedCostUsd } : {},
-        byModel
-      };
-    }
-  }
-  const usageSource = isRecord(resultEvent.usage) ? resultEvent.usage : stats;
-  if (usageSource !== void 0) {
-    const tokens = extractTokenBlock(usageSource);
-    const usageCost = topCost ?? asFiniteNumber(usageSource.total_cost_usd) ?? asFiniteNumber(usageSource.cost_usd) ?? asFiniteNumber(usageSource.costUSD);
-    if (tokens !== void 0) {
-      return {
-        ...tokens,
-        totalTokens: tokens.inputTokens + tokens.outputTokens + tokens.cacheReadInputTokens + tokens.cacheCreationInputTokens + (tokens.reasoningTokens ?? 0),
-        ...usageCost !== void 0 ? { reportedCostUsd: usageCost } : {}
-      };
-    }
-    if (usageCost !== void 0) {
-      return {
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheReadInputTokens: 0,
-        cacheCreationInputTokens: 0,
-        totalTokens: 0,
-        reportedCostUsd: usageCost
-      };
-    }
-  }
-  return void 0;
-};
-var extractAntigravityEvidence = (events, resultEvent) => {
-  const init = events.find((e) => e.type === "init");
-  const clientVersion = asString(init?.cli_version) ?? asString(init?.version) ?? asString(resultEvent?.cli_version);
-  const sessionId = asString(init?.session_id) ?? asString(resultEvent?.session_id);
-  const answeredBy = [];
-  for (const event of events) {
-    if (event.type === "assistant" || event.type === "message" && event.role === "assistant") {
-      const model = asString(event.model) ?? (isRecord(event.message) ? asString(event.message.model) : void 0);
-      if (model !== void 0 && model !== "") answeredBy.push(model);
-    }
-  }
-  const resultModel = asString(resultEvent?.model);
-  if (resultModel !== void 0 && resultModel !== "") {
-    answeredBy.push(resultModel);
-  }
-  const usageFor = [];
-  if (resultEvent !== void 0 && isRecord(resultEvent.stats) && isRecord(resultEvent.stats.models)) {
-    for (const modelId of Object.keys(resultEvent.stats.models)) {
-      usageFor.push(modelId);
-    }
-  }
-  if (resultModel !== void 0 && resultModel !== "" && !usageFor.includes(resultModel)) {
-    usageFor.push(resultModel);
-  }
-  const turns = asFiniteNumber(resultEvent?.num_turns) ?? asFiniteNumber(resultEvent?.turns);
-  return {
-    ...clientVersion !== void 0 ? { clientVersion } : {},
-    ...sessionId !== void 0 ? { sessionId } : {},
-    answeredBy: unique2(answeredBy),
-    usageFor: unique2(usageFor),
-    ...turns !== void 0 ? { turns } : {}
-  };
-};
-var parseAntigravityStreamLine = (line) => {
-  const trimmed2 = line.trim();
-  if (trimmed2 === "") return [];
-  if (trimmed2.includes("AGY_ERROR")) {
-    return [{ type: "error", message: parseAgyErrorLine(trimmed2).message }];
-  }
-  if (!trimmed2.startsWith("{")) return [];
-  let value2;
-  try {
-    value2 = JSON.parse(trimmed2);
-  } catch {
-    return [];
-  }
-  if (!isRecord(value2)) return [];
-  if (value2.type === "init" && typeof value2.session_id === "string") {
-    return [{ type: "session_id", sessionId: value2.session_id }];
-  }
-  if (value2.type === "error") {
-    const errObj2 = isRecord(value2.error) ? value2.error : value2;
-    const message = asString(errObj2.message) ?? "antigravity error";
-    return [{ type: "error", message }];
-  }
-  if (value2.type !== "result") return [];
-  if (value2.status === "success" && typeof value2.response === "string") {
-    return [{ type: "result", result: value2.response }];
-  }
-  const errObj = isRecord(value2.error) ? value2.error : void 0;
-  return [{ type: "error", message: asString(errObj?.message) ?? `status ${String(value2.status)}` }];
-};
-var antigravityAdapter = {
-  id: "antigravity",
-  prepareCommand(invocation) {
-    const invalid = validateHarnessInvocation("antigravity", invocation);
-    if (invalid !== void 0) return invalid;
-    return {
-      ok: true,
-      prepared: {
-        harness: "antigravity",
-        command: buildAntigravityCommand(invocation),
-        stdin: antigravityStdin(invocation.prompt),
-        env: { ...invocation.env },
-        captureSessions: false,
-        limitReport: buildLimitReport("antigravity", invocation.limits, invocation.registry)
-      }
-    };
-  },
-  parseStreamLine(line) {
-    return parseAntigravityStreamLine(line);
-  },
-  parseOutput(raw, invocation) {
-    const limitReport = buildLimitReport("antigravity", invocation.limits, invocation.registry);
-    const events = parseJsonObjectLines(raw.lines);
-    const resultEvent = events.findLast((e) => e.type === "result");
-    const evidence = extractAntigravityEvidence(events, resultEvent);
-    const usage = extractAntigravityUsage(resultEvent);
-    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
-    const usagePart = usage !== void 0 ? { usage } : {};
-    if (raw.timedOut) {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: "timeout",
-        detail: raw.error ?? `antigravity exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const agyErrorLine = raw.lines.find((line) => line.includes("AGY_ERROR"));
-    if (agyErrorLine !== void 0) {
-      const { message, code } = parseAgyErrorLine(agyErrorLine);
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(message, code),
-        detail: message,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const errorEvent = events.find((e) => e.type === "error");
-    if (errorEvent !== void 0) {
-      const errObj = isRecord(errorEvent.error) ? errorEvent.error : errorEvent;
-      const message = asString(errObj.message) ?? "antigravity error";
-      const code = asString(errObj.code) ?? asString(errObj.type);
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(message, code),
-        detail: message,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    if (resultEvent !== void 0) {
-      if (resultEvent.status !== "success") {
-        const errObj = isRecord(resultEvent.error) ? resultEvent.error : void 0;
-        const message = asString(errObj?.message) ?? asString(resultEvent.error) ?? `status ${String(resultEvent.status)}`;
-        const code = asString(errObj?.code) ?? asString(errObj?.type);
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: classifyHarnessErrorText(message, code),
-          detail: message,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      const rawText = asString(resultEvent.response);
-      const nativeStructured = resultEvent.structured_output;
-      if (rawText === void 0 && nativeStructured === void 0) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "malformed-result",
-          detail: "antigravity result event contained neither response text nor structured_output",
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "provider-error",
-          detail: `antigravity reported a result but exited with code ${raw.exitCode}`,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      if (invocation.verifyAnsweringModel !== false) {
-        const modelCheck = verifyAnsweringModel(
-          invocation.modelId,
-          evidence,
-          invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
-        );
-        if (!modelCheck.ok) {
-          return {
-            ok: false,
-            harness: "antigravity",
-            errorCode: modelCheck.errorCode,
-            detail: modelCheck.detail,
-            evidence,
-            ...usagePart,
-            limitReport,
-            ...durationPart
-          };
-        }
-      }
-      const outputText = rawText ?? JSON.stringify(nativeStructured);
-      const structured = resolveStructuredOutput(outputText, nativeStructured, invocation.outputSchema !== void 0);
-      if (!structured.ok) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "malformed-result",
-          detail: structured.detail,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      return {
-        ok: true,
-        harness: "antigravity",
-        output: outputText,
-        ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
-    if (fallbackText !== "") {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(fallbackText),
-        detail: fallbackText,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: "provider-error",
-        detail: `antigravity exited with code ${raw.exitCode} and produced no result`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    return {
-      ok: false,
-      harness: "antigravity",
-      errorCode: "malformed-result",
-      detail: "no antigravity result event could be parsed from output",
-      evidence,
-      ...usagePart,
-      limitReport,
-      ...durationPart
-    };
-  }
-};
-
-// src/adapters/claude-code.ts
-var CLAUDE_PROBE_ARGS2 = ["--tools", "", "--strict-mcp-config", "--no-session-persistence"];
-var SYNTHETIC_MODEL = "<synthetic>";
-var asString2 = (value2) => typeof value2 === "string" ? value2 : void 0;
-var asFiniteNumber2 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
-var unique3 = (values) => [...new Set(values)];
-var buildClaudeProvider = (invocation) => {
-  const extraArgs = [];
-  if (invocation.mode === "probe") {
-    extraArgs.push(...CLAUDE_PROBE_ARGS2);
-  } else if (invocation.mode === "review" || invocation.mode === "pr-writer") {
-    extraArgs.push("--no-session-persistence");
-  }
-  if (invocation.outputSchema !== void 0) {
-    extraArgs.push("--json-schema", JSON.stringify(invocation.outputSchema));
-  }
-  return claudeCode(invocation.modelId, {
-    env: { ...invocation.env },
-    captureSessions: false,
-    maxTurns: invocation.limits.maxTurns,
-    maxBudgetUsd: invocation.limits.maxBudgetUsd,
-    ...invocation.effort !== void 0 ? { effort: invocation.effort } : {},
-    ...invocation.mode === "review" || invocation.mode === "pr-writer" ? { permissionMode: "plan" } : {},
-    ...extraArgs.length > 0 ? { extraArgs } : {}
-  });
-};
-var extractClaudeUsage = (events, resultEvent) => {
-  const totalCostUsd = asFiniteNumber2(resultEvent?.total_cost_usd);
-  if (resultEvent !== void 0 && isRecord(resultEvent.modelUsage)) {
-    const byModel = [];
-    let inputTokens2 = 0;
-    let outputTokens2 = 0;
-    let cacheReadInputTokens2 = 0;
-    let cacheCreationInputTokens2 = 0;
-    let costSum = 0;
-    let hasPerModelCost = false;
-    for (const [modelId, rawModelUsage] of Object.entries(resultEvent.modelUsage)) {
-      if (!isRecord(rawModelUsage)) continue;
-      const input = asFiniteNumber2(rawModelUsage.inputTokens) ?? asFiniteNumber2(rawModelUsage.input_tokens) ?? 0;
-      const output = asFiniteNumber2(rawModelUsage.outputTokens) ?? asFiniteNumber2(rawModelUsage.output_tokens) ?? 0;
-      const cacheRead = asFiniteNumber2(rawModelUsage.cacheReadInputTokens) ?? asFiniteNumber2(rawModelUsage.cache_read_input_tokens) ?? 0;
-      const cacheCreation = asFiniteNumber2(rawModelUsage.cacheCreationInputTokens) ?? asFiniteNumber2(rawModelUsage.cache_creation_input_tokens) ?? 0;
-      const cost = asFiniteNumber2(rawModelUsage.costUSD) ?? asFiniteNumber2(rawModelUsage.cost_usd);
-      if (cost !== void 0) {
-        costSum += cost;
-        hasPerModelCost = true;
-      }
-      inputTokens2 += input;
-      outputTokens2 += output;
-      cacheReadInputTokens2 += cacheRead;
-      cacheCreationInputTokens2 += cacheCreation;
-      byModel.push({
-        modelId,
-        inputTokens: input,
-        outputTokens: output,
-        cacheReadInputTokens: cacheRead,
-        cacheCreationInputTokens: cacheCreation,
-        totalTokens: input + output + cacheRead + cacheCreation,
-        ...cost !== void 0 ? { reportedCostUsd: cost } : {}
-      });
-    }
-    if (byModel.length > 0) {
-      const reportedCostUsd = totalCostUsd ?? (hasPerModelCost ? costSum : void 0);
-      return {
-        inputTokens: inputTokens2,
-        outputTokens: outputTokens2,
-        cacheReadInputTokens: cacheReadInputTokens2,
-        cacheCreationInputTokens: cacheCreationInputTokens2,
-        totalTokens: inputTokens2 + outputTokens2 + cacheReadInputTokens2 + cacheCreationInputTokens2,
-        ...reportedCostUsd !== void 0 ? { reportedCostUsd } : {},
-        byModel
-      };
-    }
-  }
-  if (resultEvent !== void 0 && isRecord(resultEvent.usage)) {
-    const u3 = resultEvent.usage;
-    const input = asFiniteNumber2(u3.input_tokens) ?? asFiniteNumber2(u3.inputTokens);
-    const output = asFiniteNumber2(u3.output_tokens) ?? asFiniteNumber2(u3.outputTokens);
-    const cacheRead = asFiniteNumber2(u3.cache_read_input_tokens) ?? asFiniteNumber2(u3.cacheReadInputTokens) ?? 0;
-    const cacheCreation = asFiniteNumber2(u3.cache_creation_input_tokens) ?? asFiniteNumber2(u3.cacheCreationInputTokens) ?? 0;
-    if (input !== void 0 || output !== void 0) {
-      const safeInput = input ?? 0;
-      const safeOutput = output ?? 0;
-      return {
-        inputTokens: safeInput,
-        outputTokens: safeOutput,
-        cacheReadInputTokens: cacheRead,
-        cacheCreationInputTokens: cacheCreation,
-        totalTokens: safeInput + safeOutput + cacheRead + cacheCreation,
-        ...totalCostUsd !== void 0 ? { reportedCostUsd: totalCostUsd } : {}
-      };
-    }
-  }
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadInputTokens = 0;
-  let cacheCreationInputTokens = 0;
-  let foundUsage = false;
-  for (const event of events) {
-    if (event.type !== "assistant" || !isRecord(event.message) || !isRecord(event.message.usage)) continue;
-    const u3 = event.message.usage;
-    const input = asFiniteNumber2(u3.input_tokens);
-    const output = asFiniteNumber2(u3.output_tokens);
-    if (input === void 0 && output === void 0) continue;
-    foundUsage = true;
-    inputTokens += input ?? 0;
-    outputTokens += output ?? 0;
-    cacheReadInputTokens += asFiniteNumber2(u3.cache_read_input_tokens) ?? 0;
-    cacheCreationInputTokens += asFiniteNumber2(u3.cache_creation_input_tokens) ?? 0;
-  }
-  if (!foundUsage && totalCostUsd === void 0) return void 0;
-  return {
-    inputTokens,
-    outputTokens,
-    cacheReadInputTokens,
-    cacheCreationInputTokens,
-    totalTokens: inputTokens + outputTokens + cacheReadInputTokens + cacheCreationInputTokens,
-    ...totalCostUsd !== void 0 ? { reportedCostUsd: totalCostUsd } : {}
-  };
-};
-var extractClaudeEvidence = (events, resultEvent) => {
-  const init = events.find((e) => e.type === "system" && e.subtype === "init");
-  const answeredBy = events.flatMap((e) => {
-    const model = e.type === "assistant" && isRecord(e.message) ? asString2(e.message.model) : void 0;
-    return model !== void 0 && model !== "" && model !== SYNTHETIC_MODEL ? [model] : [];
-  });
-  const usageFor = resultEvent !== void 0 && isRecord(resultEvent.modelUsage) ? Object.keys(resultEvent.modelUsage) : [];
-  const clientVersion = asString2(init?.claude_code_version);
-  const sessionId = asString2(init?.session_id) ?? asString2(resultEvent?.session_id);
-  const turns = asFiniteNumber2(resultEvent?.num_turns);
-  return {
-    ...clientVersion !== void 0 ? { clientVersion } : {},
-    ...sessionId !== void 0 ? { sessionId } : {},
-    answeredBy: unique3(answeredBy),
-    usageFor: unique3(usageFor),
-    ...turns !== void 0 ? { turns } : {}
-  };
-};
-var mapSandcastleStreamLine = (line) => {
-  const parsed = claudeCode("placeholder", { captureSessions: false }).parseStreamLine(line);
-  const out = [];
-  for (const event of parsed) {
-    if (event.type === "text") out.push({ type: "text", text: event.text });
-    else if (event.type === "result") out.push({ type: "result", result: event.result });
-    else if (event.type === "error") out.push({ type: "error", message: event.message });
-    else if (event.type === "session_id") out.push({ type: "session_id", sessionId: event.sessionId });
-    else if (event.type === "tool_call") out.push({ type: "tool_call", name: event.name, args: event.args });
-  }
-  return out;
-};
-var claudeCodeAdapter = {
-  id: "claude-code",
-  prepareCommand(invocation) {
-    const invalid = validateHarnessInvocation("claude-code", invocation);
-    if (invalid !== void 0) return invalid;
-    const provider = buildClaudeProvider(invocation);
-    const dangerouslySkipPermissions = invocation.mode !== "review" && invocation.mode !== "pr-writer";
-    const built = provider.buildPrintCommand({
-      prompt: invocation.prompt,
-      dangerouslySkipPermissions
-    });
-    return {
-      ok: true,
-      prepared: {
-        harness: "claude-code",
-        command: built.command,
-        ...built.stdin !== void 0 ? { stdin: built.stdin } : {},
-        env: { ...invocation.env },
-        captureSessions: false,
-        limitReport: buildLimitReport("claude-code", invocation.limits, invocation.registry)
-      }
-    };
-  },
-  parseStreamLine(line) {
-    return mapSandcastleStreamLine(line);
-  },
-  parseOutput(raw, invocation) {
-    const limitReport = buildLimitReport("claude-code", invocation.limits, invocation.registry);
-    const events = parseJsonObjectLines(raw.lines);
-    const resultEvent = events.findLast((e) => e.type === "result");
-    const evidence = extractClaudeEvidence(events, resultEvent);
-    const usage = extractClaudeUsage(events, resultEvent);
-    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
-    const usagePart = usage !== void 0 ? { usage } : {};
-    if (raw.timedOut) {
-      return {
-        ok: false,
-        harness: "claude-code",
-        errorCode: "timeout",
-        detail: raw.error ?? `claude-code exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    if (resultEvent !== void 0) {
-      const subtype = asString2(resultEvent.subtype);
-      if (resultEvent.is_error === true || subtype !== "success") {
-        const text2 = asString2(resultEvent.result) ?? subtype ?? "claude-code returned an error result";
-        const apiErrorType = asString2(resultEvent.api_error_type) ?? asString2(resultEvent.api_error) ?? subtype;
-        const detail = asString2(resultEvent.api_error_type) !== void 0 ? `${text2} (${String(resultEvent.api_error_type)})` : text2;
-        return {
-          ok: false,
-          harness: "claude-code",
-          errorCode: classifyHarnessErrorText(text2, apiErrorType),
-          detail,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      const rawText = asString2(resultEvent.result);
-      const nativeStructured = resultEvent.structured_output;
-      if (rawText === void 0 && nativeStructured === void 0) {
-        return {
-          ok: false,
-          harness: "claude-code",
-          errorCode: "malformed-result",
-          detail: "claude-code result event contained neither text nor structured_output",
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-        return {
-          ok: false,
-          harness: "claude-code",
-          errorCode: "provider-error",
-          detail: `claude-code returned a result but exited with code ${raw.exitCode}`,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      if (invocation.verifyAnsweringModel !== false) {
-        const modelCheck = verifyAnsweringModel(
-          invocation.modelId,
-          evidence,
-          invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
-        );
-        if (!modelCheck.ok) {
-          return {
-            ok: false,
-            harness: "claude-code",
-            errorCode: modelCheck.errorCode,
-            detail: modelCheck.detail,
-            evidence,
-            ...usagePart,
-            limitReport,
-            ...durationPart
-          };
-        }
-      }
-      const outputText = rawText ?? JSON.stringify(nativeStructured);
-      const structured = resolveStructuredOutput(outputText, nativeStructured, invocation.outputSchema !== void 0);
-      if (!structured.ok) {
-        return {
-          ok: false,
-          harness: "claude-code",
-          errorCode: "malformed-result",
-          detail: structured.detail,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      return {
-        ok: true,
-        harness: "claude-code",
-        output: outputText,
-        ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
-    if (fallbackText !== "") {
-      return {
-        ok: false,
-        harness: "claude-code",
-        errorCode: classifyHarnessErrorText(fallbackText),
-        detail: fallbackText,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-      return {
-        ok: false,
-        harness: "claude-code",
-        errorCode: "provider-error",
-        detail: `claude-code exited with code ${raw.exitCode} and produced no result`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    return {
-      ok: false,
-      harness: "claude-code",
-      errorCode: "malformed-result",
-      detail: "no claude-code result event could be parsed from output",
-      evidence,
-      ...usagePart,
-      limitReport,
-      ...durationPart
-    };
-  }
-};
-
-// src/adapters/codex.ts
-var asString3 = (value2) => typeof value2 === "string" ? value2 : void 0;
-var asFiniteNumber3 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
-var unique4 = (values) => [...new Set(values)];
-var isReadOnlyMode = (mode) => mode === "review" || mode === "probe" || mode === "pr-writer";
-var buildCodexCommand = (invocation) => {
-  const extraArgs = ["--ephemeral"];
-  if (invocation.outputSchemaPath !== void 0) {
-    extraArgs.push("--output-schema", invocation.outputSchemaPath);
-  }
-  let execCommand;
-  if (isReadOnlyMode(invocation.mode)) {
-    const parts2 = [
-      "codex",
-      "exec",
-      "--json",
-      "-s",
-      "read-only",
-      "-c",
-      shellQuote3('approval_policy="never"'),
-      "-m",
-      shellQuote3(invocation.modelId),
-      ...invocation.effort !== void 0 ? ["-c", shellQuote3(`model_reasoning_effort="${invocation.effort}"`)] : [],
-      "--ephemeral",
-      ...invocation.outputSchemaPath !== void 0 ? ["--output-schema", shellQuote3(invocation.outputSchemaPath)] : []
-    ];
-    execCommand = parts2.join(" ");
-  } else {
-    const provider = codex(invocation.modelId, {
-      env: { ...invocation.env },
-      captureSessions: false,
-      ...invocation.effort !== void 0 ? { effort: invocation.effort } : {},
-      extraArgs
-    });
-    execCommand = provider.buildPrintCommand({
-      prompt: invocation.prompt,
-      dangerouslySkipPermissions: true
-    }).command;
-  }
-  if (invocation.outputSchema !== void 0 && invocation.outputSchemaPath === void 0) {
-    const schemaJson = JSON.stringify(invocation.outputSchema);
-    const wrapped = [
-      "set -eu",
-      "schema_file=$(mktemp)",
-      `trap 'rm -f "$schema_file"' EXIT`,
-      `printf '%s\\n' ${shellQuote3(schemaJson)} > "$schema_file"`,
-      `${execCommand} --output-schema "$schema_file"`
-    ].join("\n");
-    return { command: wrapped, stdin: invocation.prompt };
-  }
-  return { command: execCommand, stdin: invocation.prompt };
-};
-var extractCodexErrorDetails = (event) => {
-  if (event.type === "error") {
-    const message = asString3(event.message) ?? (isRecord(event.error) ? asString3(event.error.message) : void 0) ?? "codex error";
-    const code = asString3(event.code) ?? (isRecord(event.error) ? asString3(event.error.code) ?? asString3(event.error.type) : void 0);
-    return { message, ...code !== void 0 ? { code } : {} };
-  }
-  const err = event.error;
-  if (typeof err === "string") return { message: err };
-  if (isRecord(err)) {
-    const message = asString3(err.message) ?? asString3(err.type) ?? JSON.stringify(err);
-    const code = asString3(err.code) ?? asString3(err.type);
-    return { message, ...code !== void 0 ? { code } : {} };
-  }
-  return { message: "codex turn failed" };
-};
-var extractCodexUsage = (events) => {
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadInputTokens = 0;
-  let reasoningTokens = 0;
-  let hasReasoning = false;
-  let costSum = 0;
-  let hasCost = false;
-  let foundUsage = false;
-  for (const event of events) {
-    if (event.type !== "turn.completed" && event.type !== "response.completed") continue;
-    const usageSource = isRecord(event.usage) ? event.usage : isRecord(event.response) && isRecord(event.response.usage) ? event.response.usage : void 0;
-    if (usageSource !== void 0) {
-      const rawInput = asFiniteNumber3(usageSource.input_tokens);
-      const rawOutput = asFiniteNumber3(usageSource.output_tokens);
-      if (rawInput !== void 0 || rawOutput !== void 0) {
-        foundUsage = true;
-        const cached4 = asFiniteNumber3(usageSource.cached_input_tokens) ?? (isRecord(usageSource.input_tokens_details) ? asFiniteNumber3(usageSource.input_tokens_details.cached_tokens) : void 0) ?? 0;
-        const uncached = Math.max(0, (rawInput ?? 0) - cached4);
-        inputTokens += uncached;
-        cacheReadInputTokens += cached4;
-        outputTokens += rawOutput ?? 0;
-        const reasoning = asFiniteNumber3(usageSource.reasoning_output_tokens) ?? asFiniteNumber3(usageSource.reasoning_tokens) ?? (isRecord(usageSource.output_tokens_details) ? asFiniteNumber3(usageSource.output_tokens_details.reasoning_tokens) : void 0);
-        if (reasoning !== void 0) {
-          reasoningTokens += reasoning;
-          hasReasoning = true;
-        }
-      }
-      const usageCost = asFiniteNumber3(usageSource.cost_usd) ?? asFiniteNumber3(usageSource.total_cost_usd);
-      if (usageCost !== void 0) {
-        costSum += usageCost;
-        hasCost = true;
-      }
-    }
-    const eventCost = asFiniteNumber3(event.total_cost_usd) ?? asFiniteNumber3(event.cost_usd);
-    if (eventCost !== void 0) {
-      costSum += eventCost;
-      hasCost = true;
-    }
-  }
-  if (!foundUsage && !hasCost) return void 0;
-  return {
-    inputTokens,
-    outputTokens,
-    cacheReadInputTokens,
-    cacheCreationInputTokens: 0,
-    ...hasReasoning ? { reasoningTokens } : {},
-    totalTokens: inputTokens + cacheReadInputTokens + outputTokens,
-    ...hasCost ? { reportedCostUsd: costSum } : {}
-  };
-};
-var extractCodexEvidence = (events) => {
-  const threadStart = events.find((e) => e.type === "thread.started");
-  const sessionId = asString3(threadStart?.thread_id);
-  const clientVersion = asString3(threadStart?.cli_version) ?? asString3(threadStart?.codex_version);
-  const answeredBy = [];
-  const usageFor = [];
-  let turns = 0;
-  for (const event of events) {
-    if (event.type === "item.completed" && isRecord(event.item) && event.item.type === "agent_message") {
-      const model = asString3(event.item.model) ?? asString3(event.model);
-      if (model !== void 0 && model !== "") answeredBy.push(model);
-    } else if (event.type === "turn.completed") {
-      turns += 1;
-      const model = asString3(event.model) ?? (isRecord(event.response) ? asString3(event.response.model) : void 0);
-      if (model !== void 0 && model !== "") {
-        answeredBy.push(model);
-        usageFor.push(model);
-      }
-      const usageMap = isRecord(event.modelUsage) ? event.modelUsage : isRecord(event.model_usage) ? event.model_usage : void 0;
-      if (usageMap !== void 0) {
-        for (const key of Object.keys(usageMap)) usageFor.push(key);
-      }
-    } else if (event.type === "response.completed" && isRecord(event.response)) {
-      const model = asString3(event.response.model);
-      if (model !== void 0 && model !== "") {
-        answeredBy.push(model);
-        usageFor.push(model);
-      }
-    }
-  }
-  return {
-    ...clientVersion !== void 0 ? { clientVersion } : {},
-    ...sessionId !== void 0 ? { sessionId } : {},
-    answeredBy: unique4(answeredBy),
-    usageFor: unique4(usageFor),
-    ...turns > 0 ? { turns } : {}
-  };
-};
-var mapCodexStreamLine = (line) => {
-  const parsed = codex("placeholder", { captureSessions: false }).parseStreamLine(line);
-  const out = [];
-  for (const event of parsed) {
-    if (event.type === "text") out.push({ type: "text", text: event.text });
-    else if (event.type === "result") out.push({ type: "result", result: event.result });
-    else if (event.type === "error") out.push({ type: "error", message: event.message });
-    else if (event.type === "session_id") out.push({ type: "session_id", sessionId: event.sessionId });
-    else if (event.type === "tool_call") out.push({ type: "tool_call", name: event.name, args: event.args });
-  }
-  return out;
-};
-var codexAdapter = {
-  id: "codex",
-  prepareCommand(invocation) {
-    const invalid = validateHarnessInvocation("codex", invocation);
-    if (invalid !== void 0) return invalid;
-    const { command, stdin: stdin4 } = buildCodexCommand(invocation);
-    return {
-      ok: true,
-      prepared: {
-        harness: "codex",
-        command,
-        stdin: stdin4,
-        env: { ...invocation.env },
-        captureSessions: false,
-        limitReport: buildLimitReport("codex", invocation.limits, invocation.registry)
-      }
-    };
-  },
-  parseStreamLine(line) {
-    return mapCodexStreamLine(line);
-  },
-  parseOutput(raw, invocation) {
-    const limitReport = buildLimitReport("codex", invocation.limits, invocation.registry);
-    const events = parseJsonObjectLines(raw.lines);
-    const evidence = extractCodexEvidence(events);
-    const usage = extractCodexUsage(events);
-    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
-    const usagePart = usage !== void 0 ? { usage } : {};
-    if (raw.timedOut) {
-      return {
-        ok: false,
-        harness: "codex",
-        errorCode: "timeout",
-        detail: raw.error ?? `codex exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const failure = events.find((e) => e.type === "turn.failed" || e.type === "error");
-    if (failure !== void 0) {
-      const { message, code } = extractCodexErrorDetails(failure);
-      return {
-        ok: false,
-        harness: "codex",
-        errorCode: classifyHarnessErrorText(message, code),
-        detail: message,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const completed = events.some((e) => e.type === "turn.completed");
-    const lastMessage = events.findLast(
-      (e) => e.type === "item.completed" && isRecord(e.item) && e.item.type === "agent_message"
-    );
-    const text2 = lastMessage !== void 0 && isRecord(lastMessage.item) ? asString3(lastMessage.item.text) : void 0;
-    if (completed && text2 !== void 0) {
-      if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-        return {
-          ok: false,
-          harness: "codex",
-          errorCode: "provider-error",
-          detail: `codex reported an answer but exited with code ${raw.exitCode}`,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      if (invocation.verifyAnsweringModel !== false) {
-        const modelCheck = verifyAnsweringModel(
-          invocation.modelId,
-          evidence,
-          invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
-        );
-        if (!modelCheck.ok) {
-          return {
-            ok: false,
-            harness: "codex",
-            errorCode: modelCheck.errorCode,
-            detail: modelCheck.detail,
-            evidence,
-            ...usagePart,
-            limitReport,
-            ...durationPart
-          };
-        }
-      }
-      const structured = resolveStructuredOutput(text2, void 0, invocation.outputSchema !== void 0);
-      if (!structured.ok) {
-        return {
-          ok: false,
-          harness: "codex",
-          errorCode: "malformed-result",
-          detail: structured.detail,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      return {
-        ok: true,
-        harness: "codex",
-        output: text2,
-        ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
-    if (fallbackText !== "") {
-      return {
-        ok: false,
-        harness: "codex",
-        errorCode: classifyHarnessErrorText(fallbackText),
-        detail: fallbackText,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-      return {
-        ok: false,
-        harness: "codex",
-        errorCode: "provider-error",
-        detail: `codex exited with code ${raw.exitCode} and produced no completed turn`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    return {
-      ok: false,
-      harness: "codex",
-      errorCode: "malformed-result",
-      detail: "no completed codex agent_message could be parsed from output",
-      evidence,
-      ...usagePart,
-      limitReport,
-      ...durationPart
-    };
-  }
-};
-
-// src/adapters/opencode.ts
-var OPENROUTER_PREFIX = "openrouter/";
-var OPENCODE_CONFIG_CONTENT_ENV = "OPENCODE_CONFIG_CONTENT";
-var OPENCODE_DISABLE_AUTOUPDATE_ENV = "OPENCODE_DISABLE_AUTOUPDATE";
-var READ_ONLY_PERMISSIONS = {
-  "*": "deny",
-  read: "allow",
-  glob: "allow",
-  grep: "allow",
-  list: "allow",
-  lsp: "allow",
-  edit: "deny",
-  write: "deny",
-  bash: "deny",
-  task: "deny",
-  external_directory: "deny",
-  todowrite: "deny",
-  question: "deny",
-  webfetch: "deny",
-  websearch: "deny"
-};
-var WORK_PERMISSIONS = {
-  "*": "allow"
-};
-var PROBE_PERMISSIONS = {
-  "*": "deny"
-};
-var OPENCODE_TOOL_ARG_FIELDS2 = {
-  bash: "command",
-  webfetch: "url",
-  task: "description"
-};
-var OPENROUTER_UNAVAILABLE_PATTERN = /no endpoints found|zero data retention|not a valid model|providermodelnotfound|modelnotfound/i;
-var asString4 = (value2) => typeof value2 === "string" ? value2 : void 0;
-var asNonEmptyString = (value2) => typeof value2 === "string" && value2.trim() !== "" ? value2.trim() : void 0;
-var asFiniteNumber4 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
-var unique5 = (values) => [...new Set(values)];
-var sumUsd = (value2) => Number(value2.toPrecision(12));
-var stripOpenRouterPrefix2 = (modelId) => {
-  const trimmed2 = modelId.trim();
-  if (trimmed2.toLowerCase().startsWith(OPENROUTER_PREFIX)) {
-    return trimmed2.slice(OPENROUTER_PREFIX.length);
-  }
-  return trimmed2;
-};
-var normaliseOpenRouterModelId = (modelId) => {
-  const stripped = stripOpenRouterPrefix2(modelId);
-  return stripped === "" ? "" : `${OPENROUTER_PREFIX}${stripped}`;
-};
-var permissionsForMode = (mode) => {
-  if (mode === "implement" || mode === "fix") return WORK_PERMISSIONS;
-  if (mode === "probe") return PROBE_PERMISSIONS;
-  return READ_ONLY_PERMISSIONS;
-};
-var buildOpenCodeRuntimeConfig = (models, mode) => {
-  const declared = {};
-  for (const model of models) {
-    const key = stripOpenRouterPrefix2(model);
-    if (key !== "") {
-      declared[key] = {};
-    }
-  }
-  return {
-    autoupdate: false,
-    permission: permissionsForMode(mode),
-    provider: {
-      openrouter: {
-        models: declared
-      }
-    }
-  };
-};
-var buildOpenCodeCommand = (invocation) => {
-  const cliModel = normaliseOpenRouterModelId(invocation.modelId);
-  const agent = invocation.mode === "implement" || invocation.mode === "fix" ? "build" : "plan";
-  const args2 = [
-    "opencode",
-    "run",
-    "--format",
-    "json",
-    "--model",
-    shellQuote3(cliModel),
-    ...invocation.effort !== void 0 ? ["--variant", invocation.effort] : [],
-    "--agent",
-    agent
-  ];
-  return args2.join(" ");
-};
-var parseNestedResponseBody = (rawBody) => {
-  if (rawBody === void 0) return {};
-  const trimmed2 = rawBody.trim();
-  if (!trimmed2.startsWith("{")) return {};
-  try {
-    const parsed = JSON.parse(trimmed2);
-    if (!isRecord(parsed)) return {};
-    const errObj = isRecord(parsed.error) ? parsed.error : parsed;
-    const message = asNonEmptyString(errObj.message);
-    const rawCode = errObj.code;
-    const code = typeof rawCode === "string" ? rawCode : typeof rawCode === "number" ? String(rawCode) : asNonEmptyString(errObj.type);
-    const statusCode = asFiniteNumber4(errObj.status) ?? asFiniteNumber4(rawCode);
-    return {
-      ...message !== void 0 ? { message } : {},
-      ...code !== void 0 ? { code } : {},
-      ...statusCode !== void 0 ? { statusCode } : {}
-    };
-  } catch {
-    return {};
-  }
-};
-var extractOpenCodeError = (event) => {
-  const rawErr = event.error;
-  if (typeof rawErr === "string" && rawErr.trim() !== "") {
-    return { message: rawErr.trim() };
-  }
-  const errObj = isRecord(rawErr) ? rawErr : void 0;
-  const dataObj = errObj !== void 0 && isRecord(errObj.data) ? errObj.data : void 0;
-  const bodyDetails = parseNestedResponseBody(asString4(dataObj?.responseBody) ?? asString4(errObj?.responseBody));
-  const name = asNonEmptyString(errObj?.name);
-  const primaryMessage = asNonEmptyString(dataObj?.message) ?? asNonEmptyString(errObj?.message) ?? asNonEmptyString(event.message);
-  const bodyMessage = bodyDetails.message;
-  let message;
-  if (primaryMessage !== void 0 && bodyMessage !== void 0 && !primaryMessage.includes(bodyMessage)) {
-    message = `${primaryMessage}: ${bodyMessage}`;
-  } else {
-    message = primaryMessage ?? bodyMessage ?? name ?? "opencode error";
-  }
-  const rawCode = asNonEmptyString(dataObj?.code) ?? asNonEmptyString(dataObj?.type) ?? asNonEmptyString(errObj?.code) ?? asNonEmptyString(errObj?.type) ?? asNonEmptyString(event.code) ?? bodyDetails.code;
-  const statusCode = asFiniteNumber4(dataObj?.statusCode) ?? asFiniteNumber4(dataObj?.status) ?? asFiniteNumber4(errObj?.statusCode) ?? asFiniteNumber4(event.statusCode) ?? bodyDetails.statusCode;
-  return {
-    message,
-    ...name !== void 0 ? { name } : {},
-    ...rawCode !== void 0 ? { code: rawCode } : {},
-    ...statusCode !== void 0 ? { statusCode } : {}
-  };
-};
-var classifyOpenCodeError = (details) => {
-  const normalizedName = details.name?.toLowerCase();
-  if (normalizedName === "providerautherror") return "missing-access";
-  if (normalizedName === "modelnotfounderror" || normalizedName === "providermodelnotfounderror") {
-    return "model-unavailable";
-  }
-  if (details.statusCode === 401 || details.statusCode === 403) return "missing-access";
-  if (details.statusCode === 404) return "model-unavailable";
-  if (details.statusCode === 408 || details.statusCode === 504) return "timeout";
-  if (OPENROUTER_UNAVAILABLE_PATTERN.test(details.message)) return "model-unavailable";
-  return classifyHarnessErrorText(details.message, details.code);
-};
-var combineProviderAndModel = (providerId, modelId) => {
-  if (modelId === void 0) return void 0;
-  if (providerId === void 0) return modelId;
-  const prefix = `${providerId.toLowerCase()}/`;
-  return modelId.toLowerCase().startsWith(prefix) ? modelId : `${providerId}/${modelId}`;
-};
-var extractModelFromRecord = (record) => {
-  const direct = asNonEmptyString(record.model);
-  if (direct !== void 0) return direct;
-  const modelId = asNonEmptyString(record.modelID) ?? asNonEmptyString(record.model_id);
-  const providerId = asNonEmptyString(record.providerID) ?? asNonEmptyString(record.provider_id);
-  const combined = combineProviderAndModel(providerId, modelId);
-  if (combined !== void 0) return combined;
-  if (isRecord(record.metadata)) {
-    const openrouterMeta = isRecord(record.metadata.openrouter) ? record.metadata.openrouter : void 0;
-    const metaModel = asNonEmptyString(openrouterMeta?.model) ?? asNonEmptyString(record.metadata.model);
-    if (metaModel !== void 0) return metaModel;
-  }
-  return void 0;
-};
-var extractEventAnsweringModel = (event) => {
-  if (isRecord(event.part)) {
-    const partModel = extractModelFromRecord(event.part);
-    if (partModel !== void 0) return partModel;
-  }
-  if (isRecord(event.message)) {
-    const msgModel = extractModelFromRecord(event.message);
-    if (msgModel !== void 0) return msgModel;
-  }
-  if (isRecord(event.info)) {
-    const infoModel = extractModelFromRecord(event.info);
-    if (infoModel !== void 0) return infoModel;
-  }
-  return extractModelFromRecord(event);
-};
-var extractOpenCodeUsage = (events) => {
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let cacheReadInputTokens = 0;
-  let cacheCreationInputTokens = 0;
-  let reasoningTokens = 0;
-  let hasReasoning = false;
-  let costSum = 0;
-  let hasCost = false;
-  let foundTokens = false;
-  const perModel = /* @__PURE__ */ new Map();
-  for (const event of events) {
-    if (event.type !== "step_finish") continue;
-    const part = isRecord(event.part) ? event.part : void 0;
-    const tokensSource = part !== void 0 && isRecord(part.tokens) ? part.tokens : isRecord(event.tokens) ? event.tokens : void 0;
-    const cost = asFiniteNumber4(part?.cost) ?? asFiniteNumber4(event.cost) ?? asFiniteNumber4(part?.cost_usd) ?? asFiniteNumber4(event.cost_usd) ?? asFiniteNumber4(event.total_cost_usd);
-    let stepInput = 0;
-    let stepOutput = 0;
-    let stepCacheRead = 0;
-    let stepCacheCreation = 0;
-    let stepReasoning;
-    let stepHasTokens = false;
-    if (tokensSource !== void 0) {
-      const rawInput = asFiniteNumber4(tokensSource.input) ?? asFiniteNumber4(tokensSource.input_tokens) ?? asFiniteNumber4(tokensSource.inputTokens);
-      const rawOutput = asFiniteNumber4(tokensSource.output) ?? asFiniteNumber4(tokensSource.output_tokens) ?? asFiniteNumber4(tokensSource.outputTokens);
-      const cacheObj = isRecord(tokensSource.cache) ? tokensSource.cache : void 0;
-      const rawCacheRead = asFiniteNumber4(cacheObj?.read) ?? asFiniteNumber4(tokensSource.cache_read) ?? asFiniteNumber4(tokensSource.cacheRead) ?? asFiniteNumber4(tokensSource.cache_read_input_tokens);
-      const rawCacheCreation = asFiniteNumber4(cacheObj?.write) ?? asFiniteNumber4(tokensSource.cache_write) ?? asFiniteNumber4(tokensSource.cacheWrite) ?? asFiniteNumber4(tokensSource.cache_creation_input_tokens);
-      const rawReasoning = asFiniteNumber4(tokensSource.reasoning) ?? asFiniteNumber4(tokensSource.reasoning_tokens) ?? asFiniteNumber4(tokensSource.reasoningTokens);
-      if (rawInput !== void 0 || rawOutput !== void 0 || rawCacheRead !== void 0 || rawCacheCreation !== void 0 || rawReasoning !== void 0) {
-        stepHasTokens = true;
-        foundTokens = true;
-        stepInput = rawInput ?? 0;
-        stepOutput = rawOutput ?? 0;
-        stepCacheRead = rawCacheRead ?? 0;
-        stepCacheCreation = rawCacheCreation ?? 0;
-        stepReasoning = rawReasoning;
-        inputTokens += stepInput;
-        outputTokens += stepOutput;
-        cacheReadInputTokens += stepCacheRead;
-        cacheCreationInputTokens += stepCacheCreation;
-        if (stepReasoning !== void 0) {
-          reasoningTokens += stepReasoning;
-          hasReasoning = true;
-        }
-      }
-    }
-    if (cost !== void 0) {
-      costSum += cost;
-      hasCost = true;
-    }
-    const modelId = extractEventAnsweringModel(event);
-    if (modelId !== void 0 && (stepHasTokens || cost !== void 0)) {
-      let bucket = perModel.get(modelId);
-      if (bucket === void 0) {
-        bucket = {
-          inputTokens: 0,
-          outputTokens: 0,
-          cacheReadInputTokens: 0,
-          cacheCreationInputTokens: 0,
-          reasoningTokens: 0,
-          hasReasoning: false,
-          reportedCostUsd: 0,
-          hasCost: false
-        };
-        perModel.set(modelId, bucket);
-      }
-      bucket.inputTokens += stepInput;
-      bucket.outputTokens += stepOutput;
-      bucket.cacheReadInputTokens += stepCacheRead;
-      bucket.cacheCreationInputTokens += stepCacheCreation;
-      if (stepReasoning !== void 0) {
-        bucket.reasoningTokens += stepReasoning;
-        bucket.hasReasoning = true;
-      }
-      if (cost !== void 0) {
-        bucket.reportedCostUsd += cost;
-        bucket.hasCost = true;
-      }
-    }
-  }
-  if (!foundTokens && !hasCost) return void 0;
-  const byModel = [];
-  for (const [modelId, totals] of perModel.entries()) {
-    const modelTotal = totals.inputTokens + totals.outputTokens + totals.cacheReadInputTokens + totals.cacheCreationInputTokens + (totals.hasReasoning ? totals.reasoningTokens : 0);
-    byModel.push({
-      modelId,
-      inputTokens: totals.inputTokens,
-      outputTokens: totals.outputTokens,
-      cacheReadInputTokens: totals.cacheReadInputTokens,
-      cacheCreationInputTokens: totals.cacheCreationInputTokens,
-      ...totals.hasReasoning ? { reasoningTokens: totals.reasoningTokens } : {},
-      totalTokens: modelTotal,
-      ...totals.hasCost ? { reportedCostUsd: sumUsd(totals.reportedCostUsd) } : {}
-    });
-  }
-  const totalTokens = inputTokens + outputTokens + cacheReadInputTokens + cacheCreationInputTokens + (hasReasoning ? reasoningTokens : 0);
-  return {
-    inputTokens,
-    outputTokens,
-    cacheReadInputTokens,
-    cacheCreationInputTokens,
-    ...hasReasoning ? { reasoningTokens } : {},
-    totalTokens,
-    ...hasCost ? { reportedCostUsd: sumUsd(costSum) } : {},
-    ...byModel.length > 0 ? { byModel } : {}
-  };
-};
-var extractOpenCodeEvidence = (events) => {
-  let clientVersion;
-  let sessionId;
-  const answeredBy = [];
-  const usageFor = [];
-  let turns = 0;
-  for (const event of events) {
-    clientVersion ??= asNonEmptyString(event.version) ?? asNonEmptyString(event.cli_version);
-    const part = isRecord(event.part) ? event.part : void 0;
-    sessionId ??= asNonEmptyString(event.sessionID) ?? asNonEmptyString(event.session_id) ?? asNonEmptyString(part?.sessionID);
-    if (event.type === "step_start") {
-      continue;
-    }
-    if (event.type === "step_finish") {
-      turns += 1;
-      const model = extractEventAnsweringModel(event);
-      if (model !== void 0) {
-        answeredBy.push(model);
-        usageFor.push(model);
-      }
-      continue;
-    }
-    if (event.type === "text" || event.type === "assistant" || event.type === "message" && event.role === "assistant") {
-      const model = extractEventAnsweringModel(event);
-      if (model !== void 0) {
-        answeredBy.push(model);
-      }
-    }
-  }
-  return {
-    ...clientVersion !== void 0 ? { clientVersion } : {},
-    ...sessionId !== void 0 ? { sessionId } : {},
-    answeredBy: unique5(answeredBy),
-    usageFor: unique5(usageFor),
-    ...turns > 0 ? { turns } : {}
-  };
-};
-var extractFinalStepText = (events) => {
-  let currentStepChunks = [];
-  let lastNonEmptyText;
-  for (const event of events) {
-    if (event.type === "step_start") {
-      currentStepChunks = [];
-      continue;
-    }
-    if (event.type === "text") {
-      const part = isRecord(event.part) ? event.part : void 0;
-      const text2 = part !== void 0 ? asString4(part.text) : asString4(event.text);
-      if (text2 !== void 0) {
-        currentStepChunks.push(text2);
-        const joined = currentStepChunks.join("");
-        if (joined !== "") {
-          lastNonEmptyText = joined;
-        }
-      }
-    }
-  }
-  return lastNonEmptyText;
-};
-var parseOpenCodeStreamLine2 = (line) => {
-  const trimmed2 = line.trim();
-  if (!trimmed2.startsWith("{")) return [];
-  let value2;
-  try {
-    value2 = JSON.parse(trimmed2);
-  } catch {
-    return [];
-  }
-  if (!isRecord(value2)) return [];
-  const part = isRecord(value2.part) ? value2.part : void 0;
-  if (value2.type === "step_start") {
-    const sessionId = asNonEmptyString(value2.sessionID) ?? asNonEmptyString(value2.session_id) ?? asNonEmptyString(part?.sessionID);
-    return sessionId !== void 0 ? [{ type: "session_id", sessionId }] : [];
-  }
-  if (value2.type === "text" && part?.type === "text" && typeof part.text === "string") {
-    return [
-      { type: "text", text: part.text },
-      { type: "result", result: part.text }
-    ];
-  }
-  if (value2.type === "tool_use" && part?.type === "tool") {
-    const toolName = asNonEmptyString(part.tool);
-    if (toolName === void 0) return [];
-    const state = isRecord(part.state) ? part.state : void 0;
-    if (state?.status !== "completed" || state.input === void 0) return [];
-    const argField = OPENCODE_TOOL_ARG_FIELDS2[toolName];
-    const inputObj = isRecord(state.input) ? state.input : void 0;
-    const argValue = argField !== void 0 && inputObj !== void 0 ? inputObj[argField] : void 0;
-    const args2 = typeof argValue === "string" ? argValue : JSON.stringify(state.input);
-    return [{ type: "tool_call", name: toolName, args: args2 }];
-  }
-  if (value2.type === "error") {
-    const details = extractOpenCodeError(value2);
-    return [{ type: "error", message: details.message }];
-  }
-  return [];
-};
-var opencodeAdapter = {
-  id: "opencode",
-  prepareCommand(invocation) {
-    const invalid = validateHarnessInvocation("opencode", invocation);
-    if (invalid !== void 0) return invalid;
-    const strippedModel = stripOpenRouterPrefix2(invocation.modelId);
-    if (strippedModel === "") {
-      return {
-        ok: false,
-        errorCode: "model-unavailable",
-        detail: `invalid OpenRouter model ID "${invocation.modelId}"`
-      };
-    }
-    const runtimeConfig = buildOpenCodeRuntimeConfig([invocation.modelId], invocation.mode);
-    return {
-      ok: true,
-      prepared: {
-        harness: "opencode",
-        command: buildOpenCodeCommand(invocation),
-        stdin: invocation.prompt,
-        env: {
-          ...invocation.env,
-          [OPENCODE_CONFIG_CONTENT_ENV]: JSON.stringify(runtimeConfig),
-          [OPENCODE_DISABLE_AUTOUPDATE_ENV]: "1"
-        },
-        captureSessions: false,
-        limitReport: buildLimitReport("opencode", invocation.limits, invocation.registry)
-      }
-    };
-  },
-  parseStreamLine(line) {
-    return parseOpenCodeStreamLine2(line);
-  },
-  parseOutput(raw, invocation) {
-    const limitReport = buildLimitReport("opencode", invocation.limits, invocation.registry);
-    const events = parseJsonObjectLines(raw.lines);
-    const evidence = extractOpenCodeEvidence(events);
-    const usage = extractOpenCodeUsage(events);
-    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
-    const usagePart = usage !== void 0 ? { usage } : {};
-    if (raw.timedOut) {
-      return {
-        ok: false,
-        harness: "opencode",
-        errorCode: "timeout",
-        detail: raw.error ?? `opencode exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const errorEvent = events.find((e) => e.type === "error");
-    if (errorEvent !== void 0) {
-      const details = extractOpenCodeError(errorEvent);
-      return {
-        ok: false,
-        harness: "opencode",
-        errorCode: classifyOpenCodeError(details),
-        detail: details.message,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const lastStepFinish = events.findLast((e) => e.type === "step_finish");
-    if (lastStepFinish !== void 0) {
-      const part = isRecord(lastStepFinish.part) ? lastStepFinish.part : void 0;
-      const reason = asNonEmptyString(part?.reason)?.toLowerCase();
-      if (reason === "error") {
-        const errorRecord = part !== void 0 && part.error !== void 0 ? part : lastStepFinish.error !== void 0 ? lastStepFinish : { error: "opencode step finished with error" };
-        const details = extractOpenCodeError(errorRecord);
-        return {
-          ok: false,
-          harness: "opencode",
-          errorCode: classifyOpenCodeError(details),
-          detail: details.message,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      const text2 = extractFinalStepText(events);
-      if (text2 !== void 0) {
-        if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-          return {
-            ok: false,
-            harness: "opencode",
-            errorCode: "provider-error",
-            detail: `opencode reported an answer but exited with code ${raw.exitCode}`,
-            evidence,
-            ...usagePart,
-            limitReport,
-            ...durationPart
-          };
-        }
-        if (invocation.verifyAnsweringModel !== false) {
-          const modelCheck = verifyAnsweringModel(
-            invocation.modelId,
-            evidence,
-            invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
-          );
-          if (!modelCheck.ok) {
-            return {
-              ok: false,
-              harness: "opencode",
-              errorCode: modelCheck.errorCode,
-              detail: modelCheck.detail,
-              evidence,
-              ...usagePart,
-              limitReport,
-              ...durationPart
-            };
-          }
-        }
-        const structured = resolveStructuredOutput(text2, void 0, invocation.outputSchema !== void 0);
-        if (!structured.ok) {
-          return {
-            ok: false,
-            harness: "opencode",
-            errorCode: "malformed-result",
-            detail: structured.detail,
-            evidence,
-            ...usagePart,
-            limitReport,
-            ...durationPart
-          };
-        }
-        return {
-          ok: true,
-          harness: "opencode",
-          output: text2,
-          ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-    }
-    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
-    if (fallbackText !== "") {
-      return {
-        ok: false,
-        harness: "opencode",
-        errorCode: classifyOpenCodeError({ message: fallbackText }),
-        detail: fallbackText,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-      return {
-        ok: false,
-        harness: "opencode",
-        errorCode: "provider-error",
-        detail: `opencode exited with code ${raw.exitCode} and produced no completed step`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    return {
-      ok: false,
-      harness: "opencode",
-      errorCode: "malformed-result",
-      detail: "no completed opencode step_finish with text output could be parsed",
-      evidence,
-      ...usagePart,
-      limitReport,
-      ...durationPart
-    };
-  }
-};
-
-// src/adapters/harness-adapters.ts
-var BUILTIN_HARNESS_ADAPTERS = {
-  "claude-code": claudeCodeAdapter,
-  codex: codexAdapter,
-  antigravity: antigravityAdapter,
-  opencode: opencodeAdapter
-};
-
 // src/adapters/usage-recorder.ts
 var assignmentFor = (config2, request2) => {
   if (request2.assignment !== void 0) return request2.assignment;
@@ -90400,21 +90190,10 @@ var describeProgress = (event) => {
 // src/adapters/agent-container.ts
 import { randomBytes as randomBytes6 } from "node:crypto";
 var hostContainerUser = (platform = process.platform, uid = process.getuid?.(), gid = process.getgid?.()) => platform === "linux" && uid !== void 0 && gid !== void 0 && uid !== 0 ? `${String(uid)}:${String(gid)}` : void 0;
-var HARNESS_MODE = {
+var HARNESS_MODE2 = {
   probe: "probe",
   work: "implement",
   review: "review"
-};
-var inferCredentialMode = (harness, env, explicitMode, registry = getDefaultRegistry()) => {
-  if (explicitMode !== void 0) return explicitMode;
-  const def = registry.harnesses[harness];
-  for (const mode of def.supportedCredentialModes) {
-    const slot = def.credentials[mode];
-    if (slot !== void 0 && (env[slot.containerEnvVar] ?? "").trim() !== "") {
-      return mode;
-    }
-  }
-  return def.defaultCredentialMode;
 };
 var commandFor = ({ agent, prompt, spec }) => {
   if (agent.kind === "command") {
@@ -90422,14 +90201,10 @@ var commandFor = ({ agent, prompt, spec }) => {
   }
   const policy = spec.credentialPolicy;
   const mergedInputEnv = { ...spec.env, ...agent.env };
-  const credentialMode = inferCredentialMode(
-    agent.harness,
-    mergedInputEnv,
-    policy.kind === "harness" ? policy.credentialMode : void 0
-  );
+  const credentialMode = (policy.kind === "harness" ? policy.credentialMode : void 0) ?? credentialModeFromEnv(getDefaultRegistry(), agent.harness, mergedInputEnv);
   const prepared = BUILTIN_HARNESS_ADAPTERS[agent.harness].prepareCommand({
     harness: agent.harness,
-    mode: HARNESS_MODE[agent.mode],
+    mode: HARNESS_MODE2[agent.mode],
     modelId: agent.modelId,
     prompt,
     credentialMode,

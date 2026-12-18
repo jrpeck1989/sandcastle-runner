@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   createSandcastleSandboxRunner,
+  toSandcastleAgentProvider,
   toSandcastleProviderOptions,
   type SandcastleSandboxDeps,
 } from "../src/adapters/sandcastle-sandbox.ts";
@@ -265,5 +266,74 @@ describe("Sandcastle Docker/Podman sandbox runner adapter", () => {
     expect(result.outcome).toBe("setup-failed");
     expect(result.error).toContain("MY_CUSTOM_PROVIDER_VAR");
     expect(createSandbox).not.toHaveBeenCalled();
+  });
+  it("delegates toSandcastleAgentProvider to BUILTIN_HARNESS_ADAPTERS across antigravity, codex, claude-code, and opencode (STD-13/SPEC-5)", () => {
+    const limits = { timeoutMs: 30_000, maxTurns: 2, maxBudgetUsd: 1 };
+
+    // Antigravity probe: --mode plan + NDJSON stdin
+    const agyProbe = toSandcastleAgentProvider({
+      kind: "harness",
+      harness: "antigravity",
+      modelId: "gemini-4-neon",
+      mode: "probe",
+      limits,
+      env: { GEMINI_API_KEY: "dummy-gemini-key" },
+    });
+    const agyProbeCmd = agyProbe.buildPrintCommand({ prompt: "Reply READY", dangerouslySkipPermissions: false });
+    expect(agyProbeCmd.command).toContain("--mode plan");
+    expect(JSON.parse(agyProbeCmd.stdin?.trim() ?? "")).toMatchObject({
+      type: "user",
+      message: { role: "user", content: "Reply READY" },
+    });
+
+    // Antigravity work: --dangerously-skip-permissions
+    const agyWork = toSandcastleAgentProvider({
+      kind: "harness",
+      harness: "antigravity",
+      modelId: "gemini-4-neon",
+      mode: "work",
+      limits,
+      env: { GEMINI_API_KEY: "dummy-gemini-key" },
+    });
+    const agyWorkCmd = agyWork.buildPrintCommand({ prompt: "Implement", dangerouslySkipPermissions: false });
+    expect(agyWorkCmd.command).toContain("--dangerously-skip-permissions");
+
+    // Codex review: read-only sandbox + never approval policy
+    const codexReview = toSandcastleAgentProvider({
+      kind: "harness",
+      harness: "codex",
+      modelId: "gpt-5.4-codex",
+      mode: "review",
+      limits,
+      env: { CODEX_API_KEY: "dummy-codex-key" },
+    });
+    const codexReviewCmd = codexReview.buildPrintCommand({ prompt: "Review", dangerouslySkipPermissions: false });
+    expect(codexReviewCmd.command).toContain("-s read-only");
+    expect(codexReviewCmd.command).toContain('approval_policy="never"');
+
+    // Claude Code with jsonSchema
+    const claudeReview = toSandcastleAgentProvider({
+      kind: "harness",
+      harness: "claude-code",
+      modelId: "claude-opus-5-5",
+      mode: "review",
+      limits,
+      jsonSchema: { type: "object", properties: { approved: { type: "boolean" } } },
+      env: { ANTHROPIC_API_KEY: "dummy-anthropic-key" },
+    });
+    const claudeReviewCmd = claudeReview.buildPrintCommand({ prompt: "Review", dangerouslySkipPermissions: false });
+    expect(claudeReviewCmd.command).toContain("--json-schema");
+
+    // OpenCode: OPENCODE_CONFIG_CONTENT + OPENCODE_DISABLE_AUTOUPDATE in env
+    const opencodeReview = toSandcastleAgentProvider({
+      kind: "harness",
+      harness: "opencode",
+      modelId: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+      mode: "review",
+      limits,
+      env: { OPENROUTER_API_KEY: "dummy-openrouter-key" },
+    });
+    expect(opencodeReview.env.OPENCODE_DISABLE_AUTOUPDATE).toBe("1");
+    expect(opencodeReview.env.OPENCODE_CONFIG_CONTENT).toBeDefined();
   });
 });

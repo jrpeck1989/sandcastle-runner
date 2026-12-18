@@ -14,12 +14,7 @@ import type { TeardownReport } from "../core/bounded-sandbox.ts";
 import { containerCliEnvironment } from "../core/check-container.ts";
 import type { ContainerRuntime } from "../core/config-schema.ts";
 import { checkContainerEnv, checkSecretFreeEnv } from "../core/credential-guard.ts";
-import {
-  getDefaultRegistry,
-  type CredentialMode,
-  type HarnessId,
-  type HarnessRegistry,
-} from "../core/harness-registry.ts";
+import { credentialModeFromEnv, getDefaultRegistry } from "../core/harness-registry.ts";
 import type { HarnessInvocationMode } from "../core/harness-runner.ts";
 import type {
   SandboxAgentMode,
@@ -65,34 +60,15 @@ type AgentCommand =
     }
   | { readonly ok: false; readonly detail: string };
 
-const inferCredentialMode = (
-  harness: HarnessId,
-  env: Readonly<Record<string, string>>,
-  explicitMode?: CredentialMode,
-  registry: HarnessRegistry = getDefaultRegistry(),
-): CredentialMode => {
-  if (explicitMode !== undefined) return explicitMode;
-  const def = registry.harnesses[harness];
-  for (const mode of def.supportedCredentialModes) {
-    const slot = def.credentials[mode];
-    if (slot !== undefined && (env[slot.containerEnvVar] ?? "").trim() !== "") {
-      return mode;
-    }
-  }
-  return def.defaultCredentialMode;
-};
-
 const commandFor = ({ agent, prompt, spec }: SandboxExecRequest): AgentCommand => {
   if (agent.kind === "command") {
     return { ok: true, command: agent.command, stdin: agent.stdin ?? prompt, env: agent.env };
   }
   const policy = spec.credentialPolicy;
   const mergedInputEnv = { ...spec.env, ...agent.env };
-  const credentialMode = inferCredentialMode(
-    agent.harness,
-    mergedInputEnv,
-    policy.kind === "harness" ? policy.credentialMode : undefined,
-  );
+  const credentialMode =
+    (policy.kind === "harness" ? policy.credentialMode : undefined) ??
+    credentialModeFromEnv(getDefaultRegistry(), agent.harness, mergedInputEnv);
   const prepared = BUILTIN_HARNESS_ADAPTERS[agent.harness].prepareCommand({
     harness: agent.harness,
     mode: HARNESS_MODE[agent.mode],

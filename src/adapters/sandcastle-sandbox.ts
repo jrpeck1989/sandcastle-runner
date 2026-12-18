@@ -12,16 +12,12 @@
  * - `idleTimeoutSeconds` positioned past `taskMs` so `withDeadline` cuts off deterministically
  * - pre-launch validation of `.sandcastle/.env` and container/agent environment isolation
  */
-import type { HarnessRegistry } from "../core/harness-registry.ts";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
-  claudeCode,
-  codex,
   createSandbox,
-  opencode,
   type AgentProvider,
   type MountConfig,
   type Sandbox,
@@ -33,12 +29,15 @@ import { runBoundedSandbox } from "../core/bounded-sandbox.ts";
 import type { ContainerRuntime } from "../core/config-schema.ts";
 import { checkContainerEnv, checkSecretFreeEnv } from "../core/credential-guard.ts";
 import { checkSandboxEnvFile } from "../core/env-guard.ts";
+import { credentialModeFromEnv, getDefaultRegistry, type CredentialMode, type HarnessRegistry } from "../core/harness-registry.ts";
+import type { HarnessInvocationMode } from "../core/harness-runner.ts";
 import {
   sandboxRunTimeouts,
   wrapHookCommand,
   type SandboxContainerSpec,
 } from "../core/sandbox-policy.ts";
 import type {
+  SandboxAgentMode,
   SandboxAgentSpec,
   SandboxExecRequest,
   SandboxExecResult,
@@ -46,18 +45,15 @@ import type {
 } from "../core/sandbox-runner.ts";
 import { teardownLeftovers } from "../core/teardown.ts";
 import { forceRemoveContainer, inspectContainerExists } from "./container-runtime.ts";
+import { BUILTIN_HARNESS_ADAPTERS, toSandcastleAgentProvider as bridgeHarnessAdapter } from "./harness-adapters.ts";
 
 const execFileAsync = promisify(execFile);
 
-const CLAUDE_PROBE_ARGS = ["--tools", "", "--strict-mcp-config", "--no-session-persistence"] as const;
-
-const shellQuote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
-
-const stripOpenRouterPrefix = (modelId: string): string =>
-  modelId.toLowerCase().startsWith("openrouter/") ? modelId.slice("openrouter/".length) : modelId;
-
-const normaliseOpenRouterId = (modelId: string): string =>
-  modelId.toLowerCase().startsWith("openrouter/") ? modelId : `openrouter/${modelId}`;
+const HARNESS_MODE: Readonly<Record<SandboxAgentMode, HarnessInvocationMode>> = {
+  probe: "probe",
+  work: "implement",
+  review: "review",
+};
 
 const quietly = async (work: () => Promise<unknown>): Promise<void> => {
   try {
@@ -108,46 +104,15 @@ export const toSandcastleProviderOptions = (spec: SandboxContainerSpec): DockerO
   return dockerOptions;
 };
 
-const createAntigravityProvider = (
-  modelId: string,
-  options: {
-    readonly env: Readonly<Record<string, string>>;
-    readonly effort?: string;
-    readonly mode: "probe" | "work" | "review";
-    readonly timeoutSeconds: number;
-  },
+/**
+ * Translates a pure `SandboxAgentSpec` into a Sandcastle `AgentProvider`. Harness
+ * agents use the same hardened command builders (`BUILTIN_HARNESS_ADAPTERS`) as
+ * the direct container runner, so both paths get identical flags and env.
+ */
+export const toSandcastleAgentProvider = (
+  agent: SandboxAgentSpec,
+  options: { readonly registry?: HarnessRegistry; readonly credentialMode?: CredentialMode } = {},
 ): AgentProvider => {
-  const settings = JSON.stringify({ modelProvider: "gemini" });
-  const args = [
-    "agy",
-    "-p",
-    "--input-format",
-    "stream-json",
-    "--output-format",
-    "stream-json",
-    "--settings",
-    shellQuote(settings),
-    "--model",
-    shellQuote(modelId),
-    ...(options.effort !== undefined ? ["--effort", shellQuote(options.effort)] : []),
-    ...(options.mode === "probe" ? ["--disable-slash-commands"] : []),
-    ...(options.mode === "review" ? ["--mode", "plan"] : []),
-    ...(options.mode === "work" ? ["--mode", "auto"] : []),
-    "--print-timeout",
-    `${Math.max(1, Math.ceil(options.timeoutSeconds))}s`,
-  ];
-
-  return {
-    name: "antigravity",
-    env: { ...options.env },
-    captureSessions: false,
-    buildPrintCommand: ({ prompt }) => ({ command: args.join(" "), stdin: prompt }),
-    parseStreamLine: () => [],
-  };
-};
-
-/** Translates a pure `SandboxAgentSpec` into a Sandcastle `AgentProvider`. */
-export const toSandcastleAgentProvider = (agent: SandboxAgentSpec): AgentProvider => {
   if (agent.kind === "command") {
     return {
       name: agent.name,
@@ -161,48 +126,21 @@ export const toSandcastleAgentProvider = (agent: SandboxAgentSpec): AgentProvide
     };
   }
 
-  const shared = { env: { ...agent.env }, captureSessions: false } as const;
-
-  switch (agent.harness) {
-    case "claude-code":
-      return claudeCode(agent.modelId, {
-        ...shared,
-        ...(agent.effort !== undefined ? { effort: agent.effort } : {}),
-        maxTurns: agent.limits.maxTurns,
-        maxBudgetUsd: agent.limits.maxBudgetUsd,
-        ...(agent.mode === "review" ? { permissionMode: "plan" } : {}),
-        ...(agent.mode === "probe" ? { extraArgs: CLAUDE_PROBE_ARGS } : {}),
-      });
-    case "codex":
-      return codex(agent.modelId, {
-        ...shared,
-        ...(agent.effort !== undefined ? { effort: agent.effort } : {}),
-      });
-    case "opencode": {
-      const normalizedModel = normaliseOpenRouterId(agent.modelId);
-      const unprefixed = stripOpenRouterPrefix(normalizedModel);
-      const permission = agent.mode === "review" ? { "*": "deny", read: "allow", glob: "allow", grep: "allow" } : { "*": "allow" };
-      return opencode(normalizedModel, {
-        ...shared,
-        ...(agent.effort !== undefined ? { variant: agent.effort } : {}),
-        config: {
-          permission: permission as never,
-          provider: {
-            openrouter: {
-              models: { [unprefixed]: {} },
-            },
-          },
-        },
-      });
-    }
-    case "antigravity":
-      return createAntigravityProvider(agent.modelId, {
-        env: agent.env,
-        ...(agent.effort !== undefined ? { effort: agent.effort } : {}),
-        mode: agent.mode,
-        timeoutSeconds: agent.limits.timeoutMs / 1_000,
-      });
-  }
+  const registry = options.registry ?? getDefaultRegistry();
+  const bridged = bridgeHarnessAdapter(BUILTIN_HARNESS_ADAPTERS[agent.harness], {
+    harness: agent.harness,
+    mode: HARNESS_MODE[agent.mode],
+    modelId: agent.modelId,
+    prompt: "",
+    credentialMode: options.credentialMode ?? credentialModeFromEnv(registry, agent.harness, agent.env),
+    env: agent.env,
+    limits: agent.limits,
+    registry,
+    ...(agent.effort === undefined ? {} : { effort: agent.effort }),
+    ...(agent.jsonSchema === undefined ? {} : { outputSchema: agent.jsonSchema }),
+  });
+  if (!bridged.ok) throw new Error(`Failed to prepare the ${agent.harness} command: ${bridged.detail}`);
+  return bridged.provider;
 };
 
 export interface SandcastleHandleLike {
@@ -337,7 +275,12 @@ export const createSandcastleSandboxRunner = (
           execute: async (runSignal) => {
             const timeouts = sandboxRunTimeouts(request.limits);
             const runResult = await sandbox.run({
-              agent: toSandcastleAgentProvider(request.agent),
+              agent: toSandcastleAgentProvider(request.agent, {
+                ...(options.registry === undefined ? {} : { registry: options.registry }),
+                ...(request.spec.credentialPolicy.kind === "harness" && request.spec.credentialPolicy.credentialMode !== undefined
+                  ? { credentialMode: request.spec.credentialPolicy.credentialMode }
+                  : {}),
+              }),
               prompt: request.prompt,
               maxIterations: request.maxIterations ?? 1,
               ...(request.completionSignals !== undefined ? { completionSignal: [...request.completionSignals] } : {}),
