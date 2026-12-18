@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseRunnerConfig, type ResolvedRunnerConfig } from "../core/config-schema.ts";
 import { runTicket, type RunTicketResult } from "../core/delivery-engine.ts";
-import type { GitHost, Notifier } from "../core/engine-ports.ts";
+import { systemClock, type GitHost, type Notifier } from "../core/engine-ports.ts";
 import type { AgentRunRequest, AgentRunResult } from "../core/git-workspace-port.ts";
 import type { ExecutionLimits } from "../core/harness-registry.ts";
 import {
@@ -21,6 +21,7 @@ import {
 } from "../core/implement-scenarios.ts";
 import type { BaseRef } from "../core/issue-branch.ts";
 import type { QueuePolicy, TicketComment, TrackedTicket } from "../core/issue-tracker.ts";
+import { ledgerRoles, withRunLedger, type RunLedgerHook } from "../core/run-ledger.ts";
 import type { PinnedSkills } from "../core/pinned-skills.ts";
 import { dummyCredentialFor } from "../core/preflight-scenarios.ts";
 import type { NativeStack, PullRequestRecord } from "../core/pull-evidence.ts";
@@ -46,6 +47,7 @@ import { createSimulatedProcessProbe } from "./preflight-probes.ts";
 import { runProcess } from "./process-run.ts";
 import { loadBundledSkills } from "./skills-loader.ts";
 import { createTempProject, type TempProject } from "./temp-project.ts";
+import { assignmentFor, createUsageRecorder } from "./usage-recorder.ts";
 
 export interface SimulatedFactoryOptions {
   readonly repo?: string;
@@ -56,6 +58,7 @@ export interface SimulatedFactoryOptions {
   readonly config?: ResolvedRunnerConfig;
   readonly policy?: QueuePolicy;
   readonly notifier?: Notifier;
+  readonly ledger?: RunLedgerHook;
   /** When true, wires separated in-memory Publish and Report boundaries backed by the real temp git remote. */
   readonly enablePublishReport?: boolean;
 }
@@ -218,22 +221,17 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
     let reviewCallIndex = 0;
     let fixCycleIndex = 0;
 
+    const usage = createUsageRecorder(effectiveConfig);
+    const runId = runOptions.runId ?? `sim-run-${String(runCounter)}`;
+
     const baseWorkspace = gitWorkspace({
       repoDir: project.repoDir,
       worktreeRoot: project.worktreeRoot,
       checkCommand: project.checkCommand,
       checkLimitMs: 15_000,
       gitEnv: project.gitEnv,
-      runAgent: async (cwd, request) => {
-        const assignment =
-          request.assignment ??
-          (request.mode === "review"
-            ? effectiveConfig.roles.review
-            : request.mode === "fix"
-              ? effectiveConfig.roles.fix
-              : request.mode === "pr-writer"
-                ? (effectiveConfig.roles["pr-writer"] ?? effectiveConfig.roles.implement)
-                : effectiveConfig.roles.implement);
+      runAgent: usage.aroundAgent(async (cwd, request) => {
+        const assignment = assignmentFor(effectiveConfig, request);
         const ticketObj = tracker.ticket(runOptions.ticketId);
         const title = ticketObj?.title ?? "";
 
@@ -293,7 +291,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
         });
         agentRuns.push({ request, run: result });
         return result;
-      },
+      }),
     });
 
     const workspace =
@@ -315,7 +313,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       ...(runOptions.probeBehaviours === undefined ? {} : { behaviours: runOptions.probeBehaviours }),
     });
 
-    return runTicket({
+    const deliver = () => runTicket({
       repositoryId: repo,
       ticketId: runOptions.ticketId,
       mode: "simulated",
@@ -325,17 +323,17 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       gitHost,
       checkpoints,
       ...(options.notifier === undefined ? {} : { notifier: options.notifier }),
-      runId: runOptions.runId ?? `sim-run-${String(runCounter)}`,
+      runId,
       config: effectiveConfig,
       ...(options.policy === undefined ? {} : { queuePolicy: options.policy }),
       ...(runOptions.baseOverride === undefined ? {} : { baseOverride: runOptions.baseOverride }),
       preflight: {
         kind: "run",
         hostEnv,
-        probe: (request) => {
+        probe: usage.aroundProbe((request) => {
           probes.count += 1;
           return processProbe(request);
-        },
+        }),
         probeLimits: { timeoutMs: 10_000, maxTurns: 1, maxBudgetUsd: 0.05 },
       },
       prompt: {
@@ -351,6 +349,23 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       ...(runOptions.stopAfterReview === undefined ? {} : { stopAfterReview: runOptions.stopAfterReview }),
       ...(runOptions.runUrl === undefined ? {} : { runUrl: runOptions.runUrl }),
     });
+
+    return withRunLedger(
+      {
+        ledger: options.ledger,
+        start: {
+          runId,
+          repositoryId: repo,
+          ticketId: runOptions.ticketId,
+          mode: "simulated",
+          roles: ledgerRoles(effectiveConfig),
+        },
+        clock: systemClock(),
+        secrets: Object.values(hostEnv).filter((value) => value !== undefined),
+        usage: usage.records,
+      },
+      deliver,
+    );
   };
 
   return {

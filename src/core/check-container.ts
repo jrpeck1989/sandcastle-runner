@@ -196,6 +196,7 @@ export const buildCheckContainerArgs = (spec: CheckContainerSpec): BuildCheckCon
     }
   }
 
-  args.push(image, "sh", "-c", spec.command);
+  // The published sandbox images start with `sleep infinity`, which would swallow a trailing `sh -c …`.
+  args.push("--entrypoint", "sh", image, "-c", spec.command);
   return { ok: true, runtime: spec.runtime, containerName: spec.containerName, args };
 };

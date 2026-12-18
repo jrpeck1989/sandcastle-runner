@@ -611,6 +611,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             type: "pr-published",
             repositoryId: deps.repositoryId,
             ticketId: deps.ticketId,
+            displayId,
             branch: preloadedCheckpoint.branch,
             baseBranch: effectiveBase.branch,
             baseSha: effectiveBase.sha,
@@ -619,6 +620,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             prUrl: pubRes.pull.url,
             action: pubRes.action,
             runId,
+            ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
             timestamp: clock.nowIso(),
           });
 
@@ -752,10 +754,12 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           type: "blocked",
           repositoryId: deps.repositoryId,
           ticketId: deps.ticketId,
+          displayId,
           branch: preloadedCheckpoint.branch,
           headSha: preloadedCheckpoint.headSha,
           reasons: fastReasons,
           runId,
+          ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
           timestamp: clock.nowIso(),
         });
         return {
@@ -1062,11 +1066,13 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       type: "blocked",
       repositoryId: deps.repositoryId,
       ticketId: deps.ticketId,
+      displayId,
       branch,
       headSha: run.head,
       ...(run.recoveryRef === undefined ? {} : { recoveryRef: run.recoveryRef }),
       reasons: run.reasons,
       runId,
+      ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
       timestamp: clock.nowIso(),
     });
     return {
@@ -2003,6 +2009,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             type: "pr-published",
             repositoryId: deps.repositoryId,
             ticketId: deps.ticketId,
+            displayId,
             branch,
             baseBranch: plan.base.branch,
             baseSha: plan.base.sha,
@@ -2011,6 +2018,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             prUrl: pubResult.pull.url,
             action: pubResult.action,
             runId,
+            ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
             timestamp: clock.nowIso(),
           });
 
