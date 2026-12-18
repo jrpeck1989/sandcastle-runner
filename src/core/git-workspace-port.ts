@@ -34,6 +34,8 @@ export interface ReviewDiffContext {
   readonly diffStat: string;
   readonly diff: string;
   readonly changedFiles: readonly string[];
+  /** Work commit messages between `baseSha` and `headSha` (oldest first), excluding internal base-record commits. */
+  readonly commitMessages?: readonly string[];
 }
 
 export interface ReviewRunOutcome {

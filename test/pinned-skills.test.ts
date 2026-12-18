@@ -1,7 +1,13 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { loadBundledSkills } from "../src/adapters/skills-loader.ts";
-import { loadPinnedSkills, parseSkillPin, renderPinnedSkills, SKILLS_MANIFEST_FILE } from "../src/core/pinned-skills.ts";
+import {
+  getPrWriterRules,
+  loadPinnedSkills,
+  parseSkillPin,
+  renderPinnedSkills,
+  SKILLS_MANIFEST_FILE,
+} from "../src/core/pinned-skills.ts";
 
 const skillsRoot = new URL("../src/skills/", import.meta.url);
 const readSkillFile = (relativePath: string): string => readFileSync(new URL(relativePath, skillsRoot), "utf8");
@@ -57,5 +63,28 @@ describe("pinned skills", () => {
 
   it("keeps the upstream MIT license next to the bundled skill files", () => {
     expect(readSkillFile("LICENSE")).toContain("MIT License");
+  });
+
+  it("bundles the make-a-pr writing rules with a verified SHA-256 checksum and refuses tampering", () => {
+    const skills = loadBundledSkills();
+    const rules = getPrWriterRules(skills);
+    expect(rules).toBeDefined();
+    expect(rules).toContain("## Why");
+    expect(rules).toContain("## What shipped");
+    expect(rules).toContain("## Checks");
+    expect(rules).toContain("## Test it yourself");
+    expect(rules).toContain("## Decisions needed");
+    expect(rules).toContain("## Risk");
+    expect(rules).not.toContain("Closes #");
+    expect(rules).not.toContain("gh pr checkout <number>");
+
+    const tampered = (path: string) =>
+      path === "make-a-pr/SKILL.md" ? `${readSkillFile(path)}\nTampered line.\n` : readSkillFile(path);
+    expect(() => loadPinnedSkills(shippedPin(), tampered)).toThrow(/make-a-pr\/SKILL\.md does not match its pinned checksum/);
+
+    const raw = JSON.parse(readSkillFile(SKILLS_MANIFEST_FILE)) as {
+      localSkills?: { name: string; files: { path: string; sha256: string }[] }[];
+    };
+    expect(() => parseSkillPin({ ...raw, localSkills: [] })).toThrow(/"make-a-pr" skill is missing/);
   });
 });

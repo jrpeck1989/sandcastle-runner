@@ -238,4 +238,96 @@ describe("role assignment resolution and requireDistinctReviewer", () => {
       expect(unverifiedResult.issues.map((issue) => issue.code)).toContain("CONFIG_UNVERIFIED_MODEL");
     }
   });
+
+  it("resolves default pr-writer to the small model for the implementing provider and inherits its credentialMode", () => {
+    const registry = getDefaultRegistry();
+    expect(registry.models["codex-luna"]).toMatchObject({
+      harness: "codex",
+      modelId: "gpt-6-luna",
+      verified: false,
+      allowedRoles: ["pr-writer"],
+    });
+    expect(registry.models["antigravity-hydrogen"]).toMatchObject({
+      harness: "antigravity",
+      modelId: "gemini-4-hydrogen",
+      verified: false,
+      allowedRoles: ["pr-writer"],
+    });
+    expect(registry.models["opencode-deepseek"]?.allowedRoles).toContain("pr-writer");
+
+    const cases = [
+      {
+        implement: { preset: "claude-opus", credentialMode: "subscription" as const },
+        review: { preset: "claude-fable", credentialMode: "subscription" as const },
+        expectedHarness: "claude-code",
+        expectedModelId: "claude-haiku-5-5",
+        expectedCredentialMode: "subscription",
+        expectedVerified: true,
+      },
+      {
+        implement: { preset: "codex-sol", credentialMode: "subscription" as const },
+        review: { preset: "codex-astra", credentialMode: "subscription" as const },
+        expectedHarness: "codex",
+        expectedModelId: "gpt-6-luna",
+        expectedCredentialMode: "subscription",
+        expectedVerified: false,
+      },
+      {
+        implement: { preset: "antigravity-neon" },
+        review: { preset: "claude-fable" },
+        expectedHarness: "antigravity",
+        expectedModelId: "gemini-4-hydrogen",
+        expectedCredentialMode: "api-key",
+        expectedVerified: false,
+      },
+      {
+        implement: { preset: "opencode-deepseek" },
+        review: { preset: "claude-fable" },
+        expectedHarness: "opencode",
+        expectedModelId: "openrouter/deepseek/deepseek-v4.1-flash-1017",
+        expectedCredentialMode: "api-key",
+        expectedVerified: false,
+      },
+    ];
+
+    for (const c of cases) {
+      const resolved = resolveRoleAssignments(registry, {
+        roles: {
+          implement: c.implement,
+          fix: c.implement,
+          review: c.review,
+        },
+        requireDistinctReviewer: true,
+        prCopyMode: "llm",
+        verifiedCapabilities: { requireVerifiedModels: false },
+      });
+      expect(resolved.ok).toBe(true);
+      if (!resolved.ok) continue;
+      expect(resolved.assignments["pr-writer"]).toMatchObject({
+        role: "pr-writer",
+        harness: c.expectedHarness,
+        modelId: c.expectedModelId,
+        credentialMode: c.expectedCredentialMode,
+        verified: c.expectedVerified,
+      });
+    }
+
+    // Explicit pr-writer override on another harness uses its own default credentialMode, not implement's subscription.
+    const crossHarnessOverride = resolveRoleAssignments(registry, {
+      roles: {
+        implement: { preset: "claude-opus", credentialMode: "subscription" },
+        fix: { preset: "claude-opus", credentialMode: "subscription" },
+        review: { preset: "claude-fable", credentialMode: "subscription" },
+        "pr-writer": { preset: "opencode-deepseek" },
+      },
+      requireDistinctReviewer: true,
+      prCopyMode: "llm",
+      verifiedCapabilities: { requireVerifiedModels: false },
+    });
+    expect(crossHarnessOverride.ok).toBe(true);
+    if (crossHarnessOverride.ok) {
+      expect(crossHarnessOverride.assignments["pr-writer"]?.harness).toBe("opencode");
+      expect(crossHarnessOverride.assignments["pr-writer"]?.credentialMode).toBe("api-key");
+    }
+  });
 });

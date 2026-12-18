@@ -8,7 +8,13 @@ import { createRecordingNotifier, fixedClock } from "../src/core/engine-ports.ts
 import type { AgentRunRequest, GitWorkspace, ReviewRunOutcome, WorkSession } from "../src/core/git-workspace-port.ts";
 import { COMPLETE_SIGNAL } from "../src/core/implement-outcome.ts";
 import { DEFAULT_APPROVAL_CHECK_NAME, type TrackedTicket } from "../src/core/issue-tracker.ts";
-import { findClosingKeywords, REVIEW_RECORD_SUMMARY } from "../src/core/pr-copywriter.ts";
+import {
+  CHANGED_FILES_DETAILS_SUMMARY,
+  findClosingKeywords,
+  MAKE_A_PR_SECTIONS,
+  REVIEW_RECORD_SUMMARY,
+  validateMakeAPrBody,
+} from "../src/core/pr-copywriter.ts";
 import { PROBE_ANSWER } from "../src/core/probe-prompt.ts";
 import { previewQueue } from "../src/core/queue-preview.ts";
 import { simulatedOutput, SIMULATION_REPORT } from "../src/core/simulated-clients.ts";
@@ -26,6 +32,12 @@ const defaultConfig = (() => {
   return res.config;
 })();
 
+const deterministicConfig = (() => {
+  const res = parseRunnerConfig({ schemaVersion: 1, prCopyMode: "deterministic" });
+  if (!res.ok) throw new Error("invalid deterministic config");
+  return res.config;
+})();
+
 const llmPrWriterConfig = (() => {
   const res = parseRunnerConfig({
     schemaVersion: 1,
@@ -35,6 +47,38 @@ const llmPrWriterConfig = (() => {
   if (!res.ok) throw new Error(`invalid llm config: ${res.issues.map((i) => i.message).join("; ")}`);
   return res.config;
 })();
+
+const validStubMakeAPrBody = (extraWhy = ""): string =>
+  [
+    "## Why",
+    "",
+    `The feature was missing before this change.${extraWhy ? ` ${extraWhy}` : ""} Ref: #7.`,
+    "",
+    "## What shipped",
+    "",
+    "- Callers can now use the clean feature safely.",
+    "",
+    "## Checks",
+    "",
+    "- Not checked: live external APIs.",
+    "",
+    "## Test it yourself",
+    "",
+    "About 2 minutes. Start with `git fetch origin && git checkout factory/issue-7`.",
+    "",
+    "### Command line",
+    "",
+    "1. `npm run check`",
+    "   Expect: exits 0.",
+    "",
+    "## Decisions needed",
+    "",
+    "None. This can merge once reviewed.",
+    "",
+    "## Risk",
+    "",
+    "**Door:** two-way. **Blast radius:** new feature module only.",
+  ].join("\n");
 
 const SIM_HOST_ENV = {
   SANDCASTLE_CLAUDE_API_KEY: "dummy-claude-secret-key-987654321",
@@ -144,7 +188,7 @@ const makeStubWorkspace = (
           req.assignment?.modelId ?? "claude-haiku-5-5",
           JSON.stringify({
             title: "Closes #7 add clean feature",
-            body: `## Summary\n\nFixes #7 with ${SIM_HOST_ENV.SANDCASTLE_CLAUDE_API_KEY}`,
+            body: validStubMakeAPrBody(`Fixes #7 with ${SIM_HOST_ENV.SANDCASTLE_CLAUDE_API_KEY} and cc @alice`),
           }),
         );
         return Promise.resolve({
@@ -200,7 +244,7 @@ const makeStubWorkspace = (
 };
 
 describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
-  it("completes deterministic pr-copy -> publish -> report with zero pr-writer LLM calls, redacted body, no closing keywords, and bound check run", async () => {
+  it("completes deterministic opt-out pr-copy -> publish -> report with zero pr-writer LLM calls, six make-a-pr headings, redacted body, no closing keywords, and bound check run", async () => {
     const tracker = createSimulatedTracker({
       scope: REPO,
       tickets: [makeSpec(), makeTicket("7", { title: "Fixes #7 add safe parser" })],
@@ -231,7 +275,7 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
       notifier,
       clock: fixedClock("2026-12-18T00:00:00.000Z"),
       runId: "run-full-1",
-      config: defaultConfig,
+      config: deterministicConfig,
       preflight: { kind: "run", hostEnv: SIM_HOST_ENV, probe: simulatedProbeOk },
       prompt: { skills, checkCommand: "npm run check" },
     });
@@ -253,11 +297,14 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
     expect(result.checkpoint?.stage).toBe("reported");
     expect(result.checkpoint?.publicationState?.checkReported).toBe(true);
 
-    // Zero LLM pr-writer calls in default deterministic mode!
+    // Zero LLM pr-writer calls in deterministic opt-out mode!
     expect(stub.counts()).toEqual({ implementCalls: 1, reviewCalls: 1, prWriterCalls: 0, checkCalls: 1 });
+    // Exact six make-a-pr sections present in order + collapsed details & review record!
+    expect(validateMakeAPrBody(result.pull.body.split("<details>")[0] ?? "").ok).toBe(true);
     // Secret redacted and closing keywords neutralised!
     expect(result.pull.body).not.toContain(SIM_HOST_ENV.SANDCASTLE_CLAUDE_API_KEY);
     expect(result.pull.body).toContain("[redacted]");
+    expect(result.pull.body).toContain(`<summary>${CHANGED_FILES_DETAILS_SUMMARY}</summary>`);
     expect(result.pull.body).toContain(`<summary>${REVIEW_RECORD_SUMMARY}</summary>`);
     expect(findClosingKeywords(result.pull.title)).toEqual([]);
     expect(findClosingKeywords(result.pull.body)).toEqual([]);
@@ -392,7 +439,7 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
   });
 
   it("supports optional LLM pr-writer mode with redaction/closing-keyword sanitisation, deterministic fallback on malformed output, and fail-closed rejection on checkout mutation", async () => {
-    // 1. Valid LLM pr-writer output -> sanitised and redacted!
+    // 1. Default config (prCopyMode: "llm") -> valid make-a-pr output, sanitised, mention-defused, redacted!
     {
       const tracker = createSimulatedTracker({
         scope: REPO,
@@ -414,7 +461,7 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
         workspace: stub.workspace,
         publisher: host.publisher,
         checkReporter: host.checkReporter,
-        config: llmPrWriterConfig,
+        config: defaultConfig,
         preflight: { kind: "run", hostEnv: SIM_HOST_ENV, probe: simulatedProbeOk },
         prompt: { skills, checkCommand: "npm run check" },
       });
@@ -423,14 +470,44 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
       if (res.outcome !== "published") return;
       expect(stub.counts().prWriterCalls).toBe(1);
       expect(res.prCopy.mode).toBe("llm");
+      expect(validateMakeAPrBody(res.pull.body.split("<details>")[0] ?? "").ok).toBe(true);
       expect(findClosingKeywords(res.pull.title)).toEqual([]);
       expect(findClosingKeywords(res.pull.body)).toEqual([]);
       expect(res.pull.body).not.toContain(SIM_HOST_ENV.SANDCASTLE_CLAUDE_API_KEY);
+      expect(res.pull.body).not.toContain("@alice");
       expect(res.pull.body).toContain("[redacted]");
     }
 
-    // 2. Malformed LLM pr-writer output -> cleanly falls back to deterministic PR copy with warning!
-    {
+    // 2. Malformed, wrong-shape, or timed-out LLM pr-writer output -> cleanly falls back to 6-section deterministic PR copy with warning!
+    for (const failureCase of [
+      {
+        label: "malformed",
+        outcome: (): ReviewRunOutcome => {
+          const out = simulatedOutput("claude-code", "ok", "claude-haiku-5-5", "not valid tags or json");
+          return { run: { lines: out.lines, exitCode: 0, timedOut: false }, mutated: false, mutatedFiles: [] };
+        },
+      },
+      {
+        label: "wrong-shape",
+        outcome: (): ReviewRunOutcome => {
+          const out = simulatedOutput(
+            "claude-code",
+            "ok",
+            "claude-haiku-5-5",
+            JSON.stringify({ title: "Old headings (#7)", body: "## Summary\n\nWrong headings." }),
+          );
+          return { run: { lines: out.lines, exitCode: 0, timedOut: false }, mutated: false, mutatedFiles: [] };
+        },
+      },
+      {
+        label: "timeout",
+        outcome: (): ReviewRunOutcome => ({
+          run: { lines: [], exitCode: undefined, timedOut: true },
+          mutated: false,
+          mutatedFiles: [],
+        }),
+      },
+    ]) {
       const tracker = createSimulatedTracker({
         scope: REPO,
         tickets: [makeSpec(), makeTicket("7")],
@@ -440,12 +517,7 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
         repo: REPO,
         branches: { main: BASE_SHA, "factory/issue-7": HEAD_SHA },
       });
-      const stub = makeStubWorkspace({
-        prWriterOutcome: () => {
-          const out = simulatedOutput("claude-code", "ok", "claude-haiku-5-5", "not valid tags or json");
-          return { run: { lines: out.lines, exitCode: 0, timedOut: false }, mutated: false, mutatedFiles: [] };
-        },
-      });
+      const stub = makeStubWorkspace({ prWriterOutcome: failureCase.outcome });
 
       const res = await runTicket({
         repositoryId: REPO,
@@ -461,10 +533,12 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
         prompt: { skills, checkCommand: "npm run check" },
       });
 
-      expect(res.outcome).toBe("published");
+      expect(res.outcome, failureCase.label).toBe("published");
       if (res.outcome !== "published") return;
-      expect(res.prCopy.mode).toBe("deterministic");
-      expect(res.prCopy.warnings.some((w) => w.includes("fell back to deterministic"))).toBe(true);
+      expect(res.prCopy.mode, failureCase.label).toBe("deterministic");
+      expect(res.prCopy.warnings.some((w) => w.includes("fell back to deterministic")), failureCase.label).toBe(true);
+      expect(validateMakeAPrBody(res.pull.body.split("<details>")[0] ?? "").ok, failureCase.label).toBe(true);
+      expect(res.pull.body, failureCase.label).toContain("without a PR writer model");
     }
 
     // 3. Rogue LLM pr-writer mutating checkout -> ALWAYS fails closed and blocks without publishing!
@@ -523,13 +597,21 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
 
       expect(result.outcome).toBe("published");
       if (result.outcome !== "published") return;
+      expect(result.prCopy.mode).toBe("llm");
       expect(result.fixCyclesRun).toBe(1);
       expect(result.pull.number).toBe(1);
       expect(result.pull.headSha).toBe(result.head);
       expect(result.pull.baseSha).toBe(result.base.sha);
       expect(result.checkReport.status).toBe("reported");
       expect(result.autoMerge).toBe(false);
+      // Simulation mode produces the full 6-section make-a-pr format with zero real model calls!
+      const beforeDetails = result.pull.body.split("<details>")[0] ?? "";
+      expect(validateMakeAPrBody(beforeDetails).ok).toBe(true);
+      for (const heading of MAKE_A_PR_SECTIONS) {
+        expect(beforeDetails).toContain(`## ${heading}`);
+      }
       expect(result.pull.body).toContain("greeting.sh");
+      expect(result.pull.body).toContain(`<summary>${CHANGED_FILES_DETAILS_SUMMARY}</summary>`);
       expect(result.pull.body).toContain(`<summary>${REVIEW_RECORD_SUMMARY}</summary>`);
       expect(findClosingKeywords(result.pull.title)).toEqual([]);
       expect(findClosingKeywords(result.pull.body)).toEqual([]);
@@ -596,7 +678,7 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
     expect(host.checkRuns()).toEqual([]);
   });
 
-  it("runs optional LLM pr-writer on a real temp git repo and strips closing keywords", async () => {
+  it("runs default LLM pr-writer on a real temp git repo, strips closing keywords, and falls back on wrong-shape output", async () => {
     const factory = await createSimulatedFactory({
       config: llmPrWriterConfig,
       enablePublishReport: true,
@@ -611,11 +693,91 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
       expect(result.outcome).toBe("published");
       if (result.outcome !== "published") return;
       expect(result.prCopy.mode).toBe("llm");
+      expect(validateMakeAPrBody(result.pull.body.split("<details>")[0] ?? "").ok).toBe(true);
       expect(findClosingKeywords(result.pull.title)).toEqual([]);
       expect(findClosingKeywords(result.pull.body)).toEqual([]);
       expect(result.prCopy.neutralisedClosingKeywords.length).toBeGreaterThanOrEqual(2);
     } finally {
       factory.cleanup();
     }
-  }, 15_000);
+
+    const fallbackFactory = await createSimulatedFactory({
+      config: llmPrWriterConfig,
+      enablePublishReport: true,
+    });
+    try {
+      const res = await fallbackFactory.run({
+        ticketId: "7",
+        behaviour: "complete",
+        reviewerBehaviour: "approve-first",
+        prWriterBehaviour: "wrong-shape",
+      });
+      expect(res.outcome).toBe("published");
+      if (res.outcome !== "published") return;
+      expect(res.prCopy.mode).toBe("deterministic");
+      expect(res.prCopy.warnings.some((w) => w.includes("fell back to deterministic"))).toBe(true);
+      expect(validateMakeAPrBody(res.pull.body.split("<details>")[0] ?? "").ok).toBe(true);
+    } finally {
+      fallbackFactory.cleanup();
+    }
+  }, 20_000);
+
+  it("reuses the saved LLM PR description on a resumed run without calling pr-writer again", async () => {
+    const tracker = createSimulatedTracker({
+      scope: REPO,
+      tickets: [makeSpec(), makeTicket("7")],
+      defaultBranch: () => Promise.resolve({ name: "main", sha: BASE_SHA }),
+    });
+    const host = createSimulatedGitHost({
+      repo: REPO,
+      appSlug: "sandcastle-review-app",
+      branches: { main: BASE_SHA, "factory/issue-7": HEAD_SHA },
+    });
+    const checkpoints = createInMemoryCheckpointStore();
+    const stub = makeStubWorkspace({ existingTip: HEAD_SHA });
+
+    // Run 1: generates LLM PR copy, publishes PR #1, then check report fails transiently.
+    host.failNextCheckReport("transient 503");
+    const run1 = await runTicket({
+      repositoryId: REPO,
+      ticketId: "7",
+      mode: "simulated",
+      writer: tracker.writer,
+      tracker,
+      workspace: stub.workspace,
+      publisher: host.publisher,
+      checkReporter: host.checkReporter,
+      checkpoints,
+      config: defaultConfig,
+      preflight: { kind: "run", hostEnv: SIM_HOST_ENV, probe: simulatedProbeOk },
+      prompt: { skills, checkCommand: "npm run check" },
+    });
+    expect(run1.outcome).toBe("published");
+    if (run1.outcome !== "published") return;
+    expect(run1.prCopy.mode).toBe("llm");
+    expect(stub.counts().prWriterCalls).toBe(1);
+    const savedBody = run1.prCopy.body;
+
+    // Run 2: resumes from checkpoint — must reuse exact saved description and make ZERO pr-writer calls!
+    const run2 = await runTicket({
+      repositoryId: REPO,
+      ticketId: "7",
+      mode: "simulated",
+      writer: tracker.writer,
+      tracker,
+      workspace: stub.workspace,
+      publisher: host.publisher,
+      checkReporter: host.checkReporter,
+      checkpoints,
+      config: defaultConfig,
+      preflight: { kind: "run", hostEnv: SIM_HOST_ENV, probe: simulatedProbeOk },
+      prompt: { skills, checkCommand: "npm run check" },
+    });
+    expect(run2.outcome).toBe("published");
+    if (run2.outcome !== "published") return;
+    expect(run2.resumedFromCheckpoint).toBe(true);
+    expect(run2.prCopy.mode).toBe("llm");
+    expect(run2.prCopy.body).toBe(savedBody);
+    expect(stub.counts().prWriterCalls).toBe(1);
+  });
 });

@@ -108,6 +108,17 @@ const finish = (result) => {
 };
 say({ type: "system", subtype: "init", model });
 if (prompt.includes("SANDCASTLE-PREFLIGHT-OK")) finish("SANDCASTLE-PREFLIGHT-OK");
+else if (prompt.includes("Role: pr-writer")) finish(JSON.stringify({
+  title: "Add a greeting command (#7)",
+  body: [
+    "## Why", "", "No greeting command existed yet. Ref: #7.",
+    "", "## What shipped", "", "- Users can run the greeting script to print hello.",
+    "", "## Checks", "", "- Not checked: manual verification steps.",
+    "", "## Test it yourself", "", "About 1 minute. Start with git fetch origin && git checkout factory/issue-7.", "", "### Command line", "", "1. sh greeting.sh (Not run by the author)", "   Expect: prints hello.",
+    "", "## Decisions needed", "", "None. This can merge once reviewed.",
+    "", "## Risk", "", "**Door:** two-way. **Blast radius:** new greeting script only.",
+  ].join("\n"),
+}));
 else if (args.includes("plan")) finish(JSON.stringify({ verdict: "approve", summary: "Criteria met.", findings: [], priorFindings: [] }));
 else if (behaviour === "hang") setTimeout(() => {}, 8000);
 else if (behaviour === "blocked") finish("I cannot go on.\n<factory-blocked>The ticket does not say which greeting to print.</factory-blocked>");

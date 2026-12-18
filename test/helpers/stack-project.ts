@@ -89,7 +89,12 @@ const createStackProject = async (
   settings: Readonly<Record<string, unknown>> = {},
 ): Promise<StackProject> => {
   const project = await createTempProject();
-  const parsed = parseRunnerConfig({ schemaVersion: 1, ...settings, stack: { mode: "github-native", autoDrain: true, ...stack } });
+  const parsed = parseRunnerConfig({
+    schemaVersion: 1,
+    prCopyMode: "deterministic",
+    ...settings,
+    stack: { mode: "github-native", autoDrain: true, ...stack },
+  });
   if (!parsed.ok) throw new Error(parsed.issues.map((issue) => issue.message).join("; "));
   const { config } = parsed;
 
@@ -125,6 +130,39 @@ const createStackProject = async (
     const issue = Number(/(\d+)$/.exec(await agentGit(cwd, ["rev-parse", "--abbrev-ref", "HEAD"]))?.[1]);
     calls.push({ mode, issue, prompt: request.prompt });
     if (broken.delete(mode)) return { lines: [], exitCode: 1, timedOut: false, sandboxFailed: true, error: "simulated sandbox crash" };
+    if (mode === "pr-writer") {
+      return answer(
+        request,
+        JSON.stringify({
+          title: `Deliver part ${issue} (#${issue})`,
+          body: [
+            "## Why",
+            "",
+            `Part ${issue} was missing. Ref: #${issue}.`,
+            "",
+            "## What shipped",
+            "",
+            `- Part ${issue} is now available.`,
+            "",
+            "## Checks",
+            "",
+            "- Not checked: manual verification steps.",
+            "",
+            "## Test it yourself",
+            "",
+            `Covered by automated checks on branch \`factory/issue-${issue}\`.`,
+            "",
+            "## Decisions needed",
+            "",
+            "None. This can merge once reviewed.",
+            "",
+            "## Risk",
+            "",
+            `**Door:** two-way. **Blast radius:** part-${issue}.txt only.`,
+          ].join("\n"),
+        }),
+      );
+    }
     if (mode === "review") {
       const decision = decisions.get(issue)?.shift() ?? "approve";
       const prior = [...request.prompt.matchAll(/^- ID: (\S+) \|/gm)].map((match) => match[1] ?? "");

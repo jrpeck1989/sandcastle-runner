@@ -128,6 +128,57 @@ describe("preflight pipeline", () => {
     expect(report.stage).toBe("ready");
     expect(report.probeSource).toBe("live");
     expect(report.liveProof).toBeDefined();
-    expect(authority.verifyPreflightProof(report.liveProof)?.roles).toHaveLength(3);
+    expect(authority.verifyPreflightProof(report.liveProof)?.roles).toHaveLength(4);
+    expect(report.roles.map((r) => r.role)).toEqual(["implement", "review", "fix", "pr-writer"]);
+  });
+
+  it("catches unverified or missing-credential pr-writer models during preflight before work starts", async () => {
+    const unverifiedConfig = makeConfig({
+      roles: {
+        implement: { preset: "claude-opus" },
+        fix: { preset: "claude-opus" },
+        review: { preset: "claude-fable" },
+        "pr-writer": { preset: "codex-luna" },
+      },
+      verifiedCapabilities: { requireVerifiedModels: false },
+    });
+
+    // Require verified models at preflight -> fails fast at model-ids on pr-writer.
+    const unverifiedReport = await runPreflight({
+      mode: "simulated",
+      config: unverifiedConfig,
+      hostEnv: {
+        SANDCASTLE_CLAUDE_API_KEY: "dummy-claude",
+        SANDCASTLE_CODEX_API_KEY: "dummy-codex",
+      },
+      requireVerifiedModels: true,
+      probe: () => Promise.resolve({ lines: [], exitCode: 0, timedOut: false }),
+    });
+    expect(unverifiedReport.ready).toBe(false);
+    expect(unverifiedReport.stage).toBe("model-ids");
+    expect(unverifiedReport.roles.find((r) => r.role === "pr-writer")).toMatchObject({
+      status: "fail",
+      failure: "unverified-model-id",
+    });
+
+    // Missing pr-writer provider credential -> fails fast at access stage with zero probes.
+    let probeCalls = 0;
+    const missingCredReport = await runPreflight({
+      mode: "simulated",
+      config: unverifiedConfig,
+      hostEnv: { SANDCASTLE_CLAUDE_API_KEY: "dummy-claude" },
+      requireVerifiedModels: false,
+      probe: () => {
+        probeCalls += 1;
+        return Promise.resolve({ lines: [], exitCode: 0, timedOut: false });
+      },
+    });
+    expect(missingCredReport.ready).toBe(false);
+    expect(missingCredReport.stage).toBe("access");
+    expect(probeCalls).toBe(0);
+    expect(missingCredReport.roles.find((r) => r.role === "pr-writer")).toMatchObject({
+      status: "fail",
+      failure: "missing-access",
+    });
   });
 });

@@ -129,6 +129,13 @@
       "allowedRoles": ["implement", "fix", "review"],
       "defaultEffort": "high"
     },
+    "codex-luna": {
+      "label": "GPT-6 Luna",
+      "harness": "codex",
+      "modelId": "gpt-6-luna",
+      "verified": false,
+      "allowedRoles": ["pr-writer"]
+    },
     "antigravity-neon": {
       "label": "Gemini 4 Neon",
       "harness": "antigravity",
@@ -136,12 +143,19 @@
       "verified": false,
       "allowedRoles": ["implement", "fix", "review"]
     },
+    "antigravity-hydrogen": {
+      "label": "Gemini 4 Hydrogen",
+      "harness": "antigravity",
+      "modelId": "gemini-4-hydrogen",
+      "verified": false,
+      "allowedRoles": ["pr-writer"]
+    },
     "opencode-deepseek": {
       "label": "DeepSeek V4.1 Flash (OpenRouter)",
       "harness": "opencode",
       "modelId": "openrouter/deepseek/deepseek-v4.1-flash-1017",
       "verified": false,
-      "allowedRoles": ["implement", "fix", "review"]
+      "allowedRoles": ["implement", "fix", "review", "pr-writer"]
     }
   },
   "defaultRolePresets": {
@@ -149,6 +163,12 @@
     "fix": "claude-opus",
     "review": "claude-fable",
     "pr-writer": "claude-haiku"
+  },
+  "defaultPrWriterPresets": {
+    "claude-code": "claude-haiku",
+    "codex": "codex-luna",
+    "antigravity": "antigravity-hydrogen",
+    "opencode": "opencode-deepseek"
   },
   "defaultRoleLimits": {
     "implement": { "timeoutMs": 2700000, "maxTurns": 200, "maxBudgetUsd": 20 },

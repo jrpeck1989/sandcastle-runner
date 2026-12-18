@@ -31,7 +31,14 @@ export type ReviewerBehaviour = (typeof REVIEWER_BEHAVIOURS)[number];
 export const FIXER_BEHAVIOURS = ["fix-clean", "fix-failing-check", "fix-tampered-check"] as const;
 export type FixerBehaviour = (typeof FIXER_BEHAVIOURS)[number];
 
-export const PR_WRITER_BEHAVIOURS = ["valid-json", "valid-tags", "closing-keyword", "malformed", "mutate-branch"] as const;
+export const PR_WRITER_BEHAVIOURS = [
+  "valid-json",
+  "valid-tags",
+  "closing-keyword",
+  "malformed",
+  "wrong-shape",
+  "mutate-branch",
+] as const;
 export type PrWriterBehaviour = (typeof PR_WRITER_BEHAVIOURS)[number];
 
 export interface SimulatedReviewerOptions {
@@ -320,7 +327,42 @@ export interface SimulatedPrWriterOptions {
   readonly env: Readonly<Record<string, string>>;
 }
 
-/** Pure `SandboxAgentSpec` (command variant) for running a simulated optional LLM `pr-writer`. */
+const makeSimulatedMakeAPrBody = (displayId: string, extraClosingKeyword = false): string =>
+  [
+    "## Why",
+    "",
+    extraClosingKeyword
+      ? `The repository lacked the requested command. Fixes ${displayId}.`
+      : `The repository lacked the requested command described in ${displayId}. Ref: ${displayId}.`,
+    "",
+    "## What shipped",
+    "",
+    "- Users can run the new greeting command from the shell and receive the expected output.",
+    "- Automated checks verify the command output end-to-end.",
+    "",
+    "## Checks",
+    "",
+    "- Not checked: live remote provider integration (simulated run).",
+    "",
+    "## Test it yourself",
+    "",
+    "About 2 minutes. Start with `git fetch origin && git checkout factory/issue-7`.",
+    "",
+    "### Command line",
+    "",
+    "1. `sh greeting.sh` (Not run by the author — PR writer is read-only.)",
+    "   Expect: prints `hello` and exits 0.",
+    "",
+    "## Decisions needed",
+    "",
+    "None. This can merge once reviewed.",
+    "",
+    "## Risk",
+    "",
+    "**Door:** two-way. **Blast radius:** isolated to the new greeting command and its test script.",
+  ].join("\n");
+
+/** Pure `SandboxAgentSpec` (command variant) for running a simulated `pr-writer`. */
 export const simulatedPrWriterCommand = (
   options: SimulatedPrWriterOptions,
 ): Extract<SandboxAgentSpec, { readonly kind: "command" }> => {
@@ -329,26 +371,39 @@ export const simulatedPrWriterCommand = (
   let mutate = false;
   if (behaviour === "malformed") {
     text = "unparseable pr-writer output without json or tags";
-  } else if (behaviour === "mutate-branch") {
-    mutate = true;
-    text = JSON.stringify({ title: `${title} (${displayId})`, body: "## Summary\n\nMutated." });
-  } else if (behaviour === "closing-keyword") {
+  } else if (behaviour === "wrong-shape") {
     text =
       structuredOutputMode === "tagged-json"
-        ? `<pr-title>Closes ${displayId}: ${title}</pr-title>\n<pr-body>## Summary\n\nFixes ${displayId}.</pr-body>`
-        : JSON.stringify({ title: `Closes ${displayId}: ${title}`, body: `## Summary\n\nFixes ${displayId}.` });
+        ? `<pr-title>${title} (${displayId})</pr-title>\n<pr-body>## Summary\n\nMissing required make-a-pr sections.</pr-body>`
+        : JSON.stringify({ title: `${title} (${displayId})`, body: "## Summary\n\nMissing required make-a-pr sections." });
+  } else if (behaviour === "mutate-branch") {
+    mutate = true;
+    text = JSON.stringify({ title: `${title} (${displayId})`, body: makeSimulatedMakeAPrBody(displayId) });
+  } else if (behaviour === "closing-keyword") {
+    const body = makeSimulatedMakeAPrBody(displayId, true);
+    text =
+      structuredOutputMode === "tagged-json"
+        ? `<pr-title>Closes ${displayId}: ${title}</pr-title>\n<pr-body>${body}</pr-body>`
+        : JSON.stringify({ title: `Closes ${displayId}: ${title}`, body });
   } else if (behaviour === "valid-tags" || structuredOutputMode === "tagged-json") {
-    text = `<pr-title>${title} (${displayId})</pr-title>\n<pr-body>## Summary\n\nImplements ${displayId} cleanly.\n\n## Manual verification\n\nRun project checks.</pr-body>`;
+    const body = makeSimulatedMakeAPrBody(displayId);
+    text = `<pr-title>${title} (${displayId})</pr-title>\n<pr-body>${body}</pr-body>`;
   } else {
     text = JSON.stringify({
       title: `${title} (${displayId})`,
-      body: `## Summary\n\nImplements ${displayId} cleanly.\n\n## Manual verification\n\nRun project checks.`,
+      body: makeSimulatedMakeAPrBody(displayId),
     });
   }
+
+  const promptChecks = ["## Why", "<diff>"].map(
+    (fragment) =>
+      `case "$prompt" in *${shellQuote(fragment)}*) ;; *) echo ${shellQuote(`simulated pr-writer: prompt missing required text: ${fragment}`)}; exit 2 ;; esac`,
+  );
 
   const output = simulatedOutput(harness, "ok", modelId, text);
   const command = [
     ...simulationReportSteps(harness, "pr-writer"),
+    ...promptChecks,
     ...(mutate ? ["echo '# rogue pr-writer edit' >> greeting.sh"] : []),
     ...printLines(output.lines),
     `exit ${String(output.exitCode)}`,

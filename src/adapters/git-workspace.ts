@@ -41,6 +41,7 @@ import {
   baseRecordMessage,
   classifyAgentBranch,
   factoryBranch,
+  parseBaseRecord,
   sameBaseRecord,
   type AgentBranchClassification,
   type BaseRecordAssessment,
@@ -678,15 +679,23 @@ const session = (ctx: SessionContext): WorkSession => {
     diffAgainstBase: async (): Promise<ReviewDiffContext> => {
       const { tip } = fetchedAgentState ?? (await readAgentBranch());
       const range = `${base.sha}..${tip}`;
-      const [diffStat, namesRaw, diff] = await Promise.all([
+      const [diffStat, namesRaw, diff, logRaw] = await Promise.all([
         git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--stat", "--no-ext-diff", "--no-textconv", range], inRepo),
         git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", range], inRepo),
         git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--no-ext-diff", "--no-textconv", range], inRepo),
+        gitTry([...ORCHESTRATOR_GIT_FLAGS, "log", "--reverse", "--format=%B%x00", range], inRepo),
       ]);
       const changedFiles = namesRaw
         .split("\0")
         .filter((entry) => entry !== "")
         .sort();
+      const commitMessages =
+        logRaw.code === 0
+          ? logRaw.stdout
+              .split("\0")
+              .map((entry) => entry.trim())
+              .filter((entry) => entry !== "" && parseBaseRecord(entry) === null)
+          : [];
       return {
         baseBranch: base.branch,
         baseSha: base.sha,
@@ -694,6 +703,7 @@ const session = (ctx: SessionContext): WorkSession => {
         diffStat,
         diff,
         changedFiles,
+        commitMessages,
       };
     },
 

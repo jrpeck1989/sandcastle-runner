@@ -653,6 +653,9 @@ describe("independent review isolation, diff scoping, mutation detection, and mu
     expect(diff.changedFiles).toEqual(["greeting.sh", "tests/greeting.sh"]);
     expect(diff.diff).toContain("greeting.sh");
     expect(diff.diff).not.toContain("parent-only.txt");
+    expect(diff.commitMessages).toBeDefined();
+    expect(diff.commitMessages?.length).toBe(2);
+    expect(diff.commitMessages?.every((msg) => !msg.includes("Factory-Base-Commit:"))).toBe(true);
   });
 
   it("runs reviewer in a fresh isolated directory and rejects file edits, untracked files, commits, or branch mutations", async () => {

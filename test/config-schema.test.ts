@@ -15,7 +15,7 @@ describe("public config schema validation", () => {
     expect(result.config.requireDistinctReviewer).toBe(true);
     expect(result.config.maxFixCycles).toBe(3);
     expect(result.config.maxReviewParseRetries).toBe(2);
-    expect(result.config.prCopyMode).toBe("deterministic");
+    expect(result.config.prCopyMode).toBe("llm");
     expect(result.config.container.runtime).toBe("docker");
     expect(result.config.container.resources).toEqual(DEFAULT_CONTAINER_RESOURCES);
     expect(result.config.container.resources).toEqual({ memory: "4g", cpus: 2, pidsLimit: 512 });
@@ -24,7 +24,16 @@ describe("public config schema validation", () => {
     expect(result.config.verifiedCapabilities.requireVerifiedModels).toBe(true);
     expect(result.config.roles.implement.modelId).toBe("claude-opus-5-5");
     expect(result.config.roles.review.modelId).toBe("claude-fable-5-2");
-    expect(result.config.roles["pr-writer"]).toBeUndefined();
+    expect(result.config.roles["pr-writer"]?.harness).toBe("claude-code");
+    expect(result.config.roles["pr-writer"]?.modelId).toBe("claude-haiku-5-5");
+    expect(result.config.roles["pr-writer"]?.credentialMode).toBe("api-key");
+
+    const deterministicOptOut = parseRunnerConfig({ schemaVersion: 1, prCopyMode: "deterministic" });
+    expect(deterministicOptOut.ok).toBe(true);
+    if (deterministicOptOut.ok) {
+      expect(deterministicOptOut.config.prCopyMode).toBe("deterministic");
+      expect(deterministicOptOut.config.roles["pr-writer"]).toBeUndefined();
+    }
   });
 
   it("supports rich per-role overrides, custom registry presets, mounts, custom egress, tracker, stack, notifier, and bookend", () => {

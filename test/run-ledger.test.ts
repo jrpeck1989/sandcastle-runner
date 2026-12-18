@@ -90,8 +90,8 @@ describe("ledger payloads from a real delivery run", { timeout: 15_000 }, () => 
         pullRequest: { number: result.pull.number, url: result.pull.url },
       },
     });
-    // Three preflight probes, one implementation, and one review.
-    expect(end?.usage.totals.invocations).toBe(5);
+    // Four preflight probes (implement, review, fix, pr-writer), one implementation, one review, and one pr-writer.
+    expect(end?.usage.totals.invocations).toBe(7);
     expect(end?.usage.byHarness.map((entry) => entry.harness).sort()).toEqual(
       [...new Set([factory.config.roles.implement.harness, factory.config.roles.review.harness])].sort(),
     );
