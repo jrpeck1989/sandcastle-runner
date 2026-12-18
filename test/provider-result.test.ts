@@ -148,6 +148,41 @@ describe("provider result classification and answering-model verification", () =
     expect(checkAnsweringModel("antigravity", agyLines, "gemini-4-neon").ok).toBe(true);
   });
 
+  it("unifies model evidence extraction and matching across OpenCode, Codex, and Antigravity formats (SPEC-5)", () => {
+    // OpenCode providerID/modelID and metadata.openrouter.model
+    const ocProviderModelLines = [
+      JSON.stringify({ type: "step_finish", part: { providerID: "openrouter", modelID: "deepseek/deepseek-v4.1-flash-1017", cost: 0.002 } }),
+    ];
+    expect(checkAnsweringModel("opencode", ocProviderModelLines, "openrouter/deepseek/deepseek-v4.1-flash-1017").ok).toBe(true);
+
+    const ocMetaLines = [
+      JSON.stringify({ type: "step_finish", part: { metadata: { openrouter: { model: "deepseek/deepseek-v4.1-flash-1017" } } } }),
+    ];
+    expect(checkAnsweringModel("opencode", ocMetaLines, "openrouter/deepseek/deepseek-v4.1-flash-1017").ok).toBe(true);
+
+    // Codex item.model and response.model
+    const codexItemLines = [
+      JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "ok", model: "gpt-5.4-codex" } }),
+    ];
+    expect(checkAnsweringModel("codex", codexItemLines, "gpt-5.4-codex").ok).toBe(true);
+
+    const codexResponseLines = [
+      JSON.stringify({ type: "turn.completed", response: { model: "gpt-5.4-codex-20261101" } }),
+    ];
+    expect(checkAnsweringModel("codex", codexResponseLines, "gpt-5.4-codex").ok).toBe(true);
+
+    // Antigravity message.model, stats.models, models/ prefix, and (high) parenthetical effort suffix
+    const agyMessageLines = [
+      JSON.stringify({ type: "assistant", message: { model: "models/gemini-4-neon (high)" } }),
+    ];
+    expect(checkAnsweringModel("antigravity", agyMessageLines, "gemini-4-neon").ok).toBe(true);
+
+    const agyStatsLines = [
+      JSON.stringify({ type: "result", status: "success", response: "ok", stats: { models: { "models/gemini-4-neon": { tokens: 10 } } } }),
+    ];
+    expect(checkAnsweringModel("antigravity", agyStatsLines, "gemini-4-neon").ok).toBe(true);
+  });
+
   it("extracts Antigravity structured_output without response in finalResult (SPEC-9)", () => {
     const payload = { approved: true, summary: "LGTM", findings: [] };
     const result = finalResult("antigravity", [

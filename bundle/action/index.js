@@ -7657,7 +7657,6 @@ var sameUnderlyingModel = (left3, right3) => {
   const b = canonicalUnderlyingModel(right3);
   return a2 !== "" && a2 === b;
 };
-var matchesRequestedModel = (requested, reported) => sameUnderlyingModel(requested, reported);
 var parseLimits = (raw, path2, issues) => {
   if (!isRecord(raw)) {
     issues.push({ code: "REGISTRY_INVALID_DEFAULTS", path: path2, message: "Role limits must be an object." });
@@ -12040,6 +12039,307 @@ var proofMatchesRoles = (claims, expectedRoles) => {
   return true;
 };
 
+// src/core/harness-credentials.ts
+var hasValue = (value2) => value2 !== void 0 && value2.trim() !== "";
+var CLAUDE_API_KEY_PREFIX = ["sk", "ant", "api"].join("-");
+var CLAUDE_OAUTH_TOKEN_PREFIX = ["sk", "ant", "oat"].join("-");
+var checkClaudePrefixMismatch = (mode, value2) => {
+  const trimmed2 = value2.trim();
+  if (mode === "subscription" && trimmed2.startsWith(CLAUDE_API_KEY_PREFIX)) {
+    return "credential mismatch: an API key is stored in the subscription token slot";
+  }
+  if (mode === "api-key" && trimmed2.startsWith(CLAUDE_OAUTH_TOKEN_PREFIX)) {
+    return "credential mismatch: a subscription token is stored in the API key slot";
+  }
+  return void 0;
+};
+var containerVarsForHarness = (harness) => harness.supportedCredentialModes.flatMap((mode) => {
+  const slot = harness.credentials[mode];
+  return slot === void 0 ? [] : [slot.containerEnvVar];
+});
+var validateContainerEnv = (harnessId, env, requestedMode, registry = getDefaultRegistry()) => {
+  const harness = registry.harnesses[harnessId];
+  const problems = [];
+  if (requestedMode !== void 0 && !harness.supportedCredentialModes.includes(requestedMode)) {
+    problems.push(
+      `Harness "${harnessId}" does not support "${requestedMode}" credential mode (supported: ${harness.supportedCredentialModes.join(", ")}).`
+    );
+  }
+  const ownContainerVars = containerVarsForHarness(harness);
+  const allProviderVars = allProviderCredentialNames(registry);
+  for (const name of Object.keys(env)) {
+    if (isGitHubCredentialName(name)) {
+      problems.push(`${name} is a GitHub credential and must never reach a model container.`);
+    } else if (!ownContainerVars.includes(name) && (allProviderVars.includes(name) || SECRET_NAME.test(name))) {
+      problems.push(`${name} is not ${harnessId}'s credential and must not reach its container.`);
+    }
+  }
+  const presentOwn = ownContainerVars.filter((name) => name in env);
+  if (presentOwn.length > 1) {
+    problems.push(
+      `${presentOwn.join(" and ")} are both present in ${harnessId}'s container environment; pass exclusively one credential.`
+    );
+  } else if (requestedMode !== void 0 && harness.supportedCredentialModes.includes(requestedMode)) {
+    const expectedSlot = harness.credentials[requestedMode];
+    if (expectedSlot !== void 0) {
+      const expectedVar = expectedSlot.containerEnvVar;
+      const presentOther = presentOwn.find((name) => name !== expectedVar);
+      if (presentOther !== void 0) {
+        problems.push(
+          `${harnessId} requested "${requestedMode}" mode (${expectedVar}), but received ${presentOther}; refusing to silently fall back between credential modes.`
+        );
+      } else if (!(expectedVar in env) || !hasValue(env[expectedVar])) {
+        problems.push(`${expectedVar} is missing or empty, so ${harnessId} cannot authenticate in "${requestedMode}" mode.`);
+      } else if (harnessId === "claude-code") {
+        const prefixProblem = checkClaudePrefixMismatch(requestedMode, env[expectedVar]);
+        if (prefixProblem !== void 0) problems.push(`${expectedVar}: ${prefixProblem}.`);
+      }
+    }
+  } else if (presentOwn.length === 0) {
+    problems.push(`${ownContainerVars.join(" or ")} is missing, so ${harnessId} cannot authenticate.`);
+  } else {
+    const activeVar = presentOwn[0];
+    if (activeVar !== void 0 && !hasValue(env[activeVar])) {
+      problems.push(`${activeVar} is empty, so ${harnessId} cannot authenticate.`);
+    } else if (harnessId === "claude-code" && activeVar !== void 0) {
+      const mode = activeVar === harness.credentials.subscription?.containerEnvVar ? "subscription" : "api-key";
+      const prefixProblem = checkClaudePrefixMismatch(mode, env[activeVar] ?? "");
+      if (prefixProblem !== void 0) problems.push(`${activeVar}: ${prefixProblem}.`);
+    }
+  }
+  return problems;
+};
+
+// src/core/harness-runner.ts
+var KNOWN_ROUTING_PREFIXES2 = /* @__PURE__ */ new Set([
+  "openrouter",
+  "anthropic",
+  "openai",
+  "google",
+  "gemini",
+  "models",
+  "deepseek",
+  "x-ai",
+  "xai",
+  "meta-llama",
+  "mistralai",
+  "qwen",
+  "cohere",
+  "vertex",
+  "bedrock",
+  "azure"
+]);
+var EFFORT_SUFFIX_NAMES = /* @__PURE__ */ new Set(["none", "low", "medium", "high", "xhigh", "max"]);
+var parseModelIdentity = (modelId) => {
+  const trimmed2 = modelId.trim();
+  if (trimmed2 === "") return { raw: modelId, base: "" };
+  let normalized = trimmed2.toLowerCase();
+  const segments = normalized.split("/").filter((segment) => segment.length > 0);
+  while (segments.length > 1 && KNOWN_ROUTING_PREFIXES2.has(segments[0] ?? "")) {
+    segments.shift();
+  }
+  normalized = segments.join("/");
+  let snapshot;
+  let contextWindow;
+  let effort;
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const bracketMatch = /\[([^\]]+)\]$/.exec(normalized);
+    if (bracketMatch !== null) {
+      contextWindow ??= bracketMatch[1]?.trim();
+      normalized = normalized.slice(0, bracketMatch.index).trim();
+      changed = true;
+      continue;
+    }
+    const parenEffort = /\s*\((none|low|medium|high|xhigh|max)\)$/.exec(normalized);
+    if (parenEffort !== null) {
+      effort ??= parenEffort[1];
+      normalized = normalized.slice(0, parenEffort.index).trim();
+      changed = true;
+      continue;
+    }
+    const colonIndex = normalized.lastIndexOf(":");
+    if (colonIndex > 0) {
+      const suffix = normalized.slice(colonIndex + 1);
+      if (EFFORT_SUFFIX_NAMES.has(suffix)) {
+        effort ??= suffix;
+        normalized = normalized.slice(0, colonIndex);
+        changed = true;
+        continue;
+      }
+    }
+    const isoDate = /-(\d{4}-\d{2}-\d{2})$/.exec(normalized);
+    if (isoDate !== null) {
+      snapshot ??= isoDate[1]?.replaceAll("-", "");
+      normalized = normalized.slice(0, isoDate.index);
+      changed = true;
+      continue;
+    }
+    const compactDate = /-(\d{8})$/.exec(normalized);
+    if (compactDate !== null) {
+      snapshot ??= compactDate[1];
+      normalized = normalized.slice(0, compactDate.index);
+      changed = true;
+      continue;
+    }
+    const dashEffort = /-(none|low|medium|high|xhigh|max)$/.exec(normalized);
+    if (dashEffort !== null) {
+      effort ??= dashEffort[1];
+      normalized = normalized.slice(0, dashEffort.index);
+      changed = true;
+    }
+  }
+  const base = normalized.replace(/(\d)\.(\d)/g, "$1-$2");
+  return {
+    raw: modelId,
+    base,
+    ...snapshot !== void 0 ? { snapshot } : {},
+    ...contextWindow !== void 0 ? { contextWindow } : {},
+    ...effort !== void 0 ? { effort } : {}
+  };
+};
+var matchesAnsweringModel = (requested, reported, options) => {
+  const req = parseModelIdentity(requested);
+  const rep = parseModelIdentity(reported);
+  if (req.base === "" || rep.base === "") return false;
+  if (req.base !== rep.base) return false;
+  if (req.snapshot !== void 0 && rep.snapshot !== req.snapshot) {
+    return false;
+  }
+  if (req.contextWindow !== void 0 && rep.contextWindow !== void 0 && req.contextWindow !== rep.contextWindow) {
+    return false;
+  }
+  const requiredEffort = req.effort ?? options?.expectedEffort;
+  if (requiredEffort !== void 0 && rep.effort !== void 0 && requiredEffort !== rep.effort) {
+    return false;
+  }
+  return true;
+};
+var verifyAnsweringModel = (requestedModelId, evidence, options) => {
+  const { answeredBy, usageFor } = evidence;
+  const named2 = answeredBy.length > 0 ? answeredBy : usageFor;
+  if (named2.length === 0) {
+    return {
+      ok: false,
+      errorCode: "malformed-result",
+      detail: `harness answered without reporting an answering model, so "${requestedModelId}" could not be verified`
+    };
+  }
+  const matched = answeredBy.length > 0 ? answeredBy.every((model) => matchesAnsweringModel(requestedModelId, model, options)) : usageFor.some((model) => matchesAnsweringModel(requestedModelId, model, options));
+  if (!matched) {
+    return {
+      ok: false,
+      errorCode: "model-mismatch",
+      detail: `requested model "${requestedModelId}" but the harness reported ${named2.map((m) => `"${m}"`).join(", ")}`
+    };
+  }
+  return { ok: true, answeringModels: named2 };
+};
+var MODEL_UNAVAILABLE_CODES = /* @__PURE__ */ new Set([
+  "model_not_found",
+  "not_found_error",
+  "invalid_model",
+  "unknown_model"
+]);
+var MISSING_ACCESS_CODES = /* @__PURE__ */ new Set([
+  "authentication_error",
+  "authentication_failed",
+  "no_credential",
+  "permission_error",
+  "permission_denied",
+  "invalid_api_key",
+  "api_key_invalid",
+  "unauthenticated",
+  "unauthorized",
+  "auth_error"
+]);
+var UNAVAILABLE_PATTERN = /model[^\n]{0,60}(not[ _]found|not available|unavailable|does not exist|unknown|not supported|no access)|model_not_found|not_found_error|unknown model|invalid model|issue with the selected model|does not have access to model/i;
+var NO_ACCESS_PATTERN = /authenticat|unauthori[sz]ed|api[ _-]?key|invalid[ _]credential|permission[ _]denied|permission_error|\b401\b|\b403\b|not logged in|log ?in required|oauth|access token/i;
+var TIMEOUT_PATTERN = /\b(timed?\s*out|deadline exceeded|print[- ]timeout)\b/i;
+var classifyHarnessErrorText = (message, errorTypeOrCode) => {
+  const normalizedCode = errorTypeOrCode?.trim().toLowerCase();
+  if (normalizedCode !== void 0) {
+    if (MODEL_UNAVAILABLE_CODES.has(normalizedCode)) return "model-unavailable";
+    if (MISSING_ACCESS_CODES.has(normalizedCode)) return "missing-access";
+    if (normalizedCode === "timeout" || normalizedCode === "deadline_exceeded") return "timeout";
+    if (normalizedCode === "error_max_structured_output_retries") return "malformed-result";
+  }
+  if (UNAVAILABLE_PATTERN.test(message)) return "model-unavailable";
+  if (NO_ACCESS_PATTERN.test(message)) return "missing-access";
+  if (TIMEOUT_PATTERN.test(message)) return "timeout";
+  return "provider-error";
+};
+var buildLimitReport = (harnessId, limits, registry = getDefaultRegistry()) => {
+  const enforcement = registry.harnesses[harnessId].limitEnforcement;
+  return {
+    timeoutMs: limits.timeoutMs,
+    timeoutEnforcement: enforcement.timeout === "client-flag" ? "orchestrator-and-client-flag" : "orchestrator-abort",
+    maxTurns: limits.maxTurns,
+    maxTurnsEnforcement: enforcement.maxTurns,
+    maxBudgetUsd: limits.maxBudgetUsd,
+    maxBudgetUsdEnforcement: enforcement.maxBudgetUsd
+  };
+};
+var validateHarnessInvocation = (expectedHarness, invocation) => {
+  if (invocation.harness !== expectedHarness) {
+    return {
+      ok: false,
+      errorCode: "provider-error",
+      detail: `adapter "${expectedHarness}" cannot execute invocation for harness "${invocation.harness}"`
+    };
+  }
+  const rawModelId = invocation.modelId;
+  if (!isValidModelId(rawModelId)) {
+    return {
+      ok: false,
+      errorCode: "model-unavailable",
+      detail: `invalid model ID "${String(rawModelId)}"`
+    };
+  }
+  if (!isValidLimits(invocation.limits)) {
+    return {
+      ok: false,
+      errorCode: "provider-error",
+      detail: "execution limits require positive timeoutMs, positive integer maxTurns, and positive maxBudgetUsd"
+    };
+  }
+  const registry = invocation.registry ?? getDefaultRegistry();
+  const envProblems = validateContainerEnv(expectedHarness, invocation.env, invocation.credentialMode, registry);
+  if (envProblems.length > 0) {
+    return {
+      ok: false,
+      errorCode: "missing-access",
+      detail: envProblems.join(" ")
+    };
+  }
+  return void 0;
+};
+var parseJsonObjectLines = (lines) => lines.flatMap((line) => {
+  const trimmed2 = line.trim();
+  if (!trimmed2.startsWith("{")) return [];
+  try {
+    const value2 = JSON.parse(trimmed2);
+    return isRecord(value2) ? [value2] : [];
+  } catch {
+    return [];
+  }
+});
+var resolveStructuredOutput = (text2, nativeStructured, schemaRequested) => {
+  if (nativeStructured !== void 0) {
+    return { ok: true, structuredOutput: nativeStructured };
+  }
+  if (!schemaRequested) {
+    return { ok: true };
+  }
+  try {
+    const parsed = JSON.parse(text2.trim());
+    return { ok: true, structuredOutput: parsed };
+  } catch {
+    return { ok: false, detail: "harness returned non-JSON output when a JSON output schema was required" };
+  }
+};
+
 // src/core/live-evidence.ts
 var SYNTHETIC = "<synthetic>";
 var parseEvents = (lines) => lines.flatMap((line) => {
@@ -12051,6 +12351,27 @@ var parseEvents = (lines) => lines.flatMap((line) => {
   }
 });
 var unique = (values) => [...new Set(values)];
+var asNonEmptyString = (value2) => typeof value2 === "string" && value2.trim() !== "" ? value2.trim() : void 0;
+var combineProviderAndModel = (providerId, modelId) => {
+  if (modelId === void 0) return void 0;
+  if (providerId === void 0) return modelId;
+  const prefix = `${providerId.toLowerCase()}/`;
+  return modelId.toLowerCase().startsWith(prefix) ? modelId : `${providerId}/${modelId}`;
+};
+var extractOpenCodeModelFromRecord = (record) => {
+  const direct = asNonEmptyString(record.model);
+  if (direct !== void 0) return direct;
+  const modelId = asNonEmptyString(record.modelID) ?? asNonEmptyString(record.model_id);
+  const providerId = asNonEmptyString(record.providerID) ?? asNonEmptyString(record.provider_id);
+  const combined = combineProviderAndModel(providerId, modelId);
+  if (combined !== void 0) return combined;
+  if (isRecord(record.metadata)) {
+    const openrouterMeta = isRecord(record.metadata.openrouter) ? record.metadata.openrouter : void 0;
+    const metaModel = asNonEmptyString(openrouterMeta?.model) ?? asNonEmptyString(record.metadata.model);
+    if (metaModel !== void 0) return metaModel;
+  }
+  return void 0;
+};
 var readClaudeEvidence = (all11) => {
   const init = all11.find((event) => event.type === "system" && event.subtype === "init");
   const result2 = all11.findLast((event) => event.type === "result");
@@ -12069,25 +12390,73 @@ var readClaudeEvidence = (all11) => {
 };
 var readCodexEvidence = (all11) => {
   const answeredBy = [];
-  for (const event of all11) {
-    if (typeof event.model === "string" && event.model.trim() !== "") answeredBy.push(event.model);
-    if (isRecord(event.turn) && typeof event.turn.model === "string" && event.turn.model.trim() !== "") {
-      answeredBy.push(event.turn.model);
-    }
-  }
-  return { answeredBy: unique(answeredBy), usageFor: [] };
-};
-var readAntigravityEvidence = (all11) => {
-  const answeredBy = [];
+  const usageFor = [];
   let clientVersion;
+  let turns = 0;
   for (const event of all11) {
-    if (event.type === "init" && typeof event.version === "string") clientVersion = event.version;
-    if (typeof event.model === "string" && event.model.trim() !== "") answeredBy.push(event.model);
+    if (event.type === "thread.started") {
+      clientVersion ??= asNonEmptyString(event.cli_version) ?? asNonEmptyString(event.codex_version);
+    }
+    const direct = asNonEmptyString(event.model);
+    if (direct !== void 0) answeredBy.push(direct);
+    if (isRecord(event.turn)) {
+      const turnModel = asNonEmptyString(event.turn.model);
+      if (turnModel !== void 0) answeredBy.push(turnModel);
+    }
+    if (event.type === "item.completed" && isRecord(event.item) && event.item.type === "agent_message") {
+      const itemModel = asNonEmptyString(event.item.model);
+      if (itemModel !== void 0) answeredBy.push(itemModel);
+    }
+    if (event.type === "turn.completed") {
+      turns += 1;
+      const respModel = isRecord(event.response) ? asNonEmptyString(event.response.model) : void 0;
+      if (respModel !== void 0) {
+        answeredBy.push(respModel);
+        usageFor.push(respModel);
+      }
+      const usageMap = isRecord(event.modelUsage) ? event.modelUsage : isRecord(event.model_usage) ? event.model_usage : void 0;
+      if (usageMap !== void 0) {
+        for (const key of Object.keys(usageMap)) usageFor.push(key);
+      }
+    } else if (event.type === "response.completed" && isRecord(event.response)) {
+      const respModel = asNonEmptyString(event.response.model);
+      if (respModel !== void 0) {
+        answeredBy.push(respModel);
+        usageFor.push(respModel);
+      }
+    }
   }
   return {
     ...clientVersion !== void 0 ? { clientVersion } : {},
     answeredBy: unique(answeredBy),
-    usageFor: []
+    usageFor: unique(usageFor),
+    ...turns > 0 ? { turns } : {}
+  };
+};
+var readAntigravityEvidence = (all11) => {
+  const answeredBy = [];
+  const usageFor = [];
+  let clientVersion;
+  for (const event of all11) {
+    if (event.type === "init") {
+      clientVersion ??= asNonEmptyString(event.cli_version) ?? asNonEmptyString(event.version);
+    }
+    const direct = asNonEmptyString(event.model);
+    if (direct !== void 0) answeredBy.push(direct);
+    if (event.type === "assistant" || event.type === "message" && event.role === "assistant") {
+      const msgModel = isRecord(event.message) ? asNonEmptyString(event.message.model) : void 0;
+      if (msgModel !== void 0) answeredBy.push(msgModel);
+    }
+    if (event.type === "result" && isRecord(event.stats) && isRecord(event.stats.models)) {
+      for (const modelId of Object.keys(event.stats.models)) {
+        if (modelId.trim() !== "") usageFor.push(modelId);
+      }
+    }
+  }
+  return {
+    ...clientVersion !== void 0 ? { clientVersion } : {},
+    answeredBy: unique(answeredBy),
+    usageFor: unique(usageFor)
   };
 };
 var readOpenCodeEvidence = (all11) => {
@@ -12095,13 +12464,16 @@ var readOpenCodeEvidence = (all11) => {
   let costUsd;
   for (const event of all11) {
     if (event.type === "step_finish" && isRecord(event.part)) {
-      if (typeof event.part.model === "string" && event.part.model.trim() !== "") {
-        answeredBy.push(event.part.model);
-      }
       if (typeof event.part.cost === "number") {
         costUsd = (costUsd ?? 0) + event.part.cost;
       }
     }
+    const fromPart = isRecord(event.part) ? extractOpenCodeModelFromRecord(event.part) : void 0;
+    const fromMessage = isRecord(event.message) ? extractOpenCodeModelFromRecord(event.message) : void 0;
+    const fromInfo = isRecord(event.info) ? extractOpenCodeModelFromRecord(event.info) : void 0;
+    const fromEvent = extractOpenCodeModelFromRecord(event);
+    const model = fromPart ?? fromMessage ?? fromInfo ?? fromEvent;
+    if (model !== void 0) answeredBy.push(model);
   }
   return {
     answeredBy: unique(answeredBy),
@@ -12132,7 +12504,7 @@ var checkAnsweringModel = (harness, lines, requestedModelId) => {
       detail: `the harness answered but did not report which model answered, so "${requestedModelId}" is not confirmed`
     };
   }
-  const matched = answeredBy.length > 0 ? answeredBy.every((reported) => matchesRequestedModel(requestedModelId, reported)) : usageFor.some((reported) => matchesRequestedModel(requestedModelId, reported));
+  const matched = answeredBy.length > 0 ? answeredBy.every((reported) => matchesAnsweringModel(requestedModelId, reported)) : usageFor.some((reported) => matchesAnsweringModel(requestedModelId, reported));
   if (!matched) {
     return {
       ok: false,
@@ -78457,307 +78829,6 @@ var forceRemoveContainer = async (runtime5, containerId) => {
   await execFileAsync(runtime5, ["rm", "-f", containerId]);
 };
 
-// src/core/harness-credentials.ts
-var hasValue = (value2) => value2 !== void 0 && value2.trim() !== "";
-var CLAUDE_API_KEY_PREFIX = ["sk", "ant", "api"].join("-");
-var CLAUDE_OAUTH_TOKEN_PREFIX = ["sk", "ant", "oat"].join("-");
-var checkClaudePrefixMismatch = (mode, value2) => {
-  const trimmed2 = value2.trim();
-  if (mode === "subscription" && trimmed2.startsWith(CLAUDE_API_KEY_PREFIX)) {
-    return "credential mismatch: an API key is stored in the subscription token slot";
-  }
-  if (mode === "api-key" && trimmed2.startsWith(CLAUDE_OAUTH_TOKEN_PREFIX)) {
-    return "credential mismatch: a subscription token is stored in the API key slot";
-  }
-  return void 0;
-};
-var containerVarsForHarness = (harness) => harness.supportedCredentialModes.flatMap((mode) => {
-  const slot = harness.credentials[mode];
-  return slot === void 0 ? [] : [slot.containerEnvVar];
-});
-var validateContainerEnv = (harnessId, env, requestedMode, registry = getDefaultRegistry()) => {
-  const harness = registry.harnesses[harnessId];
-  const problems = [];
-  if (requestedMode !== void 0 && !harness.supportedCredentialModes.includes(requestedMode)) {
-    problems.push(
-      `Harness "${harnessId}" does not support "${requestedMode}" credential mode (supported: ${harness.supportedCredentialModes.join(", ")}).`
-    );
-  }
-  const ownContainerVars = containerVarsForHarness(harness);
-  const allProviderVars = allProviderCredentialNames(registry);
-  for (const name of Object.keys(env)) {
-    if (isGitHubCredentialName(name)) {
-      problems.push(`${name} is a GitHub credential and must never reach a model container.`);
-    } else if (!ownContainerVars.includes(name) && (allProviderVars.includes(name) || SECRET_NAME.test(name))) {
-      problems.push(`${name} is not ${harnessId}'s credential and must not reach its container.`);
-    }
-  }
-  const presentOwn = ownContainerVars.filter((name) => name in env);
-  if (presentOwn.length > 1) {
-    problems.push(
-      `${presentOwn.join(" and ")} are both present in ${harnessId}'s container environment; pass exclusively one credential.`
-    );
-  } else if (requestedMode !== void 0 && harness.supportedCredentialModes.includes(requestedMode)) {
-    const expectedSlot = harness.credentials[requestedMode];
-    if (expectedSlot !== void 0) {
-      const expectedVar = expectedSlot.containerEnvVar;
-      const presentOther = presentOwn.find((name) => name !== expectedVar);
-      if (presentOther !== void 0) {
-        problems.push(
-          `${harnessId} requested "${requestedMode}" mode (${expectedVar}), but received ${presentOther}; refusing to silently fall back between credential modes.`
-        );
-      } else if (!(expectedVar in env) || !hasValue(env[expectedVar])) {
-        problems.push(`${expectedVar} is missing or empty, so ${harnessId} cannot authenticate in "${requestedMode}" mode.`);
-      } else if (harnessId === "claude-code") {
-        const prefixProblem = checkClaudePrefixMismatch(requestedMode, env[expectedVar]);
-        if (prefixProblem !== void 0) problems.push(`${expectedVar}: ${prefixProblem}.`);
-      }
-    }
-  } else if (presentOwn.length === 0) {
-    problems.push(`${ownContainerVars.join(" or ")} is missing, so ${harnessId} cannot authenticate.`);
-  } else {
-    const activeVar = presentOwn[0];
-    if (activeVar !== void 0 && !hasValue(env[activeVar])) {
-      problems.push(`${activeVar} is empty, so ${harnessId} cannot authenticate.`);
-    } else if (harnessId === "claude-code" && activeVar !== void 0) {
-      const mode = activeVar === harness.credentials.subscription?.containerEnvVar ? "subscription" : "api-key";
-      const prefixProblem = checkClaudePrefixMismatch(mode, env[activeVar] ?? "");
-      if (prefixProblem !== void 0) problems.push(`${activeVar}: ${prefixProblem}.`);
-    }
-  }
-  return problems;
-};
-
-// src/core/harness-runner.ts
-var KNOWN_ROUTING_PREFIXES2 = /* @__PURE__ */ new Set([
-  "openrouter",
-  "anthropic",
-  "openai",
-  "google",
-  "gemini",
-  "models",
-  "deepseek",
-  "x-ai",
-  "xai",
-  "meta-llama",
-  "mistralai",
-  "qwen",
-  "cohere",
-  "vertex",
-  "bedrock",
-  "azure"
-]);
-var EFFORT_SUFFIX_NAMES = /* @__PURE__ */ new Set(["none", "low", "medium", "high", "xhigh", "max"]);
-var parseModelIdentity = (modelId) => {
-  const trimmed2 = modelId.trim();
-  if (trimmed2 === "") return { raw: modelId, base: "" };
-  let normalized = trimmed2.toLowerCase();
-  const segments = normalized.split("/").filter((segment) => segment.length > 0);
-  while (segments.length > 1 && KNOWN_ROUTING_PREFIXES2.has(segments[0] ?? "")) {
-    segments.shift();
-  }
-  normalized = segments.join("/");
-  let snapshot;
-  let contextWindow;
-  let effort;
-  let changed = true;
-  while (changed) {
-    changed = false;
-    const bracketMatch = /\[([^\]]+)\]$/.exec(normalized);
-    if (bracketMatch !== null) {
-      contextWindow ??= bracketMatch[1]?.trim();
-      normalized = normalized.slice(0, bracketMatch.index).trim();
-      changed = true;
-      continue;
-    }
-    const parenEffort = /\s*\((none|low|medium|high|xhigh|max)\)$/.exec(normalized);
-    if (parenEffort !== null) {
-      effort ??= parenEffort[1];
-      normalized = normalized.slice(0, parenEffort.index).trim();
-      changed = true;
-      continue;
-    }
-    const colonIndex = normalized.lastIndexOf(":");
-    if (colonIndex > 0) {
-      const suffix = normalized.slice(colonIndex + 1);
-      if (EFFORT_SUFFIX_NAMES.has(suffix)) {
-        effort ??= suffix;
-        normalized = normalized.slice(0, colonIndex);
-        changed = true;
-        continue;
-      }
-    }
-    const isoDate = /-(\d{4}-\d{2}-\d{2})$/.exec(normalized);
-    if (isoDate !== null) {
-      snapshot ??= isoDate[1]?.replaceAll("-", "");
-      normalized = normalized.slice(0, isoDate.index);
-      changed = true;
-      continue;
-    }
-    const compactDate = /-(\d{8})$/.exec(normalized);
-    if (compactDate !== null) {
-      snapshot ??= compactDate[1];
-      normalized = normalized.slice(0, compactDate.index);
-      changed = true;
-      continue;
-    }
-    const dashEffort = /-(none|low|medium|high|xhigh|max)$/.exec(normalized);
-    if (dashEffort !== null) {
-      effort ??= dashEffort[1];
-      normalized = normalized.slice(0, dashEffort.index);
-      changed = true;
-    }
-  }
-  const base = normalized.replace(/(\d)\.(\d)/g, "$1-$2");
-  return {
-    raw: modelId,
-    base,
-    ...snapshot !== void 0 ? { snapshot } : {},
-    ...contextWindow !== void 0 ? { contextWindow } : {},
-    ...effort !== void 0 ? { effort } : {}
-  };
-};
-var matchesAnsweringModel = (requested, reported, options) => {
-  const req = parseModelIdentity(requested);
-  const rep = parseModelIdentity(reported);
-  if (req.base === "" || rep.base === "") return false;
-  if (req.base !== rep.base) return false;
-  if (req.snapshot !== void 0 && rep.snapshot !== req.snapshot) {
-    return false;
-  }
-  if (req.contextWindow !== void 0 && rep.contextWindow !== void 0 && req.contextWindow !== rep.contextWindow) {
-    return false;
-  }
-  const requiredEffort = req.effort ?? options?.expectedEffort;
-  if (requiredEffort !== void 0 && rep.effort !== void 0 && requiredEffort !== rep.effort) {
-    return false;
-  }
-  return true;
-};
-var verifyAnsweringModel = (requestedModelId, evidence, options) => {
-  const { answeredBy, usageFor } = evidence;
-  const named2 = answeredBy.length > 0 ? answeredBy : usageFor;
-  if (named2.length === 0) {
-    return {
-      ok: false,
-      errorCode: "malformed-result",
-      detail: `harness answered without reporting an answering model, so "${requestedModelId}" could not be verified`
-    };
-  }
-  const matched = answeredBy.length > 0 ? answeredBy.every((model) => matchesAnsweringModel(requestedModelId, model, options)) : usageFor.some((model) => matchesAnsweringModel(requestedModelId, model, options));
-  if (!matched) {
-    return {
-      ok: false,
-      errorCode: "model-mismatch",
-      detail: `requested model "${requestedModelId}" but the harness reported ${named2.map((m) => `"${m}"`).join(", ")}`
-    };
-  }
-  return { ok: true, answeringModels: named2 };
-};
-var MODEL_UNAVAILABLE_CODES = /* @__PURE__ */ new Set([
-  "model_not_found",
-  "not_found_error",
-  "invalid_model",
-  "unknown_model"
-]);
-var MISSING_ACCESS_CODES = /* @__PURE__ */ new Set([
-  "authentication_error",
-  "authentication_failed",
-  "no_credential",
-  "permission_error",
-  "permission_denied",
-  "invalid_api_key",
-  "api_key_invalid",
-  "unauthenticated",
-  "unauthorized",
-  "auth_error"
-]);
-var UNAVAILABLE_PATTERN = /model[^\n]{0,60}(not[ _]found|not available|unavailable|does not exist|unknown|not supported|no access)|model_not_found|not_found_error|unknown model|invalid model|issue with the selected model|does not have access to model/i;
-var NO_ACCESS_PATTERN = /authenticat|unauthori[sz]ed|api[ _-]?key|invalid[ _]credential|permission[ _]denied|permission_error|\b401\b|\b403\b|not logged in|log ?in required|oauth|access token/i;
-var TIMEOUT_PATTERN = /\b(timed?\s*out|deadline exceeded|print[- ]timeout)\b/i;
-var classifyHarnessErrorText = (message, errorTypeOrCode) => {
-  const normalizedCode = errorTypeOrCode?.trim().toLowerCase();
-  if (normalizedCode !== void 0) {
-    if (MODEL_UNAVAILABLE_CODES.has(normalizedCode)) return "model-unavailable";
-    if (MISSING_ACCESS_CODES.has(normalizedCode)) return "missing-access";
-    if (normalizedCode === "timeout" || normalizedCode === "deadline_exceeded") return "timeout";
-    if (normalizedCode === "error_max_structured_output_retries") return "malformed-result";
-  }
-  if (UNAVAILABLE_PATTERN.test(message)) return "model-unavailable";
-  if (NO_ACCESS_PATTERN.test(message)) return "missing-access";
-  if (TIMEOUT_PATTERN.test(message)) return "timeout";
-  return "provider-error";
-};
-var buildLimitReport = (harnessId, limits, registry = getDefaultRegistry()) => {
-  const enforcement = registry.harnesses[harnessId].limitEnforcement;
-  return {
-    timeoutMs: limits.timeoutMs,
-    timeoutEnforcement: enforcement.timeout === "client-flag" ? "orchestrator-and-client-flag" : "orchestrator-abort",
-    maxTurns: limits.maxTurns,
-    maxTurnsEnforcement: enforcement.maxTurns,
-    maxBudgetUsd: limits.maxBudgetUsd,
-    maxBudgetUsdEnforcement: enforcement.maxBudgetUsd
-  };
-};
-var validateHarnessInvocation = (expectedHarness, invocation) => {
-  if (invocation.harness !== expectedHarness) {
-    return {
-      ok: false,
-      errorCode: "provider-error",
-      detail: `adapter "${expectedHarness}" cannot execute invocation for harness "${invocation.harness}"`
-    };
-  }
-  const rawModelId = invocation.modelId;
-  if (!isValidModelId(rawModelId)) {
-    return {
-      ok: false,
-      errorCode: "model-unavailable",
-      detail: `invalid model ID "${String(rawModelId)}"`
-    };
-  }
-  if (!isValidLimits(invocation.limits)) {
-    return {
-      ok: false,
-      errorCode: "provider-error",
-      detail: "execution limits require positive timeoutMs, positive integer maxTurns, and positive maxBudgetUsd"
-    };
-  }
-  const registry = invocation.registry ?? getDefaultRegistry();
-  const envProblems = validateContainerEnv(expectedHarness, invocation.env, invocation.credentialMode, registry);
-  if (envProblems.length > 0) {
-    return {
-      ok: false,
-      errorCode: "missing-access",
-      detail: envProblems.join(" ")
-    };
-  }
-  return void 0;
-};
-var parseJsonObjectLines = (lines) => lines.flatMap((line) => {
-  const trimmed2 = line.trim();
-  if (!trimmed2.startsWith("{")) return [];
-  try {
-    const value2 = JSON.parse(trimmed2);
-    return isRecord(value2) ? [value2] : [];
-  } catch {
-    return [];
-  }
-});
-var resolveStructuredOutput = (text2, nativeStructured, schemaRequested) => {
-  if (nativeStructured !== void 0) {
-    return { ok: true, structuredOutput: nativeStructured };
-  }
-  if (!schemaRequested) {
-    return { ok: true };
-  }
-  try {
-    const parsed = JSON.parse(text2.trim());
-    return { ok: true, structuredOutput: parsed };
-  } catch {
-    return { ok: false, detail: "harness returned non-JSON output when a JSON output schema was required" };
-  }
-};
-
 // src/adapters/shell-quote.ts
 var shellQuote2 = (value2) => `'${value2.replaceAll("'", "'\\''")}'`;
 
@@ -79844,7 +79915,7 @@ var OPENCODE_TOOL_ARG_FIELDS = {
 };
 var OPENROUTER_UNAVAILABLE_PATTERN = /no endpoints found|zero data retention|not a valid model|providermodelnotfound|modelnotfound/i;
 var asString4 = (value2) => typeof value2 === "string" ? value2 : void 0;
-var asNonEmptyString = (value2) => typeof value2 === "string" && value2.trim() !== "" ? value2.trim() : void 0;
+var asNonEmptyString2 = (value2) => typeof value2 === "string" && value2.trim() !== "" ? value2.trim() : void 0;
 var asFiniteNumber4 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
 var unique5 = (values) => [...new Set(values)];
 var sumUsd = (value2) => Number(value2.toPrecision(12));
@@ -79906,9 +79977,9 @@ var parseNestedResponseBody = (rawBody) => {
     const parsed = JSON.parse(trimmed2);
     if (!isRecord(parsed)) return {};
     const errObj = isRecord(parsed.error) ? parsed.error : parsed;
-    const message = asNonEmptyString(errObj.message);
+    const message = asNonEmptyString2(errObj.message);
     const rawCode = errObj.code;
-    const code = typeof rawCode === "string" ? rawCode : typeof rawCode === "number" ? String(rawCode) : asNonEmptyString(errObj.type);
+    const code = typeof rawCode === "string" ? rawCode : typeof rawCode === "number" ? String(rawCode) : asNonEmptyString2(errObj.type);
     const statusCode = asFiniteNumber4(errObj.status) ?? asFiniteNumber4(rawCode);
     return {
       ...message !== void 0 ? { message } : {},
@@ -79927,8 +79998,8 @@ var extractOpenCodeError = (event) => {
   const errObj = isRecord(rawErr) ? rawErr : void 0;
   const dataObj = errObj !== void 0 && isRecord(errObj.data) ? errObj.data : void 0;
   const bodyDetails = parseNestedResponseBody(asString4(dataObj?.responseBody) ?? asString4(errObj?.responseBody));
-  const name = asNonEmptyString(errObj?.name);
-  const primaryMessage = asNonEmptyString(dataObj?.message) ?? asNonEmptyString(errObj?.message) ?? asNonEmptyString(event.message);
+  const name = asNonEmptyString2(errObj?.name);
+  const primaryMessage = asNonEmptyString2(dataObj?.message) ?? asNonEmptyString2(errObj?.message) ?? asNonEmptyString2(event.message);
   const bodyMessage = bodyDetails.message;
   let message;
   if (primaryMessage !== void 0 && bodyMessage !== void 0 && !primaryMessage.includes(bodyMessage)) {
@@ -79936,7 +80007,7 @@ var extractOpenCodeError = (event) => {
   } else {
     message = primaryMessage ?? bodyMessage ?? name ?? "opencode error";
   }
-  const rawCode = asNonEmptyString(dataObj?.code) ?? asNonEmptyString(dataObj?.type) ?? asNonEmptyString(errObj?.code) ?? asNonEmptyString(errObj?.type) ?? asNonEmptyString(event.code) ?? bodyDetails.code;
+  const rawCode = asNonEmptyString2(dataObj?.code) ?? asNonEmptyString2(dataObj?.type) ?? asNonEmptyString2(errObj?.code) ?? asNonEmptyString2(errObj?.type) ?? asNonEmptyString2(event.code) ?? bodyDetails.code;
   const statusCode = asFiniteNumber4(dataObj?.statusCode) ?? asFiniteNumber4(dataObj?.status) ?? asFiniteNumber4(errObj?.statusCode) ?? asFiniteNumber4(event.statusCode) ?? bodyDetails.statusCode;
   return {
     message,
@@ -79957,22 +80028,22 @@ var classifyOpenCodeError = (details) => {
   if (OPENROUTER_UNAVAILABLE_PATTERN.test(details.message)) return "model-unavailable";
   return classifyHarnessErrorText(details.message, details.code);
 };
-var combineProviderAndModel = (providerId, modelId) => {
+var combineProviderAndModel2 = (providerId, modelId) => {
   if (modelId === void 0) return void 0;
   if (providerId === void 0) return modelId;
   const prefix = `${providerId.toLowerCase()}/`;
   return modelId.toLowerCase().startsWith(prefix) ? modelId : `${providerId}/${modelId}`;
 };
 var extractModelFromRecord = (record) => {
-  const direct = asNonEmptyString(record.model);
+  const direct = asNonEmptyString2(record.model);
   if (direct !== void 0) return direct;
-  const modelId = asNonEmptyString(record.modelID) ?? asNonEmptyString(record.model_id);
-  const providerId = asNonEmptyString(record.providerID) ?? asNonEmptyString(record.provider_id);
-  const combined = combineProviderAndModel(providerId, modelId);
+  const modelId = asNonEmptyString2(record.modelID) ?? asNonEmptyString2(record.model_id);
+  const providerId = asNonEmptyString2(record.providerID) ?? asNonEmptyString2(record.provider_id);
+  const combined = combineProviderAndModel2(providerId, modelId);
   if (combined !== void 0) return combined;
   if (isRecord(record.metadata)) {
     const openrouterMeta = isRecord(record.metadata.openrouter) ? record.metadata.openrouter : void 0;
-    const metaModel = asNonEmptyString(openrouterMeta?.model) ?? asNonEmptyString(record.metadata.model);
+    const metaModel = asNonEmptyString2(openrouterMeta?.model) ?? asNonEmptyString2(record.metadata.model);
     if (metaModel !== void 0) return metaModel;
   }
   return void 0;
@@ -80107,9 +80178,9 @@ var extractOpenCodeEvidence = (events) => {
   const usageFor = [];
   let turns = 0;
   for (const event of events) {
-    clientVersion ??= asNonEmptyString(event.version) ?? asNonEmptyString(event.cli_version);
+    clientVersion ??= asNonEmptyString2(event.version) ?? asNonEmptyString2(event.cli_version);
     const part = isRecord(event.part) ? event.part : void 0;
-    sessionId ??= asNonEmptyString(event.sessionID) ?? asNonEmptyString(event.session_id) ?? asNonEmptyString(part?.sessionID);
+    sessionId ??= asNonEmptyString2(event.sessionID) ?? asNonEmptyString2(event.session_id) ?? asNonEmptyString2(part?.sessionID);
     if (event.type === "step_start") {
       continue;
     }
@@ -80171,7 +80242,7 @@ var parseOpenCodeStreamLine = (line) => {
   if (!isRecord(value2)) return [];
   const part = isRecord(value2.part) ? value2.part : void 0;
   if (value2.type === "step_start") {
-    const sessionId = asNonEmptyString(value2.sessionID) ?? asNonEmptyString(value2.session_id) ?? asNonEmptyString(part?.sessionID);
+    const sessionId = asNonEmptyString2(value2.sessionID) ?? asNonEmptyString2(value2.session_id) ?? asNonEmptyString2(part?.sessionID);
     return sessionId !== void 0 ? [{ type: "session_id", sessionId }] : [];
   }
   if (value2.type === "text" && part?.type === "text" && typeof part.text === "string") {
@@ -80181,7 +80252,7 @@ var parseOpenCodeStreamLine = (line) => {
     ];
   }
   if (value2.type === "tool_use" && part?.type === "tool") {
-    const toolName = asNonEmptyString(part.tool);
+    const toolName = asNonEmptyString2(part.tool);
     if (toolName === void 0) return [];
     const state = isRecord(part.state) ? part.state : void 0;
     if (state?.status !== "completed" || state.input === void 0) return [];
@@ -80266,7 +80337,7 @@ var opencodeAdapter = {
     const lastStepFinish = events.findLast((e) => e.type === "step_finish");
     if (lastStepFinish !== void 0) {
       const part = isRecord(lastStepFinish.part) ? lastStepFinish.part : void 0;
-      const reason = asNonEmptyString(part?.reason)?.toLowerCase();
+      const reason = asNonEmptyString2(part?.reason)?.toLowerCase();
       if (reason === "error") {
         const errorRecord = part !== void 0 && part.error !== void 0 ? part : lastStepFinish.error !== void 0 ? lastStepFinish : { error: "opencode step finished with error" };
         const details = extractOpenCodeError(errorRecord);
