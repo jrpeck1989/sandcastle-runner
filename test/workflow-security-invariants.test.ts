@@ -57,6 +57,7 @@ interface JobDef {
   readonly environment?: string | { readonly name?: string };
   readonly "timeout-minutes"?: number;
   readonly permissions?: Record<string, string>;
+  readonly outputs?: Record<string, string>;
   readonly uses?: string;
   readonly secrets?: unknown;
   readonly steps?: readonly StepDef[];
@@ -330,6 +331,64 @@ describe("reusable 4-job delivery workflow (.github/workflows/delivery.yml)", ()
       expect(declaredSecrets.has(secretKey), `delivery.yml missing scaffold secret "${secretKey}"`).toBe(true);
     }
     expect(raw).not.toContain("secrets: inherit");
+  });
+
+  it("checks out _runner using job.workflow_repository and job.workflow_sha (never caller github.workflow_*) (SPEC-2)", () => {
+    const planJob = parsed.jobs["plan-claim"];
+    expect(planJob).toBeDefined();
+    const runnerCheckout = (planJob?.steps ?? []).find((step) => step.with?.path === "_runner");
+    expect(runnerCheckout).toBeDefined();
+    expect(runnerCheckout?.with?.repository).toBe("${{ job.workflow_repository }}");
+    expect(runnerCheckout?.with?.ref).toBe("${{ job.workflow_sha }}");
+    expect(raw).not.toContain("github.workflow_ref");
+    expect(raw).not.toContain("github.workflow_sha");
+  });
+
+  it("enforces fail-closed provider-separated DAG needs, approval gates, and config snapshot propagation (STD-2, SPEC-3, SPEC-6, STD-7)", () => {
+    const fixJobs = [
+      "engineer-fix-claude",
+      "engineer-fix-codex",
+      "engineer-fix-antigravity",
+      "engineer-fix-opencode",
+    ];
+    const implementJobs = [
+      "engineer-implement-claude",
+      "engineer-implement-codex",
+      "engineer-implement-antigravity",
+      "engineer-implement-opencode",
+    ];
+
+    for (const suffix of ["claude", "codex", "antigravity", "opencode"]) {
+      const reviewJob = parsed.jobs[`engineer-review-${suffix}`];
+      expect(reviewJob?.outputs?.needs_fix).toBeDefined();
+      expect(reviewJob?.outputs?.approved).toBeDefined();
+
+      const rereviewJob = parsed.jobs[`engineer-rereview-${suffix}`];
+      expect(rereviewJob?.outputs?.approved).toBeDefined();
+
+      const prWriterJob = parsed.jobs[`engineer-pr-writer-${suffix}`];
+      const prNeeds = Array.isArray(prWriterJob?.needs) ? prWriterJob.needs : [];
+      expect(prNeeds).toEqual(expect.arrayContaining(fixJobs));
+      expect(prWriterJob?.if).toContain(".outputs.approved == 'true'");
+    }
+
+    const publishJob = parsed.jobs.publish;
+    const pubNeeds = Array.isArray(publishJob?.needs) ? publishJob.needs : [];
+    expect(pubNeeds).toEqual(expect.arrayContaining([...implementJobs, ...fixJobs]));
+    expect(publishJob?.if).toContain("result == 'success'");
+    expect(publishJob?.if).toContain("engineer-pr-writer-claude");
+
+    // Downstream jobs read the consumer config snapshot from plan-claim's artifact, found through INPUT_ARTIFACT-DIR.
+    for (const jobId of Object.keys(parsed.jobs)) {
+      if (jobId === "plan-claim") continue;
+      const job = parsed.jobs[jobId];
+      const actionSteps = (job?.steps ?? []).filter((s) => (s.run ?? "").includes("action/index.js"));
+      expect(actionSteps.length, `${jobId} should have action steps`).toBeGreaterThan(0);
+      for (const step of actionSteps) {
+        expect(step.env?.["INPUT_ARTIFACT-DIR"], `${jobId} step "${step.name ?? ""}" must pass INPUT_ARTIFACT-DIR`).toBeDefined();
+        expect(step.env?.["INPUT_CONFIG-PATH"], `${jobId} step "${step.name ?? ""}" must not override the snapshot`).toBeUndefined();
+      }
+    }
   });
 });
 

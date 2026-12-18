@@ -3,17 +3,22 @@ name: Sandcastle Delivery (Reusable)
 # Reusable 4-job security-boundary delivery workflow for sandcastle-runner.
 #
 # Security boundaries:
-#   1. Plan & Claim: trusted release bundle only; short-lived GitHub App token
+#   1. Plan & Claim: trusted release bundle only (checked out strictly from
+#      job.workflow_repository @ job.workflow_sha); short-lived GitHub App token
 #      scoped strictly to read + issues:write (never contents/PR/checks write);
 #      verifies caller, actor, event, protected default branch, and eligibility;
-#      never executes candidate code.
+#      exports delivery-plan.json, the consumer config snapshot (runner-config.json),
+#      and repo-base.bundle; never executes candidate code.
 #   2. Engineer: ZERO GitHub tokens/credentials (`permissions: {}`); runs
-#      implement -> verify -> review <-> fix rounds with each agent in a fresh
-#      hardened container holding only its single provider credential and every
-#      verify step in a fresh secret-free container. Uses a single-provider fast
-#      path when all active roles share one provider, and expands into
-#      provider-separated jobs when roles use different providers so no job or
-#      container ever holds two providers' credentials at once.
+#      implement -> verify -> review <-> fix -> pr-writer with each agent in a
+#      fresh hardened container holding only its single provider credential and
+#      every verify step in a fresh secret-free container. Uses a single-provider
+#      fast path (full `maxFixCycles` loop) when all active roles share one
+#      provider, and expands into provider-separated jobs (1 bounded fix ->
+#      re-review cycle per run, failing closed if unapproved so unapproved code
+#      never reaches PR copy or Publish) when roles use different providers.
+#      NOTE: live Engineer is not implemented yet and fails closed; only
+#      `mode: simulated` runs end to end in CI today.
 #   3. Publish: trusted release bundle only; short-lived GitHub App token scoped
 #      to contents:write, pull-requests:write, issues:write (NEVER checks:write);
 #      validates ancestry, remote tips, redaction, and PR copy; saves branch and
@@ -47,7 +52,7 @@ on:
         required: false
         default: main
       stack-drain:
-        description: Run opt-in github-native stack sync after publication
+        description: Run opt-in github-native stack sync and drain checks after publication
         type: boolean
         required: false
         default: false
@@ -118,20 +123,11 @@ jobs:
       pr_writer_provider: ${{ steps.plan.outputs.pr_writer_provider }}
       stack_mode: ${{ steps.plan.outputs.stack_mode }}
     steps:
-      - name: Resolve trusted runner repository from workflow_ref
-        id: runner-ref
-        env:
-          WORKFLOW_REF: ${{ github.workflow_ref }}
-        run: |
-          set -eu
-          repo="${WORKFLOW_REF%%/.github/workflows/*}"
-          echo "repo=${repo}" >> "$GITHUB_OUTPUT"
-
       - name: Checkout trusted sandcastle-runner release bundle
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: ${{ steps.runner-ref.outputs.repo }}
-          ref: ${{ github.workflow_sha }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           path: _runner
           sparse-checkout: |
             action.yml
@@ -231,7 +227,7 @@ jobs:
             echo "stack_mode=${STACK_MODE}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Upload bounded delivery plan and base bundle artifact
+      - name: Upload bounded delivery plan, validated config snapshot, and base bundle artifact
         if: steps.plan.outputs.should_run == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -242,7 +238,7 @@ jobs:
   # ============================================================================
   # Job 2A: Single-Provider Fast Path Engineer (ZERO GitHub credentials)
   # Only ONE of these 4 mutually exclusive jobs runs when all active roles
-  # share a single provider, keeping strict single-provider isolation with 1 VM.
+  # share a single provider, executing the full maxFixCycles loop in 1 VM.
   # ============================================================================
   engineer-claude:
     name: Engineer (Claude single-provider)
@@ -254,6 +250,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions: {}
+    outputs:
+      approved: ${{ steps.eng.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -267,6 +265,7 @@ jobs:
           name: delivery-plan
           path: ${{ runner.temp }}/engineer-artifacts
       - name: Run Engineer (simulated, zero credentials)
+        id: eng-sim
         if: inputs.mode == 'simulated'
         env:
           INPUT_STAGE: engineer
@@ -277,6 +276,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Engineer (live, Claude-only credentials)
+        id: eng-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -289,7 +289,12 @@ jobs:
           SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
           SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: eng
+        env:
+          APPROVED: ${{ inputs.mode == 'live' && steps.eng-live.outputs.approved || steps.eng-sim.outputs.approved }}
+        run: echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
+      - if: steps.eng.outputs.approved == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
@@ -305,6 +310,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions: {}
+    outputs:
+      approved: ${{ steps.eng.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -318,6 +325,7 @@ jobs:
           name: delivery-plan
           path: ${{ runner.temp }}/engineer-artifacts
       - name: Run Engineer (simulated, zero credentials)
+        id: eng-sim
         if: inputs.mode == 'simulated'
         env:
           INPUT_STAGE: engineer
@@ -328,6 +336,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Engineer (live, Codex-only credentials)
+        id: eng-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -340,7 +349,12 @@ jobs:
           SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
           SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: eng
+        env:
+          APPROVED: ${{ inputs.mode == 'live' && steps.eng-live.outputs.approved || steps.eng-sim.outputs.approved }}
+        run: echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
+      - if: steps.eng.outputs.approved == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
@@ -356,6 +370,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions: {}
+    outputs:
+      approved: ${{ steps.eng.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -369,6 +385,7 @@ jobs:
           name: delivery-plan
           path: ${{ runner.temp }}/engineer-artifacts
       - name: Run Engineer (simulated, zero credentials)
+        id: eng-sim
         if: inputs.mode == 'simulated'
         env:
           INPUT_STAGE: engineer
@@ -379,6 +396,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Engineer (live, Antigravity-only credentials)
+        id: eng-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -390,7 +408,12 @@ jobs:
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: eng
+        env:
+          APPROVED: ${{ inputs.mode == 'live' && steps.eng-live.outputs.approved || steps.eng-sim.outputs.approved }}
+        run: echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
+      - if: steps.eng.outputs.approved == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
@@ -406,6 +429,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     permissions: {}
+    outputs:
+      approved: ${{ steps.eng.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -419,6 +444,7 @@ jobs:
           name: delivery-plan
           path: ${{ runner.temp }}/engineer-artifacts
       - name: Run Engineer (simulated, zero credentials)
+        id: eng-sim
         if: inputs.mode == 'simulated'
         env:
           INPUT_STAGE: engineer
@@ -429,6 +455,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Engineer (live, OpenCode-only credentials)
+        id: eng-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -440,16 +467,23 @@ jobs:
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - id: eng
+        env:
+          APPROVED: ${{ inputs.mode == 'live' && steps.eng-live.outputs.approved || steps.eng-sim.outputs.approved }}
+        run: echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
+      - if: steps.eng.outputs.approved == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
 
   # ============================================================================
-  # Job 2B: Provider-Separated Engineer Jobs (ZERO GitHub credentials)
-  # Runs ONLY when roles use different providers, ensuring no job or container
-  # ever holds two providers' credentials simultaneously.
+  # Job 2B: Provider-Separated Engineer Stages (ZERO GitHub credentials)
+  # Each job holds AT MOST ONE provider's credentials. Passes bounded artifacts
+  # (delivery-plan.json, runner-config.json, candidate.bundle, checkpoint.json)
+  # between implement -> review -> fix -> rereview -> pr-writer (1 bounded fix
+  # cycle per workflow run; fails closed if unapproved).
   # ============================================================================
   engineer-implement-claude:
     name: Engineer Implement (Claude)
@@ -668,12 +702,17 @@ jobs:
       needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
       needs.plan-claim.outputs.review_provider == 'claude-code' &&
       !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-implement-claude.result == 'success' ||
+       needs.engineer-implement-codex.result == 'success' ||
+       needs.engineer-implement-antigravity.result == 'success' ||
+       needs.engineer-implement-opencode.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
     outputs:
       needs_fix: ${{ steps.review.outputs.needs_fix }}
+      approved: ${{ steps.review.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -714,13 +753,17 @@ jobs:
       - id: review
         env:
           NEEDS_FIX: ${{ inputs.mode == 'live' && steps.review-live.outputs.needs_fix || steps.review-sim.outputs.needs_fix }}
-        run: echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+          APPROVED: ${{ inputs.mode == 'live' && steps.review-live.outputs.approved || steps.review-sim.outputs.approved }}
+        run: |
+          set -eu
+          echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+          echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-review
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
-      - if: steps.review.outputs.needs_fix != 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
+      - if: steps.review.outputs.approved == 'true' && steps.review.outputs.needs_fix != 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
@@ -742,12 +785,17 @@ jobs:
       needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
       needs.plan-claim.outputs.review_provider == 'codex' &&
       !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-implement-claude.result == 'success' ||
+       needs.engineer-implement-codex.result == 'success' ||
+       needs.engineer-implement-antigravity.result == 'success' ||
+       needs.engineer-implement-opencode.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
     outputs:
       needs_fix: ${{ steps.review.outputs.needs_fix }}
+      approved: ${{ steps.review.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -788,13 +836,17 @@ jobs:
       - id: review
         env:
           NEEDS_FIX: ${{ inputs.mode == 'live' && steps.review-live.outputs.needs_fix || steps.review-sim.outputs.needs_fix }}
-        run: echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+          APPROVED: ${{ inputs.mode == 'live' && steps.review-live.outputs.approved || steps.review-sim.outputs.approved }}
+        run: |
+          set -eu
+          echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+          echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-review
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
-      - if: steps.review.outputs.needs_fix != 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
+      - if: steps.review.outputs.approved == 'true' && steps.review.outputs.needs_fix != 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
@@ -816,12 +868,17 @@ jobs:
       needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
       needs.plan-claim.outputs.review_provider == 'antigravity' &&
       !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-implement-claude.result == 'success' ||
+       needs.engineer-implement-codex.result == 'success' ||
+       needs.engineer-implement-antigravity.result == 'success' ||
+       needs.engineer-implement-opencode.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
     outputs:
       needs_fix: ${{ steps.review.outputs.needs_fix }}
+      approved: ${{ steps.review.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -861,13 +918,17 @@ jobs:
       - id: review
         env:
           NEEDS_FIX: ${{ inputs.mode == 'live' && steps.review-live.outputs.needs_fix || steps.review-sim.outputs.needs_fix }}
-        run: echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+          APPROVED: ${{ inputs.mode == 'live' && steps.review-live.outputs.approved || steps.review-sim.outputs.approved }}
+        run: |
+          set -eu
+          echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+          echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-review
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
-      - if: steps.review.outputs.needs_fix != 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
+      - if: steps.review.outputs.approved == 'true' && steps.review.outputs.needs_fix != 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
@@ -889,12 +950,17 @@ jobs:
       needs.plan-claim.outputs.provider_mode == 'provider-separated' &&
       needs.plan-claim.outputs.review_provider == 'opencode' &&
       !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.engineer-implement-claude.result == 'success' ||
+       needs.engineer-implement-codex.result == 'success' ||
+       needs.engineer-implement-antigravity.result == 'success' ||
+       needs.engineer-implement-opencode.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
     outputs:
       needs_fix: ${{ steps.review.outputs.needs_fix }}
+      approved: ${{ steps.review.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -934,13 +1000,17 @@ jobs:
       - id: review
         env:
           NEEDS_FIX: ${{ inputs.mode == 'live' && steps.review-live.outputs.needs_fix || steps.review-sim.outputs.needs_fix }}
-        run: echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+          APPROVED: ${{ inputs.mode == 'live' && steps.review-live.outputs.approved || steps.review-sim.outputs.approved }}
+        run: |
+          set -eu
+          echo "needs_fix=${NEEDS_FIX}" >> "$GITHUB_OUTPUT"
+          echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-review
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
-      - if: steps.review.outputs.needs_fix != 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
+      - if: steps.review.outputs.approved == 'true' && steps.review.outputs.needs_fix != 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
@@ -962,10 +1032,10 @@ jobs:
       needs.plan-claim.outputs.fix_provider == 'claude-code' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (needs.engineer-review-claude.outputs.needs_fix == 'true' ||
-       needs.engineer-review-codex.outputs.needs_fix == 'true' ||
-       needs.engineer-review-antigravity.outputs.needs_fix == 'true' ||
-       needs.engineer-review-opencode.outputs.needs_fix == 'true')
+      ((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.needs_fix == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions: {}
@@ -1025,10 +1095,10 @@ jobs:
       needs.plan-claim.outputs.fix_provider == 'codex' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (needs.engineer-review-claude.outputs.needs_fix == 'true' ||
-       needs.engineer-review-codex.outputs.needs_fix == 'true' ||
-       needs.engineer-review-antigravity.outputs.needs_fix == 'true' ||
-       needs.engineer-review-opencode.outputs.needs_fix == 'true')
+      ((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.needs_fix == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions: {}
@@ -1088,10 +1158,10 @@ jobs:
       needs.plan-claim.outputs.fix_provider == 'antigravity' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (needs.engineer-review-claude.outputs.needs_fix == 'true' ||
-       needs.engineer-review-codex.outputs.needs_fix == 'true' ||
-       needs.engineer-review-antigravity.outputs.needs_fix == 'true' ||
-       needs.engineer-review-opencode.outputs.needs_fix == 'true')
+      ((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.needs_fix == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions: {}
@@ -1150,10 +1220,10 @@ jobs:
       needs.plan-claim.outputs.fix_provider == 'opencode' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (needs.engineer-review-claude.outputs.needs_fix == 'true' ||
-       needs.engineer-review-codex.outputs.needs_fix == 'true' ||
-       needs.engineer-review-antigravity.outputs.needs_fix == 'true' ||
-       needs.engineer-review-opencode.outputs.needs_fix == 'true')
+      ((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.needs_fix == 'true') ||
+       (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.needs_fix == 'true'))
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions: {}
@@ -1219,6 +1289,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
+    outputs:
+      approved: ${{ steps.rereview.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -1232,6 +1304,7 @@ jobs:
           name: engineer-fix
           path: ${{ runner.temp }}/engineer-artifacts
       - name: Run Final Independent Re-review (simulated)
+        id: rereview-sim
         if: inputs.mode == 'simulated'
         env:
           INPUT_STAGE: engineer
@@ -1242,6 +1315,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Final Independent Re-review (live, Claude-only)
+        id: rereview-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -1254,13 +1328,17 @@ jobs:
           SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
           SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
-      - if: needs.plan-claim.outputs.pr_writer_provider != ''
+      - id: rereview
+        env:
+          APPROVED: ${{ inputs.mode == 'live' && steps.rereview-live.outputs.approved || steps.rereview-sim.outputs.approved }}
+        run: echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
+      - if: steps.rereview.outputs.approved == 'true' && needs.plan-claim.outputs.pr_writer_provider != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-rereview
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
-      - if: needs.plan-claim.outputs.pr_writer_provider == ''
+      - if: steps.rereview.outputs.approved == 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
@@ -1289,6 +1367,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
+    outputs:
+      approved: ${{ steps.rereview.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -1302,6 +1382,7 @@ jobs:
           name: engineer-fix
           path: ${{ runner.temp }}/engineer-artifacts
       - name: Run Final Independent Re-review (simulated)
+        id: rereview-sim
         if: inputs.mode == 'simulated'
         env:
           INPUT_STAGE: engineer
@@ -1312,6 +1393,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Final Independent Re-review (live, Codex-only)
+        id: rereview-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -1324,13 +1406,17 @@ jobs:
           SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
           SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
-      - if: needs.plan-claim.outputs.pr_writer_provider != ''
+      - id: rereview
+        env:
+          APPROVED: ${{ inputs.mode == 'live' && steps.rereview-live.outputs.approved || steps.rereview-sim.outputs.approved }}
+        run: echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
+      - if: steps.rereview.outputs.approved == 'true' && needs.plan-claim.outputs.pr_writer_provider != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-rereview
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
-      - if: needs.plan-claim.outputs.pr_writer_provider == ''
+      - if: steps.rereview.outputs.approved == 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
@@ -1359,6 +1445,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
+    outputs:
+      approved: ${{ steps.rereview.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -1372,6 +1460,7 @@ jobs:
           name: engineer-fix
           path: ${{ runner.temp }}/engineer-artifacts
       - name: Run Final Independent Re-review (simulated)
+        id: rereview-sim
         if: inputs.mode == 'simulated'
         env:
           INPUT_STAGE: engineer
@@ -1382,6 +1471,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Final Independent Re-review (live, Antigravity-only)
+        id: rereview-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -1393,13 +1483,17 @@ jobs:
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
-      - if: needs.plan-claim.outputs.pr_writer_provider != ''
+      - id: rereview
+        env:
+          APPROVED: ${{ inputs.mode == 'live' && steps.rereview-live.outputs.approved || steps.rereview-sim.outputs.approved }}
+        run: echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
+      - if: steps.rereview.outputs.approved == 'true' && needs.plan-claim.outputs.pr_writer_provider != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-rereview
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
-      - if: needs.plan-claim.outputs.pr_writer_provider == ''
+      - if: steps.rereview.outputs.approved == 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
@@ -1428,6 +1522,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions: {}
+    outputs:
+      approved: ${{ steps.rereview.outputs.approved }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -1441,6 +1537,7 @@ jobs:
           name: engineer-fix
           path: ${{ runner.temp }}/engineer-artifacts
       - name: Run Final Independent Re-review (simulated)
+        id: rereview-sim
         if: inputs.mode == 'simulated'
         env:
           INPUT_STAGE: engineer
@@ -1451,6 +1548,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Final Independent Re-review (live, OpenCode-only)
+        id: rereview-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -1462,13 +1560,17 @@ jobs:
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
-      - if: needs.plan-claim.outputs.pr_writer_provider != ''
+      - id: rereview
+        env:
+          APPROVED: ${{ inputs.mode == 'live' && steps.rereview-live.outputs.approved || steps.rereview-sim.outputs.approved }}
+        run: echo "approved=${APPROVED}" >> "$GITHUB_OUTPUT"
+      - if: steps.rereview.outputs.approved == 'true' && needs.plan-claim.outputs.pr_writer_provider != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-rereview
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
-      - if: needs.plan-claim.outputs.pr_writer_provider == ''
+      - if: steps.rereview.outputs.approved == 'true' && needs.plan-claim.outputs.pr_writer_provider == ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: engineer-output
@@ -1483,6 +1585,10 @@ jobs:
       - engineer-review-codex
       - engineer-review-antigravity
       - engineer-review-opencode
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
       - engineer-rereview-claude
       - engineer-rereview-codex
       - engineer-rereview-antigravity
@@ -1495,14 +1601,14 @@ jobs:
       needs.plan-claim.outputs.pr_writer_provider == 'claude-code' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (needs.engineer-review-claude.result == 'success' ||
-       needs.engineer-review-codex.result == 'success' ||
-       needs.engineer-review-antigravity.result == 'success' ||
-       needs.engineer-review-opencode.result == 'success' ||
-       needs.engineer-rereview-claude.result == 'success' ||
-       needs.engineer-rereview-codex.result == 'success' ||
-       needs.engineer-rereview-antigravity.result == 'success' ||
-       needs.engineer-rereview-opencode.result == 'success')
+      (((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.approved == 'true' && needs.engineer-review-claude.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.approved == 'true' && needs.engineer-review-codex.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.approved == 'true' && needs.engineer-review-antigravity.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.approved == 'true' && needs.engineer-review-opencode.outputs.needs_fix != 'true')) ||
+       ((needs.engineer-rereview-claude.result == 'success' && needs.engineer-rereview-claude.outputs.approved == 'true') ||
+        (needs.engineer-rereview-codex.result == 'success' && needs.engineer-rereview-codex.outputs.approved == 'true') ||
+        (needs.engineer-rereview-antigravity.result == 'success' && needs.engineer-rereview-antigravity.outputs.approved == 'true') ||
+        (needs.engineer-rereview-opencode.result == 'success' && needs.engineer-rereview-opencode.outputs.approved == 'true')))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -1569,6 +1675,10 @@ jobs:
       - engineer-review-codex
       - engineer-review-antigravity
       - engineer-review-opencode
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
       - engineer-rereview-claude
       - engineer-rereview-codex
       - engineer-rereview-antigravity
@@ -1581,14 +1691,14 @@ jobs:
       needs.plan-claim.outputs.pr_writer_provider == 'codex' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (needs.engineer-review-claude.result == 'success' ||
-       needs.engineer-review-codex.result == 'success' ||
-       needs.engineer-review-antigravity.result == 'success' ||
-       needs.engineer-review-opencode.result == 'success' ||
-       needs.engineer-rereview-claude.result == 'success' ||
-       needs.engineer-rereview-codex.result == 'success' ||
-       needs.engineer-rereview-antigravity.result == 'success' ||
-       needs.engineer-rereview-opencode.result == 'success')
+      (((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.approved == 'true' && needs.engineer-review-claude.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.approved == 'true' && needs.engineer-review-codex.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.approved == 'true' && needs.engineer-review-antigravity.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.approved == 'true' && needs.engineer-review-opencode.outputs.needs_fix != 'true')) ||
+       ((needs.engineer-rereview-claude.result == 'success' && needs.engineer-rereview-claude.outputs.approved == 'true') ||
+        (needs.engineer-rereview-codex.result == 'success' && needs.engineer-rereview-codex.outputs.approved == 'true') ||
+        (needs.engineer-rereview-antigravity.result == 'success' && needs.engineer-rereview-antigravity.outputs.approved == 'true') ||
+        (needs.engineer-rereview-opencode.result == 'success' && needs.engineer-rereview-opencode.outputs.approved == 'true')))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -1655,6 +1765,10 @@ jobs:
       - engineer-review-codex
       - engineer-review-antigravity
       - engineer-review-opencode
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
       - engineer-rereview-claude
       - engineer-rereview-codex
       - engineer-rereview-antigravity
@@ -1667,14 +1781,14 @@ jobs:
       needs.plan-claim.outputs.pr_writer_provider == 'antigravity' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (needs.engineer-review-claude.result == 'success' ||
-       needs.engineer-review-codex.result == 'success' ||
-       needs.engineer-review-antigravity.result == 'success' ||
-       needs.engineer-review-opencode.result == 'success' ||
-       needs.engineer-rereview-claude.result == 'success' ||
-       needs.engineer-rereview-codex.result == 'success' ||
-       needs.engineer-rereview-antigravity.result == 'success' ||
-       needs.engineer-rereview-opencode.result == 'success')
+      (((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.approved == 'true' && needs.engineer-review-claude.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.approved == 'true' && needs.engineer-review-codex.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.approved == 'true' && needs.engineer-review-antigravity.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.approved == 'true' && needs.engineer-review-opencode.outputs.needs_fix != 'true')) ||
+       ((needs.engineer-rereview-claude.result == 'success' && needs.engineer-rereview-claude.outputs.approved == 'true') ||
+        (needs.engineer-rereview-codex.result == 'success' && needs.engineer-rereview-codex.outputs.approved == 'true') ||
+        (needs.engineer-rereview-antigravity.result == 'success' && needs.engineer-rereview-antigravity.outputs.approved == 'true') ||
+        (needs.engineer-rereview-opencode.result == 'success' && needs.engineer-rereview-opencode.outputs.approved == 'true')))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -1740,6 +1854,10 @@ jobs:
       - engineer-review-codex
       - engineer-review-antigravity
       - engineer-review-opencode
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
       - engineer-rereview-claude
       - engineer-rereview-codex
       - engineer-rereview-antigravity
@@ -1752,14 +1870,14 @@ jobs:
       needs.plan-claim.outputs.pr_writer_provider == 'opencode' &&
       !contains(needs.*.result, 'failure') &&
       !contains(needs.*.result, 'cancelled') &&
-      (needs.engineer-review-claude.result == 'success' ||
-       needs.engineer-review-codex.result == 'success' ||
-       needs.engineer-review-antigravity.result == 'success' ||
-       needs.engineer-review-opencode.result == 'success' ||
-       needs.engineer-rereview-claude.result == 'success' ||
-       needs.engineer-rereview-codex.result == 'success' ||
-       needs.engineer-rereview-antigravity.result == 'success' ||
-       needs.engineer-rereview-opencode.result == 'success')
+      (((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.approved == 'true' && needs.engineer-review-claude.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.approved == 'true' && needs.engineer-review-codex.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.approved == 'true' && needs.engineer-review-antigravity.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.approved == 'true' && needs.engineer-review-opencode.outputs.needs_fix != 'true')) ||
+       ((needs.engineer-rereview-claude.result == 'success' && needs.engineer-rereview-claude.outputs.approved == 'true') ||
+        (needs.engineer-rereview-codex.result == 'success' && needs.engineer-rereview-codex.outputs.approved == 'true') ||
+        (needs.engineer-rereview-antigravity.result == 'success' && needs.engineer-rereview-antigravity.outputs.approved == 'true') ||
+        (needs.engineer-rereview-opencode.result == 'success' && needs.engineer-rereview-opencode.outputs.approved == 'true')))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -1828,10 +1946,18 @@ jobs:
       - engineer-codex
       - engineer-antigravity
       - engineer-opencode
+      - engineer-implement-claude
+      - engineer-implement-codex
+      - engineer-implement-antigravity
+      - engineer-implement-opencode
       - engineer-review-claude
       - engineer-review-codex
       - engineer-review-antigravity
       - engineer-review-opencode
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
       - engineer-rereview-claude
       - engineer-rereview-codex
       - engineer-rereview-antigravity
@@ -1845,7 +1971,24 @@ jobs:
       needs.plan-claim.result == 'success' &&
       needs.plan-claim.outputs.should_run == 'true' &&
       !contains(needs.*.result, 'failure') &&
-      !contains(needs.*.result, 'cancelled')
+      !contains(needs.*.result, 'cancelled') &&
+      (((needs.engineer-claude.result == 'success' && needs.engineer-claude.outputs.approved == 'true') ||
+        (needs.engineer-codex.result == 'success' && needs.engineer-codex.outputs.approved == 'true') ||
+        (needs.engineer-antigravity.result == 'success' && needs.engineer-antigravity.outputs.approved == 'true') ||
+        (needs.engineer-opencode.result == 'success' && needs.engineer-opencode.outputs.approved == 'true')) ||
+       (needs.engineer-pr-writer-claude.result == 'success' ||
+       needs.engineer-pr-writer-codex.result == 'success' ||
+       needs.engineer-pr-writer-antigravity.result == 'success' ||
+       needs.engineer-pr-writer-opencode.result == 'success') ||
+       (needs.plan-claim.outputs.pr_writer_provider == '' &&
+        (((needs.engineer-review-claude.result == 'success' && needs.engineer-review-claude.outputs.approved == 'true' && needs.engineer-review-claude.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-codex.result == 'success' && needs.engineer-review-codex.outputs.approved == 'true' && needs.engineer-review-codex.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-antigravity.result == 'success' && needs.engineer-review-antigravity.outputs.approved == 'true' && needs.engineer-review-antigravity.outputs.needs_fix != 'true') ||
+        (needs.engineer-review-opencode.result == 'success' && needs.engineer-review-opencode.outputs.approved == 'true' && needs.engineer-review-opencode.outputs.needs_fix != 'true')) ||
+         ((needs.engineer-rereview-claude.result == 'success' && needs.engineer-rereview-claude.outputs.approved == 'true') ||
+        (needs.engineer-rereview-codex.result == 'success' && needs.engineer-rereview-codex.outputs.approved == 'true') ||
+        (needs.engineer-rereview-antigravity.result == 'success' && needs.engineer-rereview-antigravity.outputs.approved == 'true') ||
+        (needs.engineer-rereview-opencode.result == 'success' && needs.engineer-rereview-opencode.outputs.approved == 'true')))))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -1903,6 +2046,7 @@ jobs:
         env:
           INPUT_STAGE: stack
           INPUT_MODE: ${{ inputs.mode }}
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/publish-artifacts
           GITHUB_PUBLISH_TOKEN: ${{ inputs.mode == 'live' && steps.app-token.outputs.token || '' }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
 
