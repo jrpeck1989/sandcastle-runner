@@ -8,7 +8,7 @@ FROM ${HARNESS_BINARIES_IMAGE} AS harness-binaries
 FROM golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 
 LABEL org.opencontainers.image.title="sandcastle-runner-go" \
-      org.opencontainers.image.description="Go 1.24 convenience sandbox image layered on sandcastle-runner harness-binaries." \
+      org.opencontainers.image.description="Go 1.27 convenience sandbox image layered on sandcastle-runner harness-binaries." \
       org.opencontainers.image.licenses="Apache-2.0"
 
 # Install/refresh system dependencies. ca-certificates must be >= 20250419~deb12u2
