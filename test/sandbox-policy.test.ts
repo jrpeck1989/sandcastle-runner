@@ -97,6 +97,49 @@ describe("sandbox policy and hardening", () => {
     }
   });
 
+  it("blocks two-argument --security-opt weakenings and mount/device/env flags in extraRunArgs (STD-8)", () => {
+    const cases: readonly (readonly string[])[] = [
+      ["--security-opt", "seccomp=unconfined"],
+      ["--security-opt", "apparmor=unconfined"],
+      ["--security-opt", "no-new-privileges=false"],
+      ["--security-opt", "no-new-privileges:false"],
+      ["--security-opt=no-new-privileges=false"],
+      ["--security-opt=no-new-privileges:false"],
+      ["-v", "/etc:/host-etc"],
+      ["-v/etc:/host-etc"],
+      ["--volume", "/etc:/host-etc"],
+      ["--volume=/etc:/host-etc"],
+      ["--mount", "type=bind,src=/etc,dst=/host-etc"],
+      ["--device", "/dev/sda"],
+      ["-e", "GH_TOKEN=secret"],
+      ["--env", "GH_TOKEN=secret"],
+      ["--env-file", ".env"],
+      ["-dv", "/etc:/host-etc"],
+      ["-eGH_TOKEN=secret"],
+      ["--volumes-from", "other"],
+    ];
+
+    for (const extraRunArgs of cases) {
+      const built = buildSandboxSpec({
+        runtime: "docker",
+        imageName: "runner:local",
+        env: { ANTHROPIC_API_KEY: "valid" },
+        credentialPolicy: { kind: "harness", harness: "claude-code", credentialMode: "api-key" },
+        extraRunArgs,
+      });
+      expect(built.ok, `extraRunArgs ${JSON.stringify(extraRunArgs)} should be rejected`).toBe(false);
+    }
+
+    const harmless = buildSandboxSpec({
+      runtime: "docker",
+      imageName: "runner:local",
+      env: { ANTHROPIC_API_KEY: "valid" },
+      credentialPolicy: { kind: "harness", harness: "claude-code", credentialMode: "api-key" },
+      extraRunArgs: ["--security-opt", "label=type:container_t", "-w", "/workspace", "--tmpfs", "/scratch"],
+    });
+    expect(harmless.ok).toBe(true);
+  });
+
   it("supports secret-free containers with zero network egress and rejects any secret-like env", () => {
     const clean = buildSandboxSpec({
       runtime: "docker",

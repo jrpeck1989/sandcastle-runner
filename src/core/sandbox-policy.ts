@@ -47,7 +47,23 @@ const FORBIDDEN_RUN_ARG_PREFIXES = [
   "--userns=host",
   "--security-opt=seccomp=unconfined",
   "--security-opt=apparmor=unconfined",
+  // Mounts and env must go through the validated spec.mounts / spec.env fields.
+  "--volume",
+  "--volumes-from",
+  "--mount",
+  "--device",
+  "--env",
+  "--env-file",
 ] as const;
+
+/** A `--security-opt` value that turns off seccomp, AppArmor, SELinux labels, or no-new-privileges. */
+const weakensSecurityOpt = (value: string): boolean => {
+  const lower = value.trim().toLowerCase();
+  return lower.includes("unconfined") || /^no-new-privileges[=:]false$/.test(lower) || /^label[=:]disable$/.test(lower);
+};
+
+/** Short-flag clusters such as `-v`, `-e`, `-dv`, or `-eNAME=value` that add a mount or env var. */
+const SHORT_MOUNT_OR_ENV_FLAG = /^-[a-z]*[ve]/i;
 
 const FORBIDDEN_MOUNT_PATTERNS = [
   /(^|\/)docker\.sock$/i,
@@ -172,6 +188,13 @@ const validateExtraRunArgs = (extraRunArgs: readonly string[]): string[] => {
       if (lower === forbidden || lower.startsWith(`${forbidden}=`)) {
         problems.push(`Container runArg "${arg}" weakens sandbox isolation and is forbidden.`);
       }
+    }
+    if (!arg.startsWith("--") && SHORT_MOUNT_OR_ENV_FLAG.test(arg)) {
+      problems.push(`Container runArg "${arg}" bypasses mount and environment validation and is forbidden.`);
+    }
+    const securityOpt = lower === "--security-opt" ? (extraRunArgs[index + 1] ?? "") : lower.startsWith("--security-opt=") ? arg.slice("--security-opt=".length) : undefined;
+    if (securityOpt !== undefined && weakensSecurityOpt(securityOpt)) {
+      problems.push(`Container runArg "--security-opt ${securityOpt.trim()}" weakens sandbox isolation and is forbidden.`);
     }
     if ((lower === "--network" || lower === "--net" || lower === "--pid" || lower === "--ipc" || lower === "--userns") && (extraRunArgs[index + 1] ?? "").trim().toLowerCase() === "host") {
       problems.push(`Container runArg "${arg} host" weakens sandbox isolation and is forbidden.`);
