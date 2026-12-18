@@ -13,7 +13,7 @@
 2. **Convenience images** layered cleanly on top of `harness-binaries` with a single `COPY --from` line and zero re-downloading:
    - **`node24`** ([docker/node24/Dockerfile](../docker/node24/Dockerfile)) — `node:24-bookworm-slim`
    - **`python`** ([docker/python/Dockerfile](../docker/python/Dockerfile)) — `python:3.13-slim-bookworm`
-   - **`go`** ([docker/go/Dockerfile](../docker/go/Dockerfile)) — `golang:1.24-bookworm`
+   - **`go`** ([docker/go/Dockerfile](../docker/go/Dockerfile)) — `golang:1.27-bookworm`
 
 > **Runtime compatibility note:** The bundled binaries target glibc-based Linux distributions (Debian, Ubuntu, and official Debian-based language images).
 
