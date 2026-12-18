@@ -1,5 +1,9 @@
 # Agent Instructions
 
+## Quality checks
+
+Run `npm run check` (typecheck, lint, build, and Vitest) before finishing changes. Keep `src/core/` 100% pure (zero I/O and zero `@ai-hero/sandcastle` imports).
+
 ## Agent skills
 
 ### Issue tracker

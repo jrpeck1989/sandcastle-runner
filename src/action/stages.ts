@@ -1,0 +1,887 @@
+/**
+ * Trusted stage dispatcher for the bundled Node 24 GitHub Action.
+ *
+ * Every stage executes strictly from the released bundle (`bundle/action/index.js`
+ * + `bundle/skills`) and enforces the 4-job security boundary:
+ * - `plan-claim`: read + issue-labelling token only; never runs candidate code.
+ * - `engineer`: zero GitHub tokens; single provider credential per job/container;
+ *   verification runs in a fresh secret-free container; exports sanitised artifacts.
+ * - `publish`: Contents + PR + Issues token only (never Checks write); never runs
+ *   candidate code; saves verified branch and idempotently opens/updates PR.
+ * - `report`: Checks-write-only token; revalidates review record against remote
+ *   PR number, base SHA, and head SHA; posts independent review check.
+ * - `preflight`: simulated or single-provider protected live preflight.
+ * - `simulate`: full zero-secret simulation suite or single scenario.
+ * - `stack`: opt-in `github-native` stack automation / queue drain entrypoint.
+ */
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { loadRunnerConfig } from "../adapters/config-loader.ts";
+import { gitTry } from "../adapters/git.ts";
+import { readGitHubBranchProtection } from "../adapters/github-branch-protection.ts";
+import { createGitHubHttpClient, createGitHubReadOnlyTransport } from "../adapters/github-http.ts";
+import { createGitHubStackRegistrar } from "../adapters/github-stacks.ts";
+import { runPreflightCommand } from "../adapters/preflight-runner.ts";
+import { createSimulatedFactory, dummyHostEnvForConfig } from "../adapters/simulated-factory.ts";
+import { loadBundledSkills } from "../adapters/skills-loader.ts";
+import { createTrackerFromConfig } from "../adapters/tracker-factory.ts";
+import type { CliResult } from "../cli/index.ts";
+import { runDeliveryCommand, runPublishCommand, runReportCommand } from "../cli/run.ts";
+import { runSimulateCommand } from "../cli/simulate.ts";
+import {
+  ACTION_STAGES,
+  DELIVERY_PLAN_SCHEMA_VERSION,
+  ENGINEER_ROLE_SCOPES,
+  errorCommand,
+  formatGitHubOutputs,
+  parseDeliveryPlan,
+  planProviderTopology,
+  validateEngineerContext,
+  validatePlanClaimContext,
+  validatePublishContext,
+  validateReportContext,
+  type DeliveryPlanRecord,
+  type EngineerRoleScope,
+} from "../core/action-stages.ts";
+import { errorMessage } from "../core/bounded-sandbox.ts";
+import {
+  computePolicyDigest,
+  parseCheckpointRecord,
+  type CheckpointRecord,
+} from "../core/checkpoint.ts";
+import { validateParentSpecification, type RunMode } from "../core/claim-gate.ts";
+import { CONFIG_SCHEMA_VERSION, type ConfigIssue, type ResolvedRunnerConfig } from "../core/config-schema.ts";
+import { evaluateBranchProtection } from "../core/doctor.ts";
+import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
+import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
+import { factoryBranch } from "../core/issue-branch.ts";
+import { queuePolicyFromConfig, type QueueSnapshot } from "../core/issue-tracker.ts";
+import { syncNativeStacks, type GitHubStackRegistrar } from "../core/native-stacks.ts";
+import { parseRepositorySlug, previewQueue } from "../core/queue-preview.ts";
+import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts";
+import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
+
+type HostEnv = Readonly<Record<string, string | undefined>>;
+
+export interface ActionContext {
+  readonly cwd: string;
+  readonly env: HostEnv;
+  readonly fetchFn?: typeof fetch;
+}
+
+/** GitHub Actions passes input `config-path` as `INPUT_CONFIG-PATH`. */
+export const actionInput = (env: HostEnv, name: string): string | undefined => {
+  const value = env[`INPUT_${name.toUpperCase()}`]?.trim();
+  return value === "" ? undefined : value;
+};
+
+const optionalFlag = (flag: string, value: string | undefined): readonly string[] =>
+  value === undefined ? [] : [flag, value];
+
+const writeOutputs = (env: HostEnv, outputs: Readonly<Record<string, string>>): void => {
+  const outputPath = env.GITHUB_OUTPUT;
+  if (outputPath !== undefined && outputPath.trim() !== "") {
+    appendFileSync(outputPath, formatGitHubOutputs(outputs), "utf8");
+  }
+};
+
+const writeJsonFile = (filePath: string, value: unknown): void => {
+  mkdirSync(resolve(filePath, ".."), { recursive: true });
+  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+};
+
+/** Later jobs run in an empty workspace, so Plan & Claim hands them the consumer config inside the plan artifact. */
+const CONFIG_SNAPSHOT_FILENAME = "runner-config.json";
+
+const writeConfigSnapshot = (outDir: string, sourcePath: string | undefined): void => {
+  const raw: unknown =
+    sourcePath === undefined ? { schemaVersion: CONFIG_SCHEMA_VERSION } : JSON.parse(readFileSync(sourcePath, "utf8"));
+  writeJsonFile(join(outDir, CONFIG_SNAPSHOT_FILENAME), raw);
+};
+
+const configIssuesResult = (issues: readonly ConfigIssue[]): CliResult => {
+  const lines = issues.map((i) => `[${i.code}] ${i.path || "<root>"}: ${i.message}`);
+  return { exitCode: 1, stdout: errorCommand(lines.join("; ")), stderr: `${lines.join("\n")}\n` };
+};
+
+type StageConfig =
+  | { readonly ok: true; readonly config: ResolvedRunnerConfig }
+  | { readonly ok: false; readonly result: CliResult };
+
+/**
+ * Loads a downstream stage's config: an explicit `config-path` in the workspace,
+ * else the snapshot Plan & Claim wrote into `artifact-dir` (which must still
+ * match the plan's policy digest), else the built-in defaults.
+ */
+const loadStageConfig = (cwd: string, configPath: string | undefined, artifactDir: string | undefined): StageConfig => {
+  const snapshotDir = configPath === undefined && artifactDir !== undefined ? resolve(cwd, artifactDir) : undefined;
+  if (snapshotDir === undefined || !existsSync(join(snapshotDir, CONFIG_SNAPSHOT_FILENAME))) {
+    const loaded = loadRunnerConfig({
+      rootDir: cwd,
+      allowMissingDefaults: configPath === undefined,
+      ...(configPath !== undefined ? { configPath } : {}),
+    });
+    return loaded.ok ? { ok: true, config: loaded.config } : { ok: false, result: configIssuesResult(loaded.issues) };
+  }
+  const loaded = loadRunnerConfig({ rootDir: snapshotDir, configPath: CONFIG_SNAPSHOT_FILENAME });
+  if (!loaded.ok) return { ok: false, result: configIssuesResult(loaded.issues) };
+  const planFile = join(snapshotDir, "delivery-plan.json");
+  if (existsSync(planFile)) {
+    const parsed = parseDeliveryPlan(JSON.parse(readFileSync(planFile, "utf8")) as unknown);
+    if (!parsed.ok) {
+      return { ok: false, result: { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsed.reason}`), stderr: "" } };
+    }
+    const digest = computePolicyDigest({
+      config: loaded.config,
+      checkCommand: loaded.config.checks.command ?? "true",
+      skillsCommit: loadBundledSkills().commit,
+    });
+    if (parsed.plan.policyDigest !== undefined && parsed.plan.policyDigest !== digest) {
+      const message = "The config snapshot in the plan artifact does not match the plan's policy digest. Refusing to run with a changed config.";
+      return { ok: false, result: { exitCode: 1, stdout: errorCommand(message), stderr: "" } };
+    }
+  }
+  return { ok: true, config: loaded.config };
+};
+
+const parseMode = (raw: string | undefined): RunMode => {
+  const value = (raw ?? "simulated").trim();
+  if (value === "simulated" || value === "live") return value;
+  throw new Error(`Invalid mode "${value}". Use "simulated" or "live".`);
+};
+
+const parseProvider = (raw: string | undefined): HarnessId | undefined => {
+  if (raw === undefined) return undefined;
+  if (!isHarnessId(raw)) {
+    throw new Error(`Invalid provider "${raw}".`);
+  }
+  return raw;
+};
+
+const parseRoleScope = (raw: string | undefined): EngineerRoleScope => {
+  const value = (raw ?? "all").trim();
+  if ((ENGINEER_ROLE_SCOPES as readonly string[]).includes(value)) {
+    return value as EngineerRoleScope;
+  }
+  throw new Error(`Invalid role-scope "${value}". Use one of: ${ENGINEER_ROLE_SCOPES.join(", ")}.`);
+};
+
+const planOutputs = (plan: DeliveryPlanRecord, planPath?: string): Record<string, string> => ({
+  should_run: plan.shouldRun ? "true" : "false",
+  ticket_id: plan.ticketId ?? "",
+  branch: plan.branch ?? "",
+  base_branch: plan.baseBranch ?? plan.defaultBranch,
+  base_sha: plan.baseSha ?? "",
+  provider_mode: plan.providerTopology.mode,
+  single_provider: plan.providerTopology.singleProvider ?? "",
+  implement_provider: plan.providerTopology.roleProviders.implement,
+  review_provider: plan.providerTopology.roleProviders.review,
+  fix_provider: plan.providerTopology.roleProviders.fix,
+  pr_writer_provider: plan.providerTopology.roleProviders.prWriter ?? "",
+  stack_mode: plan.stackMode,
+  ...(planPath === undefined ? {} : { plan_path: planPath }),
+});
+
+const readHeadSha = async (cwd: string): Promise<string> => {
+  const head = await gitTry(["rev-parse", "HEAD"], { cwd });
+  const sha = head.code === 0 ? head.stdout.trim() : "";
+  return /^[0-9a-f]{40}$/.test(sha) ? sha : "0".repeat(40);
+};
+
+/**
+ * Bundles the verified base commit for Engineer, which has no GitHub credentials.
+ * A stacked ticket's base is its parent's branch, which the default-branch
+ * checkout does not contain, so that branch is fetched first. The bundle names
+ * the base as `refs/heads/<baseBranch>`.
+ */
+export const createBaseBundle = async (options: {
+  readonly cwd: string;
+  readonly bundlePath: string;
+  readonly baseBranch: string;
+  readonly baseSha: string;
+  /** Read token for the fetch. Passed through git's environment, never its arguments. */
+  readonly token: string;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> => {
+  const { cwd, bundlePath, baseBranch, baseSha, token } = options;
+  const hasBase = async (): Promise<boolean> => (await gitTry(["cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
+  if (!(await hasBase())) {
+    const auth = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+    const fetched = await gitTry(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseBranch}`], {
+      cwd,
+      ...(token === ""
+        ? {}
+        : {
+            env: {
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: "http.extraHeader",
+              GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}`,
+            },
+          }),
+    });
+    if (!(await hasBase())) {
+      return {
+        ok: false,
+        reason: `The verified base commit ${baseSha} of "${baseBranch}" is not on origin (${fetched.stderr.trim() || "fetch did not return it"}).`,
+      };
+    }
+  }
+  const ref = `refs/heads/${baseBranch}`;
+  const checkedOut = await gitTry(["symbolic-ref", "--quiet", "HEAD"], { cwd });
+  if (checkedOut.code === 0 && checkedOut.stdout.trim() === ref) {
+    const head = await readHeadSha(cwd);
+    if (head !== baseSha) {
+      return { ok: false, reason: `The checked-out "${baseBranch}" is at ${head}, not the verified base ${baseSha}.` };
+    }
+  } else {
+    const pinned = await gitTry(["update-ref", ref, baseSha], { cwd });
+    if (pinned.code !== 0) return { ok: false, reason: `Could not point ${ref} at ${baseSha}: ${pinned.stderr.trim()}` };
+  }
+  const bundled = await gitTry(["bundle", "create", bundlePath, ref], { cwd });
+  return bundled.code === 0
+    ? { ok: true }
+    : { ok: false, reason: `Failed to create base git bundle for Engineer: ${bundled.stderr.trim()}` };
+};
+
+const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const configPath = actionInput(env, "config-path");
+  const ticketInput = actionInput(env, "ticket");
+  const defaultBranch = actionInput(env, "default-branch") ?? "main";
+  const artifactDir = actionInput(env, "artifact-dir");
+  const repoOverride = actionInput(env, "repo");
+
+  const loadedConfig = loadRunnerConfig({
+    rootDir: cwd,
+    allowMissingDefaults: configPath === undefined,
+    ...(configPath !== undefined ? { configPath } : {}),
+  });
+  if (!loadedConfig.ok) {
+    const lines = loadedConfig.issues.map((i) => `[${i.code}] ${i.path || "<root>"}: ${i.message}`);
+    return { exitCode: 1, stdout: errorCommand(lines.join("; ")), stderr: `${lines.join("\n")}\n` };
+  }
+  const { config } = loadedConfig;
+  const problems = validatePlanClaimContext({
+    mode,
+    env,
+    defaultBranch,
+    registry: config.registry,
+  });
+  if (problems.length > 0) {
+    return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}\n` };
+  }
+
+  const topology = planProviderTopology(config);
+  const skills = loadBundledSkills();
+  const policyDigest = computePolicyDigest({
+    config,
+    checkCommand: config.checks.command ?? "true",
+    skillsCommit: skills.commit,
+  });
+  const repositoryId = repoOverride ?? env.GITHUB_REPOSITORY ?? "example-org/example-repo";
+  const runId = env.GITHUB_RUN_ID ?? `plan-${String(Date.now())}`;
+
+  if (mode === "simulated") {
+    const ticketId = ticketInput ?? SIMULATED_ISSUE_ID;
+    const numericId = /^\d+$/.test(ticketId) ? Number(ticketId) : 1;
+    const baseSha = await readHeadSha(cwd);
+    const plan: DeliveryPlanRecord = {
+      schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
+      mode: "simulated",
+      repositoryId,
+      defaultBranch,
+      runId,
+      shouldRun: true,
+      ticketId,
+      displayId: /^\d+$/.test(ticketId) ? `#${ticketId}` : ticketId,
+      branch: factoryBranch(numericId),
+      baseBranch: defaultBranch,
+      baseSha,
+      policyDigest,
+      ...(configPath !== undefined ? { configPath } : {}),
+      providerTopology: topology,
+      stackMode: config.stack.mode,
+      autoDrain: config.stack.autoDrain,
+    };
+    const planPath = artifactDir !== undefined ? join(resolve(cwd, artifactDir), "delivery-plan.json") : undefined;
+    if (planPath !== undefined) {
+      writeJsonFile(planPath, plan);
+      writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
+    }
+    writeOutputs(env, planOutputs(plan, planPath));
+    return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+  }
+
+  // Live Plan & Claim: verify protected default branch, queue eligibility, and claim ticket with read + issues:write token only.
+  const token = (env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "").trim();
+  if (config.tracker.type === "github-issues") {
+    if (token === "") {
+      return { exitCode: 1, stdout: errorCommand("Missing short-lived GitHub App token for Plan & Claim."), stderr: "" };
+    }
+    const repo = parseRepositorySlug(repositoryId);
+    const protection = await readGitHubBranchProtection({
+      repo,
+      get: createGitHubReadOnlyTransport(token, fetchFn),
+    });
+    // The same rules `doctor` enforces: required human review, no force pushes, deletions, bypasses, or auto-merge.
+    const failures = evaluateBranchProtection(protection).filter((finding) => finding.status === "fail");
+    if (failures.length > 0) {
+      const detail = failures.map((finding) => finding.message).join(" ");
+      return {
+        exitCode: 1,
+        stdout: errorCommand(`Refused Plan & Claim: the default branch is not protected well enough. ${detail}`),
+        stderr: `${failures.map((finding) => `[${finding.code}] ${finding.message}`).join("\n")}\n`,
+      };
+    }
+  }
+
+  const policy = queuePolicyFromConfig(config);
+  const tracker = createTrackerFromConfig({
+    config,
+    cwd,
+    env,
+    policy,
+    repo: repositoryId,
+    defaultBranch: async () => {
+      const sha = await readHeadSha(cwd);
+      return sha === "0".repeat(40)
+        ? missing("could not resolve default branch SHA")
+        : loaded({ name: defaultBranch, sha });
+    },
+    ...(fetchFn !== undefined ? { fetchFn } : {}),
+  });
+  const snapshot = await tracker.readQueueSnapshot({
+    explicitTicketId: ticketInput ?? null,
+    policy,
+  });
+  const preview = previewQueue(snapshot);
+  if (preview.next === null) {
+    const skipReason = preview.nextReason || "No eligible ticket in queue.";
+    const plan: DeliveryPlanRecord = {
+      schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
+      mode: "live",
+      repositoryId,
+      defaultBranch,
+      runId,
+      shouldRun: false,
+      skipReason,
+      policyDigest,
+      ...(configPath !== undefined ? { configPath } : {}),
+      providerTopology: topology,
+      stackMode: config.stack.mode,
+      autoDrain: config.stack.autoDrain,
+    };
+    const planPath = artifactDir !== undefined ? join(resolve(cwd, artifactDir), "delivery-plan.json") : undefined;
+    if (planPath !== undefined) {
+      writeJsonFile(planPath, plan);
+      writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
+    }
+    writeOutputs(env, planOutputs(plan, planPath));
+    return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+  }
+
+  const selected = preview.next;
+  const selectedTicket = snapshot.tickets.find((t) => t.id === selected.id);
+  if (selectedTicket !== undefined && selectedTicket.parentId !== null) {
+    const parent = await tracker.readParentSpec(selectedTicket.parentId);
+    const parentValidation = validateParentSpecification(parent);
+    if (!parentValidation.ok) {
+      return {
+        exitCode: 1,
+        stdout: errorCommand(`Refused Plan & Claim: ${parentValidation.reason}`),
+        stderr: "",
+      };
+    }
+  }
+
+  await tracker.setStage(selected.id, "implementing");
+
+  const numericId = /^\d+$/.test(selected.id) ? Number(selected.id) : 1;
+  const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(numericId);
+  const baseBranch =
+    selected.action.kind === "start"
+      ? selected.action.base.branch
+      : snapshot.defaultBranch.status === "loaded"
+        ? snapshot.defaultBranch.value.name
+        : defaultBranch;
+  const baseSha =
+    selected.action.kind === "start"
+      ? selected.action.base.sha
+      : snapshot.defaultBranch.status === "loaded"
+        ? snapshot.defaultBranch.value.sha
+        : await readHeadSha(cwd);
+  const plan: DeliveryPlanRecord = {
+    schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
+    mode: "live",
+    repositoryId,
+    defaultBranch,
+    runId,
+    shouldRun: true,
+    ticketId: selected.id,
+    displayId: selected.displayId,
+    branch,
+    baseBranch,
+    baseSha,
+    policyDigest,
+    ...(configPath !== undefined ? { configPath } : {}),
+    providerTopology: topology,
+    stackMode: config.stack.mode,
+    autoDrain: config.stack.autoDrain,
+  };
+
+  let planPath: string | undefined;
+  if (artifactDir !== undefined) {
+    const outDir = resolve(cwd, artifactDir);
+    mkdirSync(outDir, { recursive: true });
+    planPath = join(outDir, "delivery-plan.json");
+    writeJsonFile(planPath, plan);
+    writeConfigSnapshot(outDir, loadedConfig.sourcePath);
+    // Export a git bundle of the verified base commit so Engineer runs with ZERO GitHub credentials.
+    const bundled = await createBaseBundle({ cwd, bundlePath: join(outDir, "repo-base.bundle"), baseBranch, baseSha, token });
+    if (!bundled.ok) {
+      return { exitCode: 1, stdout: errorCommand(bundled.reason), stderr: "" };
+    }
+  }
+
+  writeOutputs(env, planOutputs(plan, planPath));
+  return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+};
+
+const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult> => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const provider = parseProvider(actionInput(env, "provider"));
+  const roleScope = parseRoleScope(actionInput(env, "role-scope"));
+  const configPath = actionInput(env, "config-path");
+  const ticketInput = actionInput(env, "ticket");
+  const planPath = actionInput(env, "plan-path");
+  const artifactDir = actionInput(env, "artifact-dir");
+
+  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  if (!loadedConfig.ok) return loadedConfig.result;
+  const { config } = loadedConfig;
+
+  const envFilePath = join(cwd, ".sandcastle", ".env");
+  const sandboxEnvFile = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : undefined;
+  const problems = validateEngineerContext({
+    mode,
+    env,
+    ...(provider !== undefined ? { provider } : {}),
+    sandboxEnvFile,
+    registry: config.registry,
+  });
+  if (problems.length > 0) {
+    return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}\n` };
+  }
+
+  let plan: DeliveryPlanRecord | undefined;
+  if (planPath !== undefined) {
+    const resolvedPlan = resolve(cwd, planPath);
+    if (!existsSync(resolvedPlan)) {
+      return { exitCode: 1, stdout: errorCommand(`Delivery plan not found at "${resolvedPlan}".`), stderr: "" };
+    }
+    const parsed = parseDeliveryPlan(JSON.parse(readFileSync(resolvedPlan, "utf8")) as unknown);
+    if (!parsed.ok) {
+      return { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsed.reason}`), stderr: "" };
+    }
+    plan = parsed.plan;
+  }
+
+  if (mode === "simulated") {
+    const factory = await createSimulatedFactory({
+      config,
+      enablePublishReport: false,
+      ...(plan !== undefined ? { repo: plan.repositoryId } : {}),
+    });
+    try {
+      const result = await factory.run({
+        ticketId: ticketInput ?? plan?.ticketId ?? SIMULATED_ISSUE_ID,
+        behaviour: "complete",
+        reviewerBehaviour: "approve-first",
+        stopAfterVerify: roleScope === "implement",
+        stopAfterReview: roleScope === "review",
+        // Publish runs in its own job, so the engineer stops once the PR copy is written.
+        stopAfterPrCopy: roleScope === "all" || roleScope === "pr-writer",
+      });
+
+      const approved = result.outcome === "approved" || result.outcome === "published";
+      let checkpointPath = "";
+      if (artifactDir !== undefined) {
+        const outDir = resolve(cwd, artifactDir);
+        mkdirSync(outDir, { recursive: true });
+        const checkpoint = result.outcome !== "refused" ? result.checkpoint : undefined;
+        if (checkpoint !== undefined) {
+          checkpointPath = join(outDir, "checkpoint.json");
+          writeJsonFile(checkpointPath, checkpoint);
+        }
+        writeJsonFile(join(outDir, "check-evidence.json"), {
+          outcome: result.outcome,
+          roleScope,
+          provider: provider ?? plan?.providerTopology.singleProvider ?? config.roles.implement.harness,
+        });
+        const review =
+          result.outcome === "approved" || result.outcome === "published"
+            ? result.review
+            : result.outcome === "blocked"
+              ? result.review
+              : undefined;
+        if (review !== undefined) {
+          writeJsonFile(join(outDir, "review-record.json"), review);
+        }
+        writeFileSync(
+          join(outDir, "candidate.diff"),
+          `# Simulated candidate diff (${result.displayId}, outcome: ${result.outcome})\n`,
+          "utf8",
+        );
+      }
+
+      writeOutputs(env, {
+        outcome: result.outcome,
+        approved: approved ? "true" : "false",
+        needs_fix: "false",
+        checkpoint_path: checkpointPath,
+      });
+
+      const redactList = [...secretValuesFrom(env), ...Object.values(dummyHostEnvForConfig(config))];
+      const markdown = [
+        `## Sandcastle engineer (${roleScope}, ${result.displayId})`,
+        "",
+        ...describeResult(result, redactList),
+        "",
+      ].join("\n");
+      const exitCode = result.outcome === "approved" || result.outcome === "ready-for-review" || result.outcome === "published" ? 0 : 1;
+      return { exitCode, stdout: markdown, stderr: "" };
+    } finally {
+      factory.cleanup();
+    }
+  }
+
+  // Live Engineer is not built yet: it must unpack repo-base.bundle, run the
+  // role scope through the delivery engine in hardened containers, and export a
+  // candidate bundle that Publish pushes. Until then it fails closed, so a live
+  // run can never report a fake approval or reach Publish.
+  writeOutputs(env, { outcome: "not-implemented", approved: "false", needs_fix: "false", checkpoint_path: "" });
+  const message =
+    `Live Engineer (${roleScope}) is not implemented yet in the bundled GitHub Action. ` +
+    "Use mode: simulated in CI, or run live delivery on your own machine with `sandcastle-runner run --profile local`.";
+  return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
+};
+
+const runPublishStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const configPath = actionInput(env, "config-path");
+  const checkpointInput = actionInput(env, "checkpoint-path");
+  const artifactDir = actionInput(env, "artifact-dir");
+  const repo = actionInput(env, "repo");
+
+  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  if (!loadedConfig.ok) return loadedConfig.result;
+  const { config } = loadedConfig;
+
+  const problems = validatePublishContext({ env, registry: config.registry });
+  if (problems.length > 0) {
+    return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}\n` };
+  }
+
+  const resolvedCheckpoint =
+    checkpointInput !== undefined
+      ? resolve(cwd, checkpointInput)
+      : artifactDir !== undefined
+        ? join(resolve(cwd, artifactDir), "checkpoint.json")
+        : undefined;
+
+  if (mode === "simulated") {
+    let record: CheckpointRecord | undefined;
+    if (resolvedCheckpoint !== undefined && existsSync(resolvedCheckpoint)) {
+      const parsed = parseCheckpointRecord(JSON.parse(readFileSync(resolvedCheckpoint, "utf8")) as unknown);
+      if (!parsed.ok) {
+        return { exitCode: 1, stdout: errorCommand(`Invalid checkpoint: ${parsed.reason}`), stderr: "" };
+      }
+      record = parsed.record;
+    }
+    writeOutputs(env, {
+      published: "true",
+      pr_number: String(record?.publicationState?.prNumber ?? 0),
+      pr_url: record?.publicationState?.prUrl ?? "",
+      outcome: "simulated-published",
+    });
+    return {
+      exitCode: 0,
+      stdout: `Simulated publish verified${record !== undefined ? ` for ${record.branch}` : ""}.\n`,
+      stderr: "",
+    };
+  }
+
+  if (resolvedCheckpoint === undefined) {
+    return { exitCode: 1, stdout: errorCommand("Missing checkpoint-path or artifact-dir for Publish stage."), stderr: "" };
+  }
+
+  const result = await runPublishCommand(
+    ["--checkpoint", resolvedCheckpoint, ...optionalFlag("--repo", repo), "--json"],
+    { cwd, env, config, ...(fetchFn !== undefined ? { fetchFn } : {}) },
+  );
+  if (result.exitCode !== 0) {
+    return {
+      exitCode: result.exitCode,
+      stdout: errorCommand(result.stderr.trim() || result.stdout.trim() || "Publish stage failed."),
+      stderr: result.stderr,
+    };
+  }
+
+  const payload = JSON.parse(result.stdout) as {
+    readonly ok: boolean;
+    readonly action?: string;
+    readonly pull?: { readonly number: number; readonly url: string };
+  };
+  writeOutputs(env, {
+    published: payload.ok ? "true" : "false",
+    pr_number: payload.pull !== undefined ? String(payload.pull.number) : "",
+    pr_url: payload.pull?.url ?? "",
+    outcome: payload.action ?? "published",
+  });
+  return result;
+};
+
+const runReportStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const configPath = actionInput(env, "config-path");
+  const checkpointInput = actionInput(env, "checkpoint-path");
+  const artifactDir = actionInput(env, "artifact-dir");
+  const repo = actionInput(env, "repo");
+  const pr = actionInput(env, "pr");
+  const checkName = actionInput(env, "check-name");
+
+  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  if (!loadedConfig.ok) return loadedConfig.result;
+
+  const problems = validateReportContext({ env, registry: loadedConfig.config.registry });
+  if (problems.length > 0) {
+    return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}\n` };
+  }
+
+  const resolvedCheckpoint =
+    checkpointInput !== undefined
+      ? resolve(cwd, checkpointInput)
+      : artifactDir !== undefined
+        ? join(resolve(cwd, artifactDir), "checkpoint.json")
+        : undefined;
+
+  if (mode === "simulated") {
+    if (resolvedCheckpoint !== undefined && existsSync(resolvedCheckpoint)) {
+      const parsed = parseCheckpointRecord(JSON.parse(readFileSync(resolvedCheckpoint, "utf8")) as unknown);
+      if (!parsed.ok) {
+        return { exitCode: 1, stdout: errorCommand(`Invalid checkpoint: ${parsed.reason}`), stderr: "" };
+      }
+    }
+    writeOutputs(env, { outcome: "simulated-reported" });
+    return { exitCode: 0, stdout: "Simulated independent review check report verified.\n", stderr: "" };
+  }
+
+  if (resolvedCheckpoint === undefined) {
+    return { exitCode: 1, stdout: errorCommand("Missing checkpoint-path or artifact-dir for Report stage."), stderr: "" };
+  }
+
+  const result = await runReportCommand(
+    [
+      "--checkpoint",
+      resolvedCheckpoint,
+      ...optionalFlag("--repo", repo),
+      ...optionalFlag("--pr", pr),
+      ...optionalFlag("--check-name", checkName),
+      "--json",
+    ],
+    { cwd, env, ...(fetchFn !== undefined ? { fetchFn } : {}) },
+  );
+  if (result.exitCode !== 0) {
+    return {
+      exitCode: result.exitCode,
+      stdout: errorCommand(result.stderr.trim() || result.stdout.trim() || "Report stage failed."),
+      stderr: result.stderr,
+    };
+  }
+  writeOutputs(env, { outcome: "reported" });
+  return result;
+};
+
+const runPreflightStage = async ({ cwd, env }: ActionContext): Promise<CliResult> => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const configPath = actionInput(env, "config-path");
+  const provider = parseProvider(actionInput(env, "provider"));
+  const scenario = actionInput(env, "scenario");
+  const check = actionInput(env, "check");
+  const confirm = actionInput(env, "confirm");
+  const defaultBranch = actionInput(env, "default-branch");
+  const requireVerifiedModelsRaw = actionInput(env, "require-verified-models");
+  const requireVerifiedModels =
+    requireVerifiedModelsRaw === undefined ? undefined : requireVerifiedModelsRaw === "true";
+
+  const result = await runPreflightCommand({
+    cwd,
+    env,
+    mode,
+    ...(configPath !== undefined ? { configPath } : {}),
+    ...(provider !== undefined ? { provider } : {}),
+    ...(scenario !== undefined ? { scenario } : {}),
+    ...(check !== undefined ? { check } : {}),
+    ...(confirm !== undefined ? { confirmation: confirm } : {}),
+    ...(defaultBranch !== undefined ? { defaultBranch } : {}),
+    ...(requireVerifiedModels !== undefined ? { requireVerifiedModels } : {}),
+  });
+  return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+};
+
+const runSimulateStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
+  const configPath = actionInput(env, "config-path");
+  const scenario = actionInput(env, "scenario");
+  const ticket = actionInput(env, "ticket");
+  if (scenario !== undefined) {
+    return runSimulateCommand(
+      ["--scenario", scenario, ...optionalFlag("--config", configPath)],
+      { cwd, env },
+    );
+  }
+  return runDeliveryCommand(
+    ["--mode", "simulated", ...optionalFlag("--config", configPath), ...optionalFlag("--ticket", ticket)],
+    { cwd, env, ...(fetchFn !== undefined ? { fetchFn } : {}) },
+  );
+};
+
+const runStackStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const configPath = actionInput(env, "config-path");
+  const artifactDir = actionInput(env, "artifact-dir");
+  const repo = actionInput(env, "repo") ?? env.GITHUB_REPOSITORY;
+
+  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  if (!loadedConfig.ok) return loadedConfig.result;
+  const { config } = loadedConfig;
+
+  const problems = validatePublishContext({ env, registry: config.registry });
+  if (problems.length > 0) {
+    return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}\n` };
+  }
+
+  if (config.stack.mode !== "github-native") {
+    const disabled = { status: "disabled", stackMode: config.stack.mode };
+    writeOutputs(env, { outcome: "disabled", stack_mode: config.stack.mode });
+    return { exitCode: 0, stdout: `${JSON.stringify(disabled, null, 2)}\n`, stderr: "" };
+  }
+
+  if (mode === "simulated") {
+    const policy = queuePolicyFromConfig(config);
+    const simulatedStacks: NativeStack[] = [];
+    const toMember = (num: number) => ({
+      number: num,
+      state: "open" as const,
+      merged: false,
+      headRef: factoryBranch(num),
+      headSha: "0".repeat(40),
+    });
+    const registrar: GitHubStackRegistrar = {
+      listStacks: () => Promise.resolve([...simulatedStacks]),
+      createStack: (pulls) => {
+        const created: NativeStack = {
+          number: simulatedStacks.length + 1,
+          baseRef: "main",
+          createdAt: new Date(0).toISOString(),
+          pulls: pulls.map(toMember),
+        };
+        simulatedStacks.push(created);
+        return Promise.resolve(created);
+      },
+      addToStack: (stackNumber, pulls) => {
+        const existing = simulatedStacks.find((s) => s.number === stackNumber);
+        const updated: NativeStack = {
+          number: stackNumber,
+          baseRef: existing?.baseRef ?? "main",
+          createdAt: existing?.createdAt ?? new Date(0).toISOString(),
+          pulls: [...(existing?.pulls ?? []), ...pulls.map(toMember)],
+        };
+        return Promise.resolve(updated);
+      },
+    };
+    const emptySnapshot: QueueSnapshot = {
+      trackerType: config.tracker.type,
+      scope: repo ?? "example-org/example-repo",
+      tickets: [],
+      explicit: null,
+      defaultBranch: loaded({ name: "main", sha: "0".repeat(40) }),
+      pulls: loaded([]),
+      stacks: loaded([]),
+      policy,
+    };
+    const synced = await syncNativeStacks({
+      registrar,
+      snapshot: emptySnapshot,
+    });
+    const summary = {
+      status: "simulated",
+      stackMode: config.stack.mode,
+      autoDrain: config.stack.autoDrain,
+      stacks: synced,
+    };
+    writeOutputs(env, { outcome: "simulated", stack_mode: config.stack.mode });
+    return { exitCode: 0, stdout: `${JSON.stringify(summary, null, 2)}\n`, stderr: "" };
+  }
+
+  const token = (env.GITHUB_PUBLISH_TOKEN ?? env.GITHUB_TOKEN ?? "").trim();
+  if (token === "" || repo === undefined) {
+    return {
+      exitCode: 1,
+      stdout: errorCommand("Live stack sync requires GITHUB_PUBLISH_TOKEN (or GITHUB_TOKEN) and repository slug."),
+      stderr: "",
+    };
+  }
+
+  const client = createGitHubHttpClient(token, fetchFn);
+  const policy = queuePolicyFromConfig(config);
+  const tracker = createTrackerFromConfig({
+    config,
+    cwd,
+    // The tracker reads GITHUB_TOKEN; this job holds the publish token under its own name.
+    env: { ...env, GITHUB_TOKEN: token },
+    policy,
+    repo,
+    defaultBranch: () => Promise.resolve(missing("not used for github-issues")),
+    ...(fetchFn !== undefined ? { fetchFn } : {}),
+  });
+  const snapshot = await tracker.readQueueSnapshot({ explicitTicketId: null, policy });
+  const registrar = createGitHubStackRegistrar({ repo, client });
+  const synced = await syncNativeStacks({
+    registrar,
+    snapshot,
+  });
+  writeOutputs(env, { outcome: "synced", stack_mode: config.stack.mode });
+  return { exitCode: 0, stdout: `${JSON.stringify({ status: "synced", stacks: synced }, null, 2)}\n`, stderr: "" };
+};
+
+type StageHandler = (context: ActionContext) => Promise<CliResult>;
+
+const STAGES: Readonly<Record<string, StageHandler>> = {
+  "plan-claim": runPlanClaimStage,
+  engineer: runEngineerStage,
+  publish: runPublishStage,
+  report: runReportStage,
+  preflight: runPreflightStage,
+  simulate: runSimulateStage,
+  stack: runStackStage,
+};
+
+export const runActionStage = async (context: ActionContext): Promise<CliResult> => {
+  const name = actionInput(context.env, "stage") ?? "";
+  const stage = Object.hasOwn(STAGES, name) ? STAGES[name] : undefined;
+  const failed = (message: string): CliResult => ({
+    exitCode: 1,
+    stdout: errorCommand(sanitise(message, secretValuesFrom(context.env), 1_000)),
+    stderr: "",
+  });
+  if (stage === undefined) {
+    return failed(`Unknown stage "${name}". Use one of: ${ACTION_STAGES.join(", ")}.`);
+  }
+  try {
+    // Stages return text built from tool output and config; redact it on the way out, as for thrown errors.
+    const secrets = secretValuesFrom(context.env);
+    const result = await stage(context);
+    return { ...result, stdout: redactSecrets(result.stdout, secrets), stderr: redactSecrets(result.stderr, secrets) };
+  } catch (error) {
+    return failed(errorMessage(error));
+  }
+};
