@@ -5,6 +5,8 @@
  * `.sandcastle-runner.json`), explicitly outside `.factory/` or any enterprise
  * governance declaration directory.
  */
+import { allProviderCredentialNames } from "./credential-guard.ts";
+import { isGitHubCredentialName } from "./env-guard.ts";
 import {
   applyRegistryOverrides,
   CREDENTIAL_MODES,
@@ -265,18 +267,67 @@ const parseMemoryBytes = (value: string): number | undefined => {
 
 const normalizeSlashes = (input: string): string => input.replace(/\\/g, "/");
 
+const isAbsolutePathString = (normalized: string): boolean =>
+  normalized.startsWith("/") || /^[A-Za-z]:\//i.test(normalized);
+
 /**
- * Ensures a configuration path does not live inside `.factory/` or any
+ * Returns true when `value` is a strictly contained relative path (no absolute
+ * prefix, no Windows drive prefix, no null bytes, no `.` or `..` segments).
+ */
+export const isSafeRelativePath = (value: string): boolean => {
+  const normalized = normalizeSlashes(value).trim();
+  if (normalized === "" || normalized.includes("\0") || isAbsolutePathString(normalized)) {
+    return false;
+  }
+  const segments = normalized.split("/");
+  return !segments.includes("..") && !segments.includes(".") && segments.every((segment) => segment.length > 0);
+};
+
+/**
+ * Ensures a configuration path stays contained within `rootDir` (no traversal
+ * or external absolute paths) and does not live inside `.factory/` or any
  * forbidden governance declaration directory.
  */
 export const validateConfigPath = (configPath: string, rootDir?: string): ConfigPathValidationResult => {
-  const normalizedPath = normalizeSlashes(configPath);
+  const normalizedPath = normalizeSlashes(configPath).trim();
+  if (normalizedPath === "" || normalizedPath.includes("\0")) {
+    return {
+      ok: false,
+      issue: {
+        code: "CONFIG_FORBIDDEN_PATH",
+        path: "configPath",
+        message: `Configuration path "${configPath}" must be a valid relative path inside the repository.`,
+      },
+    };
+  }
   const normalizedRoot = rootDir !== undefined ? normalizeSlashes(rootDir).replace(/\/+$/, "") : undefined;
-  const relative =
-    normalizedRoot !== undefined && normalizedPath.startsWith(`${normalizedRoot}/`)
-      ? normalizedPath.slice(normalizedRoot.length + 1)
-      : normalizedPath;
+  let relative: string;
+  if (isAbsolutePathString(normalizedPath)) {
+    if (normalizedRoot === undefined || !normalizedPath.startsWith(`${normalizedRoot}/`)) {
+      return {
+        ok: false,
+        issue: {
+          code: "CONFIG_FORBIDDEN_PATH",
+          path: "configPath",
+          message: `Configuration path "${configPath}" must stay inside the repository root (external absolute paths are forbidden).`,
+        },
+      };
+    }
+    relative = normalizedPath.slice(normalizedRoot.length + 1);
+  } else {
+    relative = normalizedPath;
+  }
   const segments = relative.split("/").filter((segment) => segment.length > 0);
+  if (segments.includes("..")) {
+    return {
+      ok: false,
+      issue: {
+        code: "CONFIG_FORBIDDEN_PATH",
+        path: "configPath",
+        message: `Configuration path "${configPath}" must not traverse outside the repository root using "..".`,
+      },
+    };
+  }
   for (const forbidden of FORBIDDEN_CONFIG_DIRECTORIES) {
     if (segments.includes(forbidden)) {
       return {
@@ -1124,12 +1175,23 @@ const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const CREDENTIAL_HEADER_PATTERN = /auth|token|secret|key|cookie|password/i;
 
 /** A host variable a notifier or ledger may read. Model and GitHub credentials are never handed on. */
-const parseForwardedEnvName = (raw: unknown, path: string, issues: ConfigIssue[]): string | undefined => {
+const parseForwardedEnvName = (
+  raw: unknown,
+  path: string,
+  issues: ConfigIssue[],
+  registry: HarnessRegistry,
+): string | undefined => {
   if (typeof raw !== "string" || !ENV_NAME_PATTERN.test(raw)) {
     issues.push({ code: "CONFIG_INVALID_VALUE", path, message: `${path} must be an environment variable name.` });
     return undefined;
   }
-  if (raw.startsWith("SANDCASTLE_") || (HOST_ONLY_SECRET_KEYS as readonly string[]).includes(raw) || (PROVIDER_SECRET_KEYS as readonly string[]).includes(raw)) {
+  if (
+    /^(SANDCASTLE|FACTORY)_/i.test(raw) ||
+    isGitHubCredentialName(raw) ||
+    (HOST_ONLY_SECRET_KEYS as readonly string[]).includes(raw) ||
+    (PROVIDER_SECRET_KEYS as readonly string[]).includes(raw) ||
+    allProviderCredentialNames(registry).includes(raw)
+  ) {
     issues.push({
       code: "CONFIG_INVALID_VALUE",
       path,
@@ -1164,13 +1226,18 @@ const parseHeaders = (
   return headers;
 };
 
-const parseWebhookTarget = (entry: Record<string, unknown>, path: string, issues: ConfigIssue[]): NotifierTarget => {
+const parseWebhookTarget = (
+  entry: Record<string, unknown>,
+  path: string,
+  issues: ConfigIssue[],
+  registry: HarnessRegistry,
+): NotifierTarget => {
   let url: string | undefined;
   let urlEnv: string | undefined;
   if ((entry.url === undefined) === (entry.urlEnv === undefined)) {
     issues.push({ code: "CONFIG_INVALID_VALUE", path: `${path}.url`, message: "Webhook target requires exactly one of url or urlEnv." });
   } else if (entry.urlEnv !== undefined) {
-    urlEnv = parseForwardedEnvName(entry.urlEnv, `${path}.urlEnv`, issues);
+    urlEnv = parseForwardedEnvName(entry.urlEnv, `${path}.urlEnv`, issues, registry);
   } else if (typeof entry.url !== "string" || !/^https:\/\/[^\s]+$/.test(entry.url)) {
     issues.push({ code: "CONFIG_INVALID_VALUE", path: `${path}.url`, message: "Webhook target requires a valid https:// URL." });
   } else {
@@ -1192,7 +1259,7 @@ const parseWebhookTarget = (entry: Record<string, unknown>, path: string, issues
     return value;
   });
   const headerEnv = parseHeaders(entry.headerEnv, `${path}.headerEnv`, issues, (_name, value, headerPath) =>
-    parseForwardedEnvName(value, headerPath, issues),
+    parseForwardedEnvName(value, headerPath, issues, registry),
   );
   return {
     type: "webhook",
@@ -1203,7 +1270,7 @@ const parseWebhookTarget = (entry: Record<string, unknown>, path: string, issues
   };
 };
 
-const parseNotifier = (raw: unknown, issues: ConfigIssue[]): NotifierConfig => {
+const parseNotifier = (raw: unknown, issues: ConfigIssue[], registry: HarnessRegistry): NotifierConfig => {
   if (raw === undefined) return { targets: [] };
   if (!isRecord(raw)) {
     issues.push({ code: "CONFIG_INVALID_TYPE", path: "notifier", message: '"notifier" must be an object.' });
@@ -1225,7 +1292,16 @@ const parseNotifier = (raw: unknown, issues: ConfigIssue[]): NotifierConfig => {
     if (entry.type === "github-summary") {
       targets.push({ type: "github-summary" });
     } else if (entry.type === "local") {
-      const file = parseOptionalText(entry.file, `${path}.file`, issues);
+      const rawFile = parseOptionalText(entry.file, `${path}.file`, issues);
+      let file = rawFile;
+      if (rawFile !== undefined && !isSafeRelativePath(rawFile)) {
+        issues.push({
+          code: "CONFIG_INVALID_VALUE",
+          path: `${path}.file`,
+          message: `Local alert file "${rawFile}" must be a relative path inside the repository without ".." segments.`,
+        });
+        file = undefined;
+      }
       const command = parseOptionalText(entry.command, `${path}.command`, issues);
       targets.push({
         type: "local",
@@ -1233,7 +1309,7 @@ const parseNotifier = (raw: unknown, issues: ConfigIssue[]): NotifierConfig => {
         ...(command === undefined ? {} : { command }),
       });
     } else if (entry.type === "webhook") {
-      targets.push(parseWebhookTarget(entry, path, issues));
+      targets.push(parseWebhookTarget(entry, path, issues, registry));
     } else {
       issues.push({ code: "CONFIG_INVALID_ENUM", path: `${path}.type`, message: `Unsupported notifier target type "${entry.type}".` });
     }
@@ -1303,7 +1379,7 @@ const parseStack = (raw: unknown, issues: ConfigIssue[]): StackConfig => {
   };
 };
 
-const parseBookend = (raw: unknown, issues: ConfigIssue[]): BookendConfig => {
+const parseBookend = (raw: unknown, issues: ConfigIssue[], registry: HarnessRegistry): BookendConfig => {
   if (raw === undefined) return { enabled: false };
   if (!isRecord(raw)) {
     issues.push({ code: "CONFIG_INVALID_TYPE", path: "bookend", message: '"bookend" must be an object.' });
@@ -1338,7 +1414,7 @@ const parseBookend = (raw: unknown, issues: ConfigIssue[]): BookendConfig => {
     if (!Array.isArray(raw.env)) {
       issues.push({ code: "CONFIG_INVALID_TYPE", path: "bookend.env", message: "bookend.env must be an array of variable names." });
     } else {
-      env = raw.env.flatMap((name: unknown, index) => parseForwardedEnvName(name, `bookend.env[${index}]`, issues) ?? []);
+      env = raw.env.flatMap((name: unknown, index) => parseForwardedEnvName(name, `bookend.env[${index}]`, issues, registry) ?? []);
     }
   }
   if (enabled && beginCommand === undefined && endCommand === undefined) {
@@ -1431,13 +1507,6 @@ export const parseRunnerConfig = (raw: unknown, baseRegistry: HarnessRegistry = 
 
   const container = parseContainerConfig(raw.container, issues);
   const registryOverrides = parseRegistryOverrides(raw.registry, issues);
-  const verifiedCapabilities = parseVerifiedCapabilities(raw.verifiedCapabilities, issues);
-  const { roles: roleInputs, roleContainers } = parseRoleInputs(raw.roles, container, issues);
-  const checks = parseChecks(raw.checks, issues);
-  const tracker = parseTracker(raw.tracker, issues);
-  const notifier = parseNotifier(raw.notifier, issues);
-  const stack = parseStack(raw.stack, issues);
-  const bookend = parseBookend(raw.bookend, issues);
 
   let effectiveRegistry = baseRegistry;
   if (registryOverrides !== undefined) {
@@ -1448,6 +1517,14 @@ export const parseRunnerConfig = (raw: unknown, baseRegistry: HarnessRegistry = 
       effectiveRegistry = merged.registry;
     }
   }
+
+  const verifiedCapabilities = parseVerifiedCapabilities(raw.verifiedCapabilities, issues);
+  const { roles: roleInputs, roleContainers } = parseRoleInputs(raw.roles, container, issues);
+  const checks = parseChecks(raw.checks, issues);
+  const tracker = parseTracker(raw.tracker, issues);
+  const notifier = parseNotifier(raw.notifier, issues, effectiveRegistry);
+  const stack = parseStack(raw.stack, issues);
+  const bookend = parseBookend(raw.bookend, issues, effectiveRegistry);
 
   const resolvedRoles = resolveRoleAssignments(effectiveRegistry, {
     roles: roleInputs,

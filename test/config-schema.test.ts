@@ -4,6 +4,7 @@ import {
   parseRunnerConfig,
   validateConfigPath,
 } from "../src/core/config-schema.ts";
+import { getDefaultRegistry } from "../src/core/harness-registry.ts";
 
 describe("public config schema validation", () => {
   it("resolves a minimal config with engineering-grade container defaults and distinct reviewer", () => {
@@ -202,7 +203,7 @@ describe("public config schema validation", () => {
     }
   });
 
-  it("rejects config paths located inside .factory/ governance directories", () => {
+  it("rejects config paths located inside .factory/ governance directories or traversing outside rootDir", () => {
     const forbidden = validateConfigPath("/repo/.factory/sandcastle-runner.config.json", "/repo");
     expect(forbidden.ok).toBe(false);
     if (!forbidden.ok) {
@@ -210,6 +211,81 @@ describe("public config schema validation", () => {
     }
     expect(validateConfigPath("/repo/sandcastle-runner.config.json", "/repo")).toEqual({ ok: true });
     expect(validateConfigPath("/repo/.sandcastle-runner.json", "/repo")).toEqual({ ok: true });
+    expect(validateConfigPath("sandcastle-runner.config.json", "/repo")).toEqual({ ok: true });
+
+    // Path traversal & external absolute paths must be rejected (STD-5)
+    expect(validateConfigPath("../outside.json", "/repo").ok).toBe(false);
+    expect(validateConfigPath("sub/../../outside.json", "/repo").ok).toBe(false);
+    expect(validateConfigPath("/etc/passwd", "/repo").ok).toBe(false);
+    expect(validateConfigPath("/repo2/sandcastle-runner.config.json", "/repo").ok).toBe(false);
+    expect(validateConfigPath("/etc/passwd").ok).toBe(false);
+    expect(validateConfigPath("../outside.json").ok).toBe(false);
+  });
+
+  it("blocks GitHub tokens, FACTORY_* App keys, and custom provider credentials in forwarded env config (STD-4)", () => {
+    const baseRegistry = getDefaultRegistry();
+    const customRegistry = {
+      ...baseRegistry,
+      harnesses: {
+        ...baseRegistry.harnesses,
+        opencode: {
+          ...baseRegistry.harnesses.opencode,
+          credentials: {
+            "api-key": {
+              hostEnvVar: "CUSTOM_MY_HARNESS_KEY",
+              containerEnvVar: "OPENROUTER_API_KEY",
+            },
+          },
+        },
+      },
+    };
+    for (const secretKey of [
+      "GITHUB_PUBLISH_TOKEN",
+      "GITHUB_REPORT_TOKEN",
+      "GITHUB_CHECKS_TOKEN",
+      "GH_CUSTOM_TOKEN",
+      "FACTORY_APP_CLIENT_ID",
+      "FACTORY_APP_PRIVATE_KEY",
+      "FACTORY_REVIEW_APP_PRIVATE_KEY",
+      "CUSTOM_MY_HARNESS_KEY",
+    ]) {
+      const webhookRes = parseRunnerConfig(
+        {
+          schemaVersion: 1,
+          notifier: {
+            targets: [{ type: "webhook", url: "https://hooks.example.com/a", headerEnv: { "X-Token": secretKey } }],
+          },
+        },
+        customRegistry,
+      );
+      expect(webhookRes.ok, `webhook headerEnv should reject ${secretKey}`).toBe(false);
+
+      const bookendRes = parseRunnerConfig(
+        {
+          schemaVersion: 1,
+          bookend: {
+            enabled: true,
+            beginCommand: "echo hi",
+            env: [secretKey],
+          },
+        },
+        customRegistry,
+      );
+      expect(bookendRes.ok, `bookend.env should reject ${secretKey}`).toBe(false);
+    }
+  });
+
+  it("rejects absolute paths and .. traversal in notifier.targets[].file (STD-5)", () => {
+    for (const badFile of ["/etc/evil.log", "../evil.log", "logs/../../evil.log"]) {
+      const res = parseRunnerConfig({
+        schemaVersion: 1,
+        notifier: { targets: [{ type: "local", file: badFile }] },
+      });
+      expect(res.ok, `notifier file "${badFile}" should be rejected`).toBe(false);
+      if (!res.ok) {
+        expect(res.issues.some((issue) => issue.path === "notifier.targets[0].file")).toBe(true);
+      }
+    }
   });
 });
 
