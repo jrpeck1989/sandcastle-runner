@@ -51,7 +51,8 @@ export const buildAntigravityCommand = (invocation: HarnessInvocation): string =
   const timeoutSeconds = Math.max(1, Math.ceil(invocation.limits.timeoutMs / 1_000));
   const args: string[] = [
     "agy",
-    "-p",
+    // No `-p`: since agy 1.6 it takes the next argument as the prompt. Stdin
+    // `--input-format stream-json` is already a headless (print-mode) session.
     "--input-format",
     "stream-json",
     "--output-format",

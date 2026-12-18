@@ -78848,7 +78848,8 @@ var buildAntigravityCommand = (invocation) => {
   const timeoutSeconds = Math.max(1, Math.ceil(invocation.limits.timeoutMs / 1e3));
   const args2 = [
     "agy",
-    "-p",
+    // No `-p`: since agy 1.6 it takes the next argument as the prompt. Stdin
+    // `--input-format stream-json` is already a headless (print-mode) session.
     "--input-format",
     "stream-json",
     "--output-format",

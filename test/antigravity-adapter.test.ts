@@ -30,7 +30,10 @@ describe("antigravityAdapter", () => {
     if (!impl.ok) return;
 
     const { command, stdin, limitReport } = impl.prepared;
-    expect(command).toContain("agy -p --input-format stream-json --output-format stream-json");
+    // agy 1.6 reads `-p` as "take the next argument as the prompt", so stdin
+    // stream-json mode must not pass `-p` at all.
+    expect(command).toContain("agy --input-format stream-json --output-format stream-json");
+    expect(command).not.toMatch(/ (-p|--print|--prompt)( |=|$)/);
     expect(command).toContain(`--settings '{"modelProvider":"gemini"}'`);
     expect(command).toContain("--model 'gemini-4-neon'");
     expect(command).toContain("--effort high");
