@@ -5,7 +5,7 @@
 ARG HARNESS_BINARIES_IMAGE=sandcastle-runner-harness-binaries:local
 FROM ${HARNESS_BINARIES_IMAGE} AS harness-binaries
 
-FROM node:24-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8
+FROM node:25-bookworm-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370
 
 LABEL org.opencontainers.image.title="sandcastle-runner-node24" \
       org.opencontainers.image.description="Node 24 convenience sandbox image layered on sandcastle-runner harness-binaries." \
