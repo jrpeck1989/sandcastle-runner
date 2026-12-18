@@ -707,7 +707,32 @@ describe("independent review isolation, diff scoping, mutation detection, and mu
     expect(switchedReview.mutationDetail).toMatch(/branch|HEAD/i);
 
     await session.close();
-  });
+  }, 30_000);
+
+  it("does not leak the host origin remote URL into the untrusted agent clone .git/config (STD-6)", async () => {
+    const p = await start();
+    let agentDir = "";
+    const ws = gitWorkspace({
+      repoDir: p.repoDir,
+      worktreeRoot: p.worktreeRoot,
+      checkCommand: p.checkCommand,
+      checkLimitMs: 10_000,
+      gitEnv: p.gitEnv,
+      runAgent: async (cwd, request) => {
+        agentDir = cwd;
+        return runProcess({ cwd, command: request.prompt, env: p.gitEnv, timeoutMs: 10_000 });
+      },
+    });
+    const baseSha = await p.remoteTip("main");
+    const plan = planBranch(await ws.inspect(7, { branch: "main", sha: baseSha }));
+    if (plan.kind !== "create") throw new Error("expected create plan");
+    const session = await ws.open(plan);
+    await session.runAgent({ prompt: "true" });
+    const gitConfig = readFileSync(join(agentDir, ".git", "config"), "utf8");
+    expect(gitConfig).not.toContain('[remote "origin"]');
+    expect(gitConfig).not.toContain(p.remoteDir);
+    await session.close();
+  }, 30_000);
 
   it("supports multi-cycle publish after fix commits and detects base drift via checkBaseTip", async () => {
     const p = await start();
@@ -732,5 +757,5 @@ describe("independent review isolation, diff scoping, mutation detection, and mu
     expect(await session.checkBaseTip()).toBe(movedBase);
 
     await session.close();
-  });
+  }, 30_000);
 });

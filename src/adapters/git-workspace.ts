@@ -24,7 +24,7 @@
  */
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { checkOutcome, type CheckOutcome } from "../core/check-outcome.ts";
 import type {
   AgentRunRequest,
@@ -363,7 +363,6 @@ export const gitWorkspace = (options: GitWorkspaceOptions): GitWorkspace => {
       try {
         await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", candidate, startTip], inRepo);
         const inAgentDir: GitOptions = { ...inRepo, cwd: paths.dir };
-        const url = await git([...ORCHESTRATOR_GIT_FLAGS, "remote", "get-url", REMOTE], inRepo);
         await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, paths.dir], inRepo);
         await git(
           [
@@ -375,10 +374,6 @@ export const gitWorkspace = (options: GitWorkspaceOptions): GitWorkspace => {
             `+${candidate}:${remoteRef(branch)}`,
             `+${remoteRef(base.branch)}:${remoteRef(base.branch)}`,
           ],
-          inAgentDir,
-        );
-        await git(
-          [...ORCHESTRATOR_GIT_FLAGS, "remote", "add", REMOTE, url.startsWith(".") ? resolve(options.repoDir, url) : url],
           inAgentDir,
         );
         await git([...ORCHESTRATOR_GIT_FLAGS, "checkout", "--quiet", "-B", branch, remoteRef(branch)], inAgentDir);
