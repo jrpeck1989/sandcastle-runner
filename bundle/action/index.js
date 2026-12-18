@@ -11866,6 +11866,7 @@ import { join as join11 } from "node:path";
 var LIVE_CHECKS = ["live", "missing-access", "unavailable-model"];
 var DEFAULT_LIVE_CONFIRMATION = "run live preflight";
 var UNAVAILABLE_PROBE_MODEL_ID = "sandcastle-preflight-no-such-model";
+var LIVE_PREFLIGHT_EVENTS = ["workflow_dispatch", "schedule"];
 var parseLiveCheck = (input) => {
   const value2 = (input ?? "live").trim();
   if (LIVE_CHECKS.includes(value2)) return value2;
@@ -11877,13 +11878,17 @@ var liveStartProblems = (input) => {
   const problems = [];
   const confirmation = input.expectedConfirmation ?? DEFAULT_LIVE_CONFIRMATION;
   const providedConfirm = (input.confirmationInput ?? input.env.SANDCASTLE_LIVE_CONFIRM ?? "").trim();
+  const eventName = input.env.GITHUB_EVENT_NAME ?? "";
+  const isScheduledCiRun = input.profile === "ci" && input.env.GITHUB_ACTIONS === "true" && eventName === "schedule";
   if (input.profile === "ci") {
     if ((input.env.SANDCASTLE_PROVIDER_MODE ?? "").trim() !== "live") {
       problems.push('SANDCASTLE_PROVIDER_MODE must be "live" for CI live preflight.');
     }
-    const isManualActions = input.env.GITHUB_ACTIONS === "true" && input.env.GITHUB_EVENT_NAME === "workflow_dispatch" && input.env.GITHUB_REF_PROTECTED === "true";
-    if (!isManualActions) {
-      problems.push("CI live preflight requires a manual workflow_dispatch run on a protected branch.");
+    const isAllowedActionsRun = input.env.GITHUB_ACTIONS === "true" && LIVE_PREFLIGHT_EVENTS.includes(eventName) && input.env.GITHUB_REF_PROTECTED === "true";
+    if (!isAllowedActionsRun) {
+      problems.push(
+        "CI live preflight requires a manual workflow_dispatch or scheduled run on a protected branch."
+      );
     }
     if (input.expectedRepository !== void 0 && input.env.GITHUB_REPOSITORY !== input.expectedRepository) {
       problems.push(
@@ -11899,7 +11904,7 @@ var liveStartProblems = (input) => {
       problems.push("Debug logging (RUNNER_DEBUG=1) must be off before running with live credentials.");
     }
   }
-  if (providedConfirm !== confirmation) {
+  if (!isScheduledCiRun && providedConfirm !== confirmation) {
     problems.push(`Confirmation mismatch: provide "${confirmation}" before making live provider calls.`);
   }
   for (const name of [...HOST_ONLY_KEYS, ...GITHUB_APP_KEYS]) {

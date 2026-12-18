@@ -59,3 +59,4 @@ To use a different model for pull request copy while keeping `prCopyMode: "llm"`
 
 - [Local runs, alerts, and the run ledger](docs/local-runs.md)
 - [Container images](docs/container-images.md)
+- [Live model preflight (manual and weekly)](docs/live-preflight.md)
