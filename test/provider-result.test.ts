@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { checkAnsweringModel, readClientEvidence } from "../src/core/live-evidence.ts";
 import { PROBE_ANSWER } from "../src/core/probe-prompt.ts";
-import { classifyProbe } from "../src/core/provider-result.ts";
+import { classifyProbe, finalResult } from "../src/core/provider-result.ts";
 
 describe("provider result classification and answering-model verification", () => {
   it("classifies Claude Code, Codex, Antigravity, and OpenCode success and error payloads even on exit 0", () => {
@@ -146,5 +146,17 @@ describe("provider result classification and answering-model verification", () =
       JSON.stringify({ type: "result", status: "success", response: PROBE_ANSWER }),
     ];
     expect(checkAnsweringModel("antigravity", agyLines, "gemini-4-neon").ok).toBe(true);
+  });
+
+  it("extracts Antigravity structured_output without response in finalResult (SPEC-9)", () => {
+    const payload = { approved: true, summary: "LGTM", findings: [] };
+    const result = finalResult("antigravity", [
+      JSON.stringify({ type: "result", status: "success", structured_output: payload }),
+    ]);
+    expect(result).toEqual({
+      kind: "answer",
+      text: JSON.stringify(payload),
+      structuredOutput: payload,
+    });
   });
 });

@@ -106,7 +106,13 @@ const antigravityFinal = (
     return { kind: "error", text: errorText(result.error ?? result.status) };
   }
   const text = str(result.response);
-  return text === undefined ? undefined : { kind: "answer", text };
+  const structuredOutput = result.structured_output;
+  if (text === undefined && structuredOutput === undefined) return undefined;
+  return {
+    kind: "answer",
+    text: text ?? JSON.stringify(structuredOutput),
+    ...(structuredOutput !== undefined ? { structuredOutput } : {}),
+  };
 };
 
 const opencodeFinal = (events: readonly Record<string, unknown>[]): FinalResult | undefined => {
