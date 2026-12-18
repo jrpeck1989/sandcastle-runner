@@ -1,6 +1,7 @@
 /**
  * Pure startup guards and helpers for live preflight checks.
- * Supports both CI (manual dispatch on protected default branch) and local
+ * Supports both CI (manual dispatch or weekly schedule on the protected
+ * default branch) and local
  * developer profiles with zero hardcoded repository slugs, default branch
  * names, or issue numbers.
  */
@@ -26,6 +27,9 @@ export type ExecutionProfile = (typeof EXECUTION_PROFILES)[number];
 
 export const DEFAULT_LIVE_CONFIRMATION = "run live preflight";
 export const UNAVAILABLE_PROBE_MODEL_ID = "sandcastle-preflight-no-such-model";
+
+/** GitHub Actions events allowed to start a CI live preflight. */
+export const LIVE_PREFLIGHT_EVENTS = ["workflow_dispatch", "schedule"] as const;
 
 export const parseLiveCheck = (input: string | undefined): LiveCheck => {
   const value = (input ?? "live").trim();
@@ -59,16 +63,23 @@ export const liveStartProblems = (input: LiveStartInput): string[] => {
   const confirmation = input.expectedConfirmation ?? DEFAULT_LIVE_CONFIRMATION;
   const providedConfirm = (input.confirmationInput ?? input.env.SANDCASTLE_LIVE_CONFIRM ?? "").trim();
 
+  const eventName = input.env.GITHUB_EVENT_NAME ?? "";
+  // A scheduled run only ever starts from a cron line committed to the default
+  // branch, so it is the one case that needs no typed confirmation.
+  const isScheduledCiRun = input.profile === "ci" && input.env.GITHUB_ACTIONS === "true" && eventName === "schedule";
+
   if (input.profile === "ci") {
     if ((input.env.SANDCASTLE_PROVIDER_MODE ?? "").trim() !== "live") {
       problems.push('SANDCASTLE_PROVIDER_MODE must be "live" for CI live preflight.');
     }
-    const isManualActions =
+    const isAllowedActionsRun =
       input.env.GITHUB_ACTIONS === "true" &&
-      input.env.GITHUB_EVENT_NAME === "workflow_dispatch" &&
+      (LIVE_PREFLIGHT_EVENTS as readonly string[]).includes(eventName) &&
       input.env.GITHUB_REF_PROTECTED === "true";
-    if (!isManualActions) {
-      problems.push("CI live preflight requires a manual workflow_dispatch run on a protected branch.");
+    if (!isAllowedActionsRun) {
+      problems.push(
+        "CI live preflight requires a manual workflow_dispatch or scheduled run on a protected branch.",
+      );
     }
     if (input.expectedRepository !== undefined && input.env.GITHUB_REPOSITORY !== input.expectedRepository) {
       problems.push(
@@ -85,7 +96,7 @@ export const liveStartProblems = (input: LiveStartInput): string[] => {
     }
   }
 
-  if (providedConfirm !== confirmation) {
+  if (!isScheduledCiRun && providedConfirm !== confirmation) {
     problems.push(`Confirmation mismatch: provide "${confirmation}" before making live provider calls.`);
   }
 
