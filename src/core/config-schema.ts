@@ -37,6 +37,7 @@ import {
   type RoleInputConfig,
 } from "./harness-registry.ts";
 import { describeValue, isNonNegativeInteger, isPositiveInteger, isPositiveNumber, isRecord } from "./primitives.ts";
+import { HOST_ONLY_SECRET_KEYS, PROVIDER_SECRET_KEYS } from "./secret-names.ts";
 
 export const CONFIG_SCHEMA_VERSION = 1 as const;
 
@@ -107,8 +108,24 @@ export interface TrackerConfig {
 
 export type NotifierTarget =
   | { readonly type: "github-summary" }
-  | { readonly type: "webhook"; readonly url: string }
-  | { readonly type: "local" };
+  | {
+      readonly type: "webhook";
+      /** Literal `https://` URL. Use `urlEnv` instead when the URL itself is a secret. */
+      readonly url?: string;
+      /** Name of the host environment variable holding the URL. */
+      readonly urlEnv?: string;
+      /** Literal, non-secret headers. */
+      readonly headers?: Readonly<Record<string, string>>;
+      /** Header name to the host environment variable holding its value. */
+      readonly headerEnv?: Readonly<Record<string, string>>;
+    }
+  | {
+      readonly type: "local";
+      /** Alert file, relative to the repository root. */
+      readonly file?: string;
+      /** Optional shell command run once per alert. */
+      readonly command?: string;
+    };
 
 export interface NotifierConfig {
   readonly targets: readonly NotifierTarget[];
@@ -129,6 +146,8 @@ export interface BookendConfig {
   readonly enabled: boolean;
   readonly beginCommand?: string;
   readonly endCommand?: string;
+  /** Host environment variables the ledger commands may read, for example the ledger's own token. */
+  readonly env?: readonly string[];
 }
 
 export interface ResolvedVerifiedCapabilities {
@@ -1093,6 +1112,97 @@ const parseTracker = (raw: unknown, issues: ConfigIssue[]): TrackerConfig => {
   };
 };
 
+const parseOptionalText = (raw: unknown, path: string, issues: ConfigIssue[]): string | undefined => {
+  if (raw === undefined) return undefined;
+  if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
+  issues.push({ code: "CONFIG_INVALID_VALUE", path, message: `${path} must be a non-empty string.` });
+  return undefined;
+};
+
+const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const CREDENTIAL_HEADER_PATTERN = /auth|token|secret|key|cookie|password/i;
+
+/** A host variable a notifier or ledger may read. Model and GitHub credentials are never handed on. */
+const parseForwardedEnvName = (raw: unknown, path: string, issues: ConfigIssue[]): string | undefined => {
+  if (typeof raw !== "string" || !ENV_NAME_PATTERN.test(raw)) {
+    issues.push({ code: "CONFIG_INVALID_VALUE", path, message: `${path} must be an environment variable name.` });
+    return undefined;
+  }
+  if (raw.startsWith("SANDCASTLE_") || (HOST_ONLY_SECRET_KEYS as readonly string[]).includes(raw) || (PROVIDER_SECRET_KEYS as readonly string[]).includes(raw)) {
+    issues.push({
+      code: "CONFIG_INVALID_VALUE",
+      path,
+      message: `${raw} is a model or repository credential and must not be handed to an external receiver. Use a separate credential.`,
+    });
+    return undefined;
+  }
+  return raw;
+};
+
+const parseHeaders = (
+  raw: unknown,
+  path: string,
+  issues: ConfigIssue[],
+  parseValue: (name: string, value: unknown, path: string) => string | undefined,
+): Readonly<Record<string, string>> | undefined => {
+  if (raw === undefined) return undefined;
+  if (!isRecord(raw)) {
+    issues.push({ code: "CONFIG_INVALID_TYPE", path, message: `${path} must be an object.` });
+    return undefined;
+  }
+  const headers: Record<string, string> = {};
+  for (const [name, value] of Object.entries(raw)) {
+    const headerPath = `${path}.${name}`;
+    if (!HEADER_NAME_PATTERN.test(name)) {
+      issues.push({ code: "CONFIG_INVALID_VALUE", path: headerPath, message: `"${name}" is not a valid HTTP header name.` });
+      continue;
+    }
+    const parsed = parseValue(name, value, headerPath);
+    if (parsed !== undefined) headers[name] = parsed;
+  }
+  return headers;
+};
+
+const parseWebhookTarget = (entry: Record<string, unknown>, path: string, issues: ConfigIssue[]): NotifierTarget => {
+  let url: string | undefined;
+  let urlEnv: string | undefined;
+  if ((entry.url === undefined) === (entry.urlEnv === undefined)) {
+    issues.push({ code: "CONFIG_INVALID_VALUE", path: `${path}.url`, message: "Webhook target requires exactly one of url or urlEnv." });
+  } else if (entry.urlEnv !== undefined) {
+    urlEnv = parseForwardedEnvName(entry.urlEnv, `${path}.urlEnv`, issues);
+  } else if (typeof entry.url !== "string" || !/^https:\/\/[^\s]+$/.test(entry.url)) {
+    issues.push({ code: "CONFIG_INVALID_VALUE", path: `${path}.url`, message: "Webhook target requires a valid https:// URL." });
+  } else {
+    url = entry.url;
+  }
+  const headers = parseHeaders(entry.headers, `${path}.headers`, issues, (name, value, headerPath) => {
+    if (CREDENTIAL_HEADER_PATTERN.test(name)) {
+      issues.push({
+        code: "CONFIG_INVALID_VALUE",
+        path: headerPath,
+        message: `Header "${name}" looks like a credential. Name an environment variable for it in headerEnv instead.`,
+      });
+      return undefined;
+    }
+    if (typeof value !== "string" || /[\r\n\0]/.test(value)) {
+      issues.push({ code: "CONFIG_INVALID_VALUE", path: headerPath, message: "Header values must be single-line strings." });
+      return undefined;
+    }
+    return value;
+  });
+  const headerEnv = parseHeaders(entry.headerEnv, `${path}.headerEnv`, issues, (_name, value, headerPath) =>
+    parseForwardedEnvName(value, headerPath, issues),
+  );
+  return {
+    type: "webhook",
+    ...(url === undefined ? {} : { url }),
+    ...(urlEnv === undefined ? {} : { urlEnv }),
+    ...(headers === undefined ? {} : { headers }),
+    ...(headerEnv === undefined ? {} : { headerEnv }),
+  };
+};
+
 const parseNotifier = (raw: unknown, issues: ConfigIssue[]): NotifierConfig => {
   if (raw === undefined) return { targets: [] };
   if (!isRecord(raw)) {
@@ -1115,13 +1225,15 @@ const parseNotifier = (raw: unknown, issues: ConfigIssue[]): NotifierConfig => {
     if (entry.type === "github-summary") {
       targets.push({ type: "github-summary" });
     } else if (entry.type === "local") {
-      targets.push({ type: "local" });
+      const file = parseOptionalText(entry.file, `${path}.file`, issues);
+      const command = parseOptionalText(entry.command, `${path}.command`, issues);
+      targets.push({
+        type: "local",
+        ...(file === undefined ? {} : { file }),
+        ...(command === undefined ? {} : { command }),
+      });
     } else if (entry.type === "webhook") {
-      if (typeof entry.url !== "string" || !/^https:\/\/[^\s]+$/.test(entry.url)) {
-        issues.push({ code: "CONFIG_INVALID_VALUE", path: `${path}.url`, message: "Webhook target requires a valid https:// URL." });
-      } else {
-        targets.push({ type: "webhook", url: entry.url });
-      }
+      targets.push(parseWebhookTarget(entry, path, issues));
     } else {
       issues.push({ code: "CONFIG_INVALID_ENUM", path: `${path}.type`, message: `Unsupported notifier target type "${entry.type}".` });
     }
@@ -1221,6 +1333,14 @@ const parseBookend = (raw: unknown, issues: ConfigIssue[]): BookendConfig => {
       endCommand = raw.endCommand.trim();
     }
   }
+  let env: string[] | undefined;
+  if (raw.env !== undefined) {
+    if (!Array.isArray(raw.env)) {
+      issues.push({ code: "CONFIG_INVALID_TYPE", path: "bookend.env", message: "bookend.env must be an array of variable names." });
+    } else {
+      env = raw.env.flatMap((name: unknown, index) => parseForwardedEnvName(name, `bookend.env[${index}]`, issues) ?? []);
+    }
+  }
   if (enabled && beginCommand === undefined && endCommand === undefined) {
     issues.push({
       code: "CONFIG_BOOKEND_CONFLICT",
@@ -1232,6 +1352,7 @@ const parseBookend = (raw: unknown, issues: ConfigIssue[]): BookendConfig => {
     enabled,
     ...(beginCommand !== undefined ? { beginCommand } : {}),
     ...(endCommand !== undefined ? { endCommand } : {}),
+    ...(env !== undefined ? { env } : {}),
   };
 };
 

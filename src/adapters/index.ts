@@ -5,7 +5,12 @@ export * from "./git.ts";
 export * from "./process-run.ts";
 export * from "./branch-recovery.ts";
 export * from "./check-container.ts";
+export * from "./notifiers.ts";
+export * from "./ledger-command.ts";
+export * from "./usage-recorder.ts";
 export * from "./git-workspace.ts";
+export * from "./recovery-git-host.ts";
+export * from "./local-profile.ts";
 export * from "./temp-project.ts";
 export * from "./github-http.ts";
 export * from "./github-host.ts";
@@ -19,6 +24,7 @@ export * from "./codex.ts";
 export * from "./antigravity.ts";
 export * from "./opencode.ts";
 export * from "./harness-adapters.ts";
+export * from "./agent-container.ts";
 export * from "./container-runtime.ts";
 export {
   createSandcastleSandboxRunner,

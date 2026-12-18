@@ -171,6 +171,13 @@ interface RunTicketDepsBase {
   readonly stopAfterVerify?: boolean;
   /** When true, stops after independent review approval and returns `approved` without running pr-copy/publish/report. */
   readonly stopAfterReview?: boolean;
+  /**
+   * Set when no identity able to write GitHub Checks takes part, as in a local
+   * run. The published PR is then the end of the run: the ticket moves to
+   * `awaiting-human` instead of waiting for a separate Report stage. Nothing
+   * downstream treats the missing check as an approval.
+   */
+  readonly withoutIndependentCheck?: boolean;
   /** Override independent review check name (defaults to `policy.approval.checkName`). */
   readonly approvalCheckName?: string;
   /** Additional secret values to redact from tracker comments, PR bodies, and diagnostics. */
@@ -441,6 +448,13 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     deps.stopAfterVerify !== true && deps.stopAfterReview !== true ? effectivePublisher : undefined;
   const shouldPublish = activePublisher !== undefined;
   const approvalCheckName = deps.approvalCheckName ?? policy.approval.checkName;
+  const skippedCheckReport: CheckReportOutcome = {
+    status: "skipped",
+    reason:
+      deps.withoutIndependentCheck === true
+        ? `this run has no GitHub App identity, so it did not write the "${approvalCheckName}" check`
+        : "no check reporter configured for this boundary",
+  };
   const secrets = collectRedactableValues({
     hostEnv: deps.preflight.hostEnv,
     ...(deps.secrets === undefined ? {} : { extraSecrets: deps.secrets }),
@@ -627,6 +641,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             type: "pr-published",
             repositoryId: deps.repositoryId,
             ticketId: deps.ticketId,
+            displayId,
             branch: preloadedCheckpoint.branch,
             baseBranch: effectiveBase.branch,
             baseSha: effectiveBase.sha,
@@ -635,6 +650,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             prUrl: pubRes.pull.url,
             action: pubRes.action,
             runId,
+            ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
             timestamp: clock.nowIso(),
           });
 
@@ -644,8 +660,13 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           let finalCheckpoint: CheckpointRecord;
 
           if (effectiveCheckReporter === undefined) {
-            checkReport = { status: "skipped", reason: "no check reporter configured for this boundary" };
+            checkReport = skippedCheckReport;
             finalCheckpoint = await saveFastCheckpoint("published", basePubState);
+            if (deps.withoutIndependentCheck === true) {
+              const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
+              stageUpdated = stageErr === null;
+              if (stageErr !== null) stageUpdateError = stageErr;
+            }
           } else {
             const reportRes = await reportIndependentReviewCheck({
               reporter: effectiveCheckReporter,
@@ -731,7 +752,10 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             stageUpdated,
             ...(stageUpdateError === undefined ? {} : { stageUpdateError }),
             checkpoint: finalCheckpoint,
-            next: checkReport.status === "reported" ? "human-review" : "retry-report",
+            next:
+              checkReport.status === "reported" || (checkReport.status === "skipped" && deps.withoutIndependentCheck === true)
+                ? "human-review"
+                : "retry-report",
           };
         }
 
@@ -768,10 +792,12 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           type: "blocked",
           repositoryId: deps.repositoryId,
           ticketId: deps.ticketId,
+          displayId,
           branch: preloadedCheckpoint.branch,
           headSha: preloadedCheckpoint.headSha,
           reasons: fastReasons,
           runId,
+          ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
           timestamp: clock.nowIso(),
         });
         return {
@@ -1078,11 +1104,13 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       type: "blocked",
       repositoryId: deps.repositoryId,
       ticketId: deps.ticketId,
+      displayId,
       branch,
       headSha: run.head,
       ...(run.recoveryRef === undefined ? {} : { recoveryRef: run.recoveryRef }),
       reasons: run.reasons,
       runId,
+      ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
       timestamp: clock.nowIso(),
     });
     return {
@@ -1179,8 +1207,10 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     });
 
     // If checkpoint already holds a validated approval matching exact base, head, and policy, return it directly.
+    // With a publisher the run continues instead, so an approval reached without one can still become a PR.
     if (
       deps.stopAfterVerify !== true &&
+      !shouldPublish &&
       resumeDecision.checkpoint.stage === "reviewed" &&
       resumeDecision.skipVerify &&
       resumeDecision.checkpoint.headSha !== null &&
@@ -2019,6 +2049,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             type: "pr-published",
             repositoryId: deps.repositoryId,
             ticketId: deps.ticketId,
+            displayId,
             branch,
             baseBranch: plan.base.branch,
             baseSha: plan.base.sha,
@@ -2027,6 +2058,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             prUrl: pubResult.pull.url,
             action: pubResult.action,
             runId,
+            ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
             timestamp: clock.nowIso(),
           });
 
@@ -2036,7 +2068,12 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           let stageUpdateError: string | undefined;
 
           if (effectiveCheckReporter === undefined) {
-            checkReport = { status: "skipped", reason: "no check reporter configured for this boundary" };
+            checkReport = skippedCheckReport;
+            if (deps.withoutIndependentCheck === true) {
+              const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
+              stageUpdated = stageErr === null;
+              if (stageErr !== null) stageUpdateError = stageErr;
+            }
           } else {
             const reportRes = await reportIndependentReviewCheck({
               reporter: effectiveCheckReporter,
@@ -2140,7 +2177,10 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             stageUpdated,
             ...(stageUpdateError === undefined ? {} : { stageUpdateError }),
             checkpoint: finalCheckpoint,
-            next: checkReport.status === "reported" ? "human-review" : "retry-report",
+            next:
+              checkReport.status === "reported" || (checkReport.status === "skipped" && deps.withoutIndependentCheck === true)
+                ? "human-review"
+                : "retry-report",
           };
         }
 

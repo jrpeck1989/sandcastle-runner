@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -141,16 +141,29 @@ describe("CLI run, publish, and report commands", () => {
       checkRunAppSlug: "sandcastle-review-app",
     });
 
+    writeFileSync(
+      join(dir, "sandcastle-runner.config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        notifier: { targets: [{ type: "local", file: "alerts.log", command: "touch ran-a-command" }, { type: "github-summary" }] },
+      }),
+    );
     // Job 3 (Publish): uses ONLY GITHUB_PUBLISH_TOKEN; writes PR #1 and updates checkpoint to "published".
     const pubRes = await runPublishCommand(["--checkpoint", checkpointPath, "--repo", TEST_REPO, "--json"], {
       cwd: dir,
-      env: { GITHUB_PUBLISH_TOKEN: "publish-only-token-123456" },
+      env: { GITHUB_PUBLISH_TOKEN: "publish-only-token-123456", GITHUB_STEP_SUMMARY: join(dir, "summary.md"), PATH: process.env.PATH },
       fetchFn: fake.fetchFn,
     });
     expect(pubRes.exitCode).toBe(0);
     const pubJson = JSON.parse(pubRes.stdout) as { ok: boolean; action: string; pull: { number: number } };
     expect(pubJson).toMatchObject({ ok: true, action: "created", pull: { number: 1 } });
     expect(fake.mutations.every((m) => !m.url.includes("/check-runs"))).toBe(true);
+
+    // The stage that opens the PR also announces it, but never runs a command from the checkout.
+    for (const file of ["alerts.log", "summary.md"]) {
+      expect(readFileSync(join(dir, file), "utf8")).toContain(`https://github.com/${TEST_REPO}/pull/1`);
+    }
+    expect(existsSync(join(dir, "ran-a-command"))).toBe(false);
 
     const afterPub = JSON.parse(readFileSync(checkpointPath, "utf8")) as CheckpointRecord;
     expect(afterPub.stage).toBe("published");

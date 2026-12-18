@@ -87,11 +87,13 @@ export type NotificationEvent =
       readonly type: "blocked";
       readonly repositoryId: string;
       readonly ticketId: TicketId;
+      readonly displayId: string;
       readonly branch: string;
       readonly headSha: string | null;
       readonly recoveryRef?: string;
       readonly reasons: readonly BlockReason[];
       readonly runId: string;
+      readonly runUrl?: string;
       readonly timestamp: string;
     }
   | {
@@ -107,6 +109,7 @@ export type NotificationEvent =
       readonly type: "pr-published";
       readonly repositoryId: string;
       readonly ticketId: TicketId;
+      readonly displayId: string;
       readonly branch: string;
       readonly baseBranch: string;
       readonly baseSha: string;
@@ -115,6 +118,7 @@ export type NotificationEvent =
       readonly prUrl: string;
       readonly action: "created" | "updated" | "reused";
       readonly runId: string;
+      readonly runUrl?: string;
       readonly timestamp: string;
     }
   | {

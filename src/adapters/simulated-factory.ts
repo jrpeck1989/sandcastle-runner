@@ -9,7 +9,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseRunnerConfig, type ResolvedRunnerConfig } from "../core/config-schema.ts";
 import { runTicket, type RunTicketResult } from "../core/delivery-engine.ts";
-import type { GitHost, Notifier } from "../core/engine-ports.ts";
+import { systemClock, type GitHost, type Notifier } from "../core/engine-ports.ts";
 import type { AgentRunRequest, AgentRunResult } from "../core/git-workspace-port.ts";
 import type { ExecutionLimits } from "../core/harness-registry.ts";
 import {
@@ -21,6 +21,7 @@ import {
 } from "../core/implement-scenarios.ts";
 import type { BaseRef } from "../core/issue-branch.ts";
 import type { QueuePolicy, TicketComment, TrackedTicket } from "../core/issue-tracker.ts";
+import { ledgerRoles, withRunLedger, type RunLedgerHook } from "../core/run-ledger.ts";
 import type { PinnedSkills } from "../core/pinned-skills.ts";
 import { dummyCredentialFor } from "../core/preflight-scenarios.ts";
 import type { NativeStack, PullRequestRecord } from "../core/pull-evidence.ts";
@@ -40,12 +41,13 @@ import {
 import { createSimulatedGitHost, type SimulatedGitHost } from "../core/simulated-git-host.ts";
 import { createSimulatedTracker, type SimulatedTracker } from "../core/simulated-tracker.ts";
 import { createFileCheckpointStore, type FileCheckpointStore } from "./checkpoint-store.ts";
-import { gitTry } from "./git.ts";
 import { gitWorkspace } from "./git-workspace.ts";
 import { createSimulatedProcessProbe } from "./preflight-probes.ts";
 import { runProcess } from "./process-run.ts";
+import { createRecoveryGitHost } from "./recovery-git-host.ts";
 import { loadBundledSkills } from "./skills-loader.ts";
 import { createTempProject, type TempProject } from "./temp-project.ts";
+import { assignmentFor, createUsageRecorder } from "./usage-recorder.ts";
 
 export interface SimulatedFactoryOptions {
   readonly repo?: string;
@@ -56,6 +58,7 @@ export interface SimulatedFactoryOptions {
   readonly config?: ResolvedRunnerConfig;
   readonly policy?: QueuePolicy;
   readonly notifier?: Notifier;
+  readonly ledger?: RunLedgerHook;
   /** When true, wires separated in-memory Publish and Report boundaries backed by the real temp git remote. */
   readonly enablePublishReport?: boolean;
 }
@@ -121,29 +124,6 @@ export const dummyHostEnvForConfig = (config: ResolvedRunnerConfig): Record<stri
   return env;
 };
 
-/** Creates a local GitHost that saves non-force recovery branches to `origin` without ever touching the default branch. */
-const createLocalRecoveryGitHost = (project: TempProject): GitHost => ({
-  saveRecoveryBranch: async ({ recoveryBranch, commitSha, defaultBranch }) => {
-    if (recoveryBranch === defaultBranch || recoveryBranch === `refs/heads/${defaultBranch}`) {
-      return { ok: false, detail: `refused to write recovery branch onto default branch "${defaultBranch}"` };
-    }
-    const targetRef = recoveryBranch.startsWith("refs/heads/") ? recoveryBranch : `refs/heads/${recoveryBranch}`;
-    // Non-force push with empty old-ref expectation: never overwrites an existing branch.
-    const existing = await gitTry(["ls-remote", "origin", targetRef], { cwd: project.repoDir, env: project.gitEnv });
-    if (existing.code === 0 && existing.stdout.trim() !== "") {
-      return { ok: false, detail: `recovery ref "${targetRef}" already exists` };
-    }
-    const pushed = await gitTry(["push", "origin", `${commitSha}:${targetRef}`], {
-      cwd: project.repoDir,
-      env: project.gitEnv,
-    });
-    if (pushed.code !== 0) {
-      return { ok: false, detail: pushed.stderr.trim() || `git push exited with ${String(pushed.code)}` };
-    }
-    return { ok: true, recoveryRef: targetRef };
-  },
-});
-
 export const createSimulatedFactory = async (options: SimulatedFactoryOptions = {}): Promise<SimulatedFactory> => {
   const config = options.config ?? defaultSimConfig();
   const skills = loadBundledSkills();
@@ -169,7 +149,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       : undefined;
 
   const gitHost: GitHost = {
-    ...createLocalRecoveryGitHost(project),
+    ...createRecoveryGitHost(project),
     ...(simulatedGitHost === undefined
       ? {}
       : {
@@ -218,22 +198,17 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
     let reviewCallIndex = 0;
     let fixCycleIndex = 0;
 
+    const usage = createUsageRecorder(effectiveConfig);
+    const runId = runOptions.runId ?? `sim-run-${String(runCounter)}`;
+
     const baseWorkspace = gitWorkspace({
       repoDir: project.repoDir,
       worktreeRoot: project.worktreeRoot,
       checkCommand: project.checkCommand,
       checkLimitMs: 15_000,
       gitEnv: project.gitEnv,
-      runAgent: async (cwd, request) => {
-        const assignment =
-          request.assignment ??
-          (request.mode === "review"
-            ? effectiveConfig.roles.review
-            : request.mode === "fix"
-              ? effectiveConfig.roles.fix
-              : request.mode === "pr-writer"
-                ? (effectiveConfig.roles["pr-writer"] ?? effectiveConfig.roles.implement)
-                : effectiveConfig.roles.implement);
+      runAgent: usage.aroundAgent(async (cwd, request) => {
+        const assignment = assignmentFor(effectiveConfig, request);
         const ticketObj = tracker.ticket(runOptions.ticketId);
         const title = ticketObj?.title ?? "";
 
@@ -293,7 +268,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
         });
         agentRuns.push({ request, run: result });
         return result;
-      },
+      }),
     });
 
     const workspace =
@@ -315,7 +290,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       ...(runOptions.probeBehaviours === undefined ? {} : { behaviours: runOptions.probeBehaviours }),
     });
 
-    return runTicket({
+    const deliver = () => runTicket({
       repositoryId: repo,
       ticketId: runOptions.ticketId,
       mode: "simulated",
@@ -325,17 +300,17 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       gitHost,
       checkpoints,
       ...(options.notifier === undefined ? {} : { notifier: options.notifier }),
-      runId: runOptions.runId ?? `sim-run-${String(runCounter)}`,
+      runId,
       config: effectiveConfig,
       ...(options.policy === undefined ? {} : { queuePolicy: options.policy }),
       ...(runOptions.baseOverride === undefined ? {} : { baseOverride: runOptions.baseOverride }),
       preflight: {
         kind: "run",
         hostEnv,
-        probe: (request) => {
+        probe: usage.aroundProbe((request) => {
           probes.count += 1;
           return processProbe(request);
-        },
+        }),
         probeLimits: { timeoutMs: 10_000, maxTurns: 1, maxBudgetUsd: 0.05 },
       },
       prompt: {
@@ -351,6 +326,23 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       ...(runOptions.stopAfterReview === undefined ? {} : { stopAfterReview: runOptions.stopAfterReview }),
       ...(runOptions.runUrl === undefined ? {} : { runUrl: runOptions.runUrl }),
     });
+
+    return withRunLedger(
+      {
+        ledger: options.ledger,
+        start: {
+          runId,
+          repositoryId: repo,
+          ticketId: runOptions.ticketId,
+          mode: "simulated",
+          roles: ledgerRoles(effectiveConfig),
+        },
+        clock: systemClock(),
+        secrets: Object.values(hostEnv).filter((value) => value !== undefined),
+        usage: usage.records,
+      },
+      deliver,
+    );
   };
 
   return {

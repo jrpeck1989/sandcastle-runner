@@ -97,3 +97,19 @@ export const sanitise = (text: string, secrets: readonly string[], maxChars = DE
 /** Sanitises text for a fenced code block so it cannot close the fence early. */
 export const fenceSafe = (text: string, secrets: readonly string[], maxChars = DEFAULT_MAX_CHARS): string =>
   sanitise(text, secrets, maxChars).trimEnd().replaceAll("```", "'''");
+
+/**
+ * Redacts every string inside a JSON-like value. Redacting before
+ * serialisation also catches secrets that JSON would have escaped.
+ */
+export const redactStrings = <T>(value: T, secrets: readonly string[]): T => {
+  const visit = (entry: unknown): unknown => {
+    if (typeof entry === "string") return redactSecrets(entry, secrets);
+    if (Array.isArray(entry)) return entry.map(visit);
+    if (typeof entry === "object" && entry !== null) {
+      return Object.fromEntries(Object.entries(entry).map(([key, inner]) => [key, visit(inner)]));
+    }
+    return entry;
+  };
+  return visit(value) as T;
+};

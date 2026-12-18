@@ -101,8 +101,9 @@ describe("buildCheckContainerArgs", () => {
       "HOME=/tmp",
       "-e",
       "CI=true",
-      "node:24-bookworm-slim",
+      "--entrypoint",
       "sh",
+      "node:24-bookworm-slim",
       "-c",
       "npm run check",
     ]);
