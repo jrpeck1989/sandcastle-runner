@@ -8,6 +8,7 @@ export * from "./check-container.ts";
 export * from "./git-workspace.ts";
 export * from "./temp-project.ts";
 export * from "./github-http.ts";
+export * from "./github-host.ts";
 export * from "./github-issues-tracker.ts";
 export * from "./linear-http.ts";
 export * from "./linear-tracker.ts";

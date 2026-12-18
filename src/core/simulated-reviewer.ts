@@ -31,6 +31,9 @@ export type ReviewerBehaviour = (typeof REVIEWER_BEHAVIOURS)[number];
 export const FIXER_BEHAVIOURS = ["fix-clean", "fix-failing-check", "fix-tampered-check"] as const;
 export type FixerBehaviour = (typeof FIXER_BEHAVIOURS)[number];
 
+export const PR_WRITER_BEHAVIOURS = ["valid-json", "valid-tags", "closing-keyword", "malformed", "mutate-branch"] as const;
+export type PrWriterBehaviour = (typeof PR_WRITER_BEHAVIOURS)[number];
+
 export interface SimulatedReviewerOptions {
   readonly harness: HarnessId;
   readonly modelId: string;
@@ -306,3 +309,55 @@ export const simulatedFixerCommand = (
   command: simulatedFixerScript(options),
   env: { ...options.env },
 });
+
+export interface SimulatedPrWriterOptions {
+  readonly harness: HarnessId;
+  readonly modelId: string;
+  readonly behaviour: PrWriterBehaviour;
+  readonly displayId: string;
+  readonly title: string;
+  readonly structuredOutputMode: StructuredOutputMode;
+  readonly env: Readonly<Record<string, string>>;
+}
+
+/** Pure `SandboxAgentSpec` (command variant) for running a simulated optional LLM `pr-writer`. */
+export const simulatedPrWriterCommand = (
+  options: SimulatedPrWriterOptions,
+): Extract<SandboxAgentSpec, { readonly kind: "command" }> => {
+  const { harness, modelId, behaviour, displayId, title, structuredOutputMode } = options;
+  let text: string;
+  let mutate = false;
+  if (behaviour === "malformed") {
+    text = "unparseable pr-writer output without json or tags";
+  } else if (behaviour === "mutate-branch") {
+    mutate = true;
+    text = JSON.stringify({ title: `${title} (${displayId})`, body: "## Summary\n\nMutated." });
+  } else if (behaviour === "closing-keyword") {
+    text =
+      structuredOutputMode === "tagged-json"
+        ? `<pr-title>Closes ${displayId}: ${title}</pr-title>\n<pr-body>## Summary\n\nFixes ${displayId}.</pr-body>`
+        : JSON.stringify({ title: `Closes ${displayId}: ${title}`, body: `## Summary\n\nFixes ${displayId}.` });
+  } else if (behaviour === "valid-tags" || structuredOutputMode === "tagged-json") {
+    text = `<pr-title>${title} (${displayId})</pr-title>\n<pr-body>## Summary\n\nImplements ${displayId} cleanly.\n\n## Manual verification\n\nRun project checks.</pr-body>`;
+  } else {
+    text = JSON.stringify({
+      title: `${title} (${displayId})`,
+      body: `## Summary\n\nImplements ${displayId} cleanly.\n\n## Manual verification\n\nRun project checks.`,
+    });
+  }
+
+  const output = simulatedOutput(harness, "ok", modelId, text);
+  const command = [
+    ...simulationReportSteps(harness, "pr-writer"),
+    ...(mutate ? ["echo '# rogue pr-writer edit' >> greeting.sh"] : []),
+    ...printLines(output.lines),
+    `exit ${String(output.exitCode)}`,
+  ].join("\n");
+
+  return {
+    kind: "command",
+    name: `simulated-pr-writer-${harness}`,
+    command,
+    env: { ...options.env },
+  };
+};

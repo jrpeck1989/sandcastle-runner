@@ -481,6 +481,22 @@ export const describeResult = (
       "```",
     ];
   }
+  if (result.outcome === "published") {
+    const checkSummary =
+      result.checkReport.status === "reported"
+        ? `independent review check reported (\`${result.checkReport.externalId}\`)`
+        : result.checkReport.status === "failed"
+          ? `check reporting failed (\`${result.checkReport.code}\`: ${fenceSafe(result.checkReport.detail, secrets)})`
+          : `check reporting skipped (${result.checkReport.reason})`;
+    return [
+      `**Published.** PR #${String(result.pull.number)} (${result.publishAction}) for \`${result.branch}\` at \`${shortSha(result.head)}\`.`,
+      "",
+      `- Base: \`${result.base.branch}\` at \`${shortSha(result.base.sha)}\`.`,
+      `- PR copy: \`${result.prCopy.mode}\` (auto-merge: disabled).`,
+      `- Review check: ${checkSummary}.`,
+      `- Next: ${result.next}.`,
+    ];
+  }
   if (result.outcome === "approved") {
     return [
       `**Approved.** \`${result.branch}\` at \`${shortSha(result.head)}\` passed verification and independent review (${String(result.fixCyclesRun)} fix cycle(s)).`,

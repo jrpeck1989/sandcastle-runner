@@ -102,6 +102,44 @@ export type NotificationEvent =
       readonly reasons: readonly string[];
       readonly runId: string;
       readonly timestamp: string;
+    }
+  | {
+      readonly type: "pr-published";
+      readonly repositoryId: string;
+      readonly ticketId: TicketId;
+      readonly branch: string;
+      readonly baseBranch: string;
+      readonly baseSha: string;
+      readonly headSha: string;
+      readonly prNumber: number;
+      readonly prUrl: string;
+      readonly action: "created" | "updated" | "reused";
+      readonly runId: string;
+      readonly timestamp: string;
+    }
+  | {
+      readonly type: "check-reported";
+      readonly repositoryId: string;
+      readonly ticketId: TicketId;
+      readonly prNumber: number;
+      readonly checkName: string;
+      readonly externalId: string;
+      readonly headSha: string;
+      readonly checkRunId: number;
+      readonly runId: string;
+      readonly timestamp: string;
+    }
+  | {
+      readonly type: "check-report-failed";
+      readonly repositoryId: string;
+      readonly ticketId: TicketId;
+      readonly prNumber: number;
+      readonly checkName: string;
+      readonly headSha: string;
+      readonly code: string;
+      readonly detail: string;
+      readonly runId: string;
+      readonly timestamp: string;
     };
 
 export interface Notifier {
@@ -134,9 +172,92 @@ export type SaveRecoveryBranchResult =
   | { readonly ok: true; readonly recoveryRef: string }
   | { readonly ok: false; readonly detail: string };
 
+export interface PublishedPullRequest {
+  readonly number: number;
+  readonly url: string;
+  readonly state: "open" | "closed";
+  readonly merged: boolean;
+  readonly draft: boolean;
+  readonly title: string;
+  readonly body: string;
+  readonly headRef: string;
+  readonly headSha: string;
+  readonly headRepo: string | null;
+  readonly baseRef: string;
+  readonly baseSha: string;
+}
+
+export interface CreatePullRequestInput {
+  readonly title: string;
+  readonly body: string;
+  readonly headBranch: string;
+  readonly baseBranch: string;
+  readonly draft?: boolean;
+}
+
+export interface UpdatePullRequestInput {
+  readonly title: string;
+  readonly body: string;
+}
+
+export interface RemoteBranchRef {
+  readonly branch: string;
+  readonly sha: string;
+}
+
 /**
- * Narrow `GitHost` port for safe, non-force remote branch operations (extended
- * in subsequent milestones with idempotent PR publication and check reporting).
+ * Narrow Publish authority port (Contents + Pull Requests + Issues scope).
+ * Structurally incapable of writing Checks.
+ */
+export interface GitHostPublisher {
+  findOpenPullRequests(headBranch: string): Promise<readonly PublishedPullRequest[]>;
+  createPullRequest(input: CreatePullRequestInput): Promise<PublishedPullRequest>;
+  updatePullRequest(prNumber: number, input: UpdatePullRequestInput): Promise<PublishedPullRequest>;
+  /** Optional remote branch tip lookup for standalone Publish jobs without a local clone. */
+  verifyRemoteBranch?(branch: string): Promise<RemoteBranchRef | null>;
+  /** Optional ancestry check (`baseSha` is an ancestor of `headSha`) for standalone Publish jobs. */
+  isAncestor?(baseSha: string, headSha: string): Promise<boolean>;
+}
+
+export interface CheckRunOutput {
+  readonly title: string;
+  readonly summary: string;
+  readonly text?: string;
+}
+
+export interface ReportReviewCheckInput {
+  readonly name: string;
+  readonly headSha: string;
+  /** Bound to `pr-<number>:<baseSha>` so stale approvals after base drift cannot unblock dependants. */
+  readonly externalId: string;
+  readonly status: "completed";
+  readonly conclusion: "success" | "failure" | "neutral";
+  readonly output: CheckRunOutput;
+}
+
+export interface ReportedCheckRun {
+  readonly id: number;
+  readonly name: string;
+  readonly headSha: string;
+  readonly externalId: string | null;
+  readonly status: string;
+  readonly conclusion: string | null;
+  readonly url?: string;
+  readonly appSlug?: string | null;
+}
+
+/**
+ * Narrow Report authority port (Checks-write-only + PR read scope).
+ * Structurally incapable of creating/updating PRs, pushing branches, or editing issues.
+ */
+export interface GitHostCheckReporter {
+  getPullRequest(prNumber: number): Promise<PublishedPullRequest | null>;
+  reportReviewCheck(input: ReportReviewCheckInput): Promise<ReportedCheckRun>;
+}
+
+/**
+ * Narrow `GitHost` port for safe, non-force remote branch recovery, with
+ * optional separate `publisher` and `checkReporter` authority boundaries.
  */
 export interface GitHost {
   /**
@@ -145,6 +266,8 @@ export interface GitHost {
    * branch.
    */
   saveRecoveryBranch(input: SaveRecoveryBranchInput): Promise<SaveRecoveryBranchResult>;
+  readonly publisher?: GitHostPublisher;
+  readonly checkReporter?: GitHostCheckReporter;
 }
 
 const sanitizeRefSegment = (value: string): string =>

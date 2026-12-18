@@ -11,6 +11,7 @@
 import type { CheckOutcome } from "./check-outcome.ts";
 import type { ResolvedRunnerConfig } from "./config-schema.ts";
 import type { TicketId } from "./dependency-graph.ts";
+import type { PrCopyMode } from "./harness-registry.ts";
 import type { BlockReason } from "./implement-outcome.ts";
 import { sha256Hex } from "./pinned-skills.ts";
 import { describeValue, isNonNegativeInteger, isPositiveInteger, isRecord, shortSha } from "./primitives.ts";
@@ -45,6 +46,32 @@ export interface ReviewCheckpointState {
   readonly approvedEvidence?: ApprovedReviewEvidence;
 }
 
+export interface PrCopyCheckpointState {
+  readonly title: string;
+  readonly body: string;
+  readonly mode: PrCopyMode;
+  readonly reviewRecordIncluded: boolean;
+  readonly bodyDigest: string;
+  readonly warnings?: readonly string[];
+  readonly neutralisedClosingKeywords?: readonly string[];
+}
+
+export interface PublicationCheckpointState {
+  readonly prNumber: number;
+  readonly prUrl: string;
+  readonly baseBranch: string;
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly title: string;
+  readonly bodyDigest: string;
+  readonly action: "created" | "updated" | "reused";
+  readonly checkReported: boolean;
+  readonly checkName?: string;
+  readonly checkRunId?: number;
+  readonly checkExternalId?: string;
+  readonly checkReportError?: string;
+}
+
 export interface CheckpointRecord {
   readonly schemaVersion: typeof CHECKPOINT_SCHEMA_VERSION;
   readonly repositoryId: string;
@@ -68,6 +95,8 @@ export interface CheckpointRecord {
   readonly recoveryRef?: string;
   readonly blockReasons?: readonly BlockReason[];
   readonly reviewState?: ReviewCheckpointState;
+  readonly prCopyState?: PrCopyCheckpointState;
+  readonly publicationState?: PublicationCheckpointState;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -224,6 +253,62 @@ export const parseCheckpointRecord = (raw: unknown): CheckpointParseResult => {
     reviewState = raw.reviewState as unknown as ReviewCheckpointState;
   }
 
+  let prCopyState: PrCopyCheckpointState | undefined;
+  if (raw.prCopyState !== undefined) {
+    if (!isRecord(raw.prCopyState)) {
+      return { ok: false, reason: "checkpoint prCopyState must be an object when present" };
+    }
+    if (!nonEmptyString(raw.prCopyState.title) || typeof raw.prCopyState.body !== "string") {
+      return { ok: false, reason: "checkpoint prCopyState requires non-empty title and string body" };
+    }
+    if (raw.prCopyState.mode !== "deterministic" && raw.prCopyState.mode !== "llm") {
+      return { ok: false, reason: "checkpoint prCopyState.mode must be 'deterministic' or 'llm'" };
+    }
+    if (typeof raw.prCopyState.reviewRecordIncluded !== "boolean") {
+      return { ok: false, reason: "checkpoint prCopyState.reviewRecordIncluded must be a boolean" };
+    }
+    if (typeof raw.prCopyState.bodyDigest !== "string" || !SHA_64.test(raw.prCopyState.bodyDigest)) {
+      return { ok: false, reason: "checkpoint prCopyState.bodyDigest must be a 64-hex SHA-256 digest" };
+    }
+    prCopyState = raw.prCopyState as unknown as PrCopyCheckpointState;
+  }
+
+  let publicationState: PublicationCheckpointState | undefined;
+  if (raw.publicationState !== undefined) {
+    if (!isRecord(raw.publicationState)) {
+      return { ok: false, reason: "checkpoint publicationState must be an object when present" };
+    }
+    if (!isPositiveInteger(raw.publicationState.prNumber)) {
+      return { ok: false, reason: "checkpoint publicationState.prNumber must be a positive integer" };
+    }
+    if (!nonEmptyString(raw.publicationState.prUrl) || !nonEmptyString(raw.publicationState.baseBranch)) {
+      return { ok: false, reason: "checkpoint publicationState requires non-empty prUrl and baseBranch" };
+    }
+    if (typeof raw.publicationState.baseSha !== "string" || !SHA_40.test(raw.publicationState.baseSha)) {
+      return { ok: false, reason: "checkpoint publicationState.baseSha must be a 40-hex commit SHA" };
+    }
+    if (typeof raw.publicationState.headSha !== "string" || !SHA_40.test(raw.publicationState.headSha)) {
+      return { ok: false, reason: "checkpoint publicationState.headSha must be a 40-hex commit SHA" };
+    }
+    if (!nonEmptyString(raw.publicationState.title)) {
+      return { ok: false, reason: "checkpoint publicationState.title must be a non-empty string" };
+    }
+    if (typeof raw.publicationState.bodyDigest !== "string" || !SHA_64.test(raw.publicationState.bodyDigest)) {
+      return { ok: false, reason: "checkpoint publicationState.bodyDigest must be a 64-hex SHA-256 digest" };
+    }
+    if (
+      raw.publicationState.action !== "created" &&
+      raw.publicationState.action !== "updated" &&
+      raw.publicationState.action !== "reused"
+    ) {
+      return { ok: false, reason: "checkpoint publicationState.action must be created, updated, or reused" };
+    }
+    if (typeof raw.publicationState.checkReported !== "boolean") {
+      return { ok: false, reason: "checkpoint publicationState.checkReported must be a boolean" };
+    }
+    publicationState = raw.publicationState as unknown as PublicationCheckpointState;
+  }
+
   let metadata: Readonly<Record<string, unknown>> | undefined;
   if (raw.metadata !== undefined) {
     if (!isRecord(raw.metadata)) {
@@ -253,6 +338,8 @@ export const parseCheckpointRecord = (raw: unknown): CheckpointParseResult => {
       ...(recoveryRef !== undefined ? { recoveryRef } : {}),
       ...(blockReasons !== undefined ? { blockReasons } : {}),
       ...(reviewState !== undefined ? { reviewState } : {}),
+      ...(prCopyState !== undefined ? { prCopyState } : {}),
+      ...(publicationState !== undefined ? { publicationState } : {}),
       ...(metadata !== undefined ? { metadata } : {}),
     },
   };
@@ -285,6 +372,14 @@ export type CheckpointResumeDecision =
       readonly skipImplement: boolean;
       /** True when verification already passed on the exact remote head SHA. */
       readonly skipVerify: boolean;
+      /** True when independent review already approved the exact base/head commit. */
+      readonly skipReview?: boolean;
+      /** True when PR copy was already generated and saved for the exact approved commit. */
+      readonly skipPrCopy?: boolean;
+      /** True when the matching PR was already published for the exact base/head commit. */
+      readonly skipPublish?: boolean;
+      /** True when independent review check reporting already succeeded for the exact PR/base/head. */
+      readonly skipReport?: boolean;
     }
   | {
       readonly status: "invalidate";
@@ -337,6 +432,39 @@ export const evaluateCheckpointResume = (
   }
 
   const nextAttempt = checkpoint.attempt + 1;
+
+  if (
+    (checkpoint.stage === "pr-copied" || checkpoint.stage === "published" || checkpoint.stage === "reported") &&
+    checkpoint.headSha !== null
+  ) {
+    if (expected.remoteHeadSha !== null && expected.remoteHeadSha !== checkpoint.headSha) {
+      return {
+        status: "invalidate",
+        reasonCode: "head-mismatch",
+        detail: `remote branch head ${shortSha(expected.remoteHeadSha)} differs from ${checkpoint.stage} checkpoint head ${shortSha(checkpoint.headSha)}`,
+        checkpoint,
+      };
+    }
+    const pub = checkpoint.publicationState;
+    const pubMatches =
+      pub !== undefined &&
+      pub.baseBranch === expected.baseBranch &&
+      pub.baseSha === expected.baseSha &&
+      pub.headSha === checkpoint.headSha;
+    const skipPublish = (checkpoint.stage === "published" || checkpoint.stage === "reported") && pubMatches;
+    const skipReport = checkpoint.stage === "reported" && pubMatches && pub.checkReported;
+    return {
+      status: "resume",
+      checkpoint,
+      nextAttempt,
+      skipImplement: true,
+      skipVerify: true,
+      skipReview: true,
+      skipPrCopy: checkpoint.prCopyState !== undefined,
+      skipPublish,
+      skipReport,
+    };
+  }
 
   if (checkpoint.stage === "reviewed" && checkpoint.headSha !== null) {
     if (expected.remoteHeadSha !== null && expected.remoteHeadSha !== checkpoint.headSha) {
