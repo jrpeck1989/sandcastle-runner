@@ -203,3 +203,24 @@ describe("public config schema validation", () => {
     expect(validateConfigPath("/repo/.sandcastle-runner.json", "/repo")).toEqual({ ok: true });
   });
 });
+
+describe("optional github-native stack limits", () => {
+  it("accepts both limits and leaves them out when unset", () => {
+    const set = parseRunnerConfig({ schemaVersion: 1, stack: { mode: "github-native", maxChangeRequestFixCycles: 3, maxTicketsPerDrain: 25 } });
+    expect(set.ok && set.config.stack).toEqual({
+      mode: "github-native", maxStacks: 3, maxPullsPerStack: 5, autoDrain: false, maxChangeRequestFixCycles: 3, maxTicketsPerDrain: 25,
+    });
+    const unset = parseRunnerConfig({ schemaVersion: 1, stack: {} });
+    expect(unset.ok && unset.config.stack).toEqual({ mode: "branch", maxStacks: 3, maxPullsPerStack: 5, autoDrain: false });
+  });
+
+  it.each([
+    ["maxChangeRequestFixCycles", 0],
+    ["maxChangeRequestFixCycles", 11],
+    ["maxTicketsPerDrain", 101],
+    ["maxTicketsPerDrain", "10"],
+  ])("rejects stack.%s = %j", (key, value) => {
+    const parsed = parseRunnerConfig({ schemaVersion: 1, stack: { [key]: value } });
+    expect(parsed.ok ? [] : parsed.issues.map((issue) => issue.path)).toEqual([`stack.${key}`]);
+  });
+});

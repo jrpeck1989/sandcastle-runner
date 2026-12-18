@@ -184,7 +184,7 @@ const parsePull = (value: unknown): Omit<PullRequestRecord, "checkRuns" | "statu
   };
 };
 
-const parseStack = (value: unknown): NativeStack => {
+export const parseStack = (value: unknown): NativeStack => {
   const stack = asRecord(value);
   const number = numberField(stack, "number");
   if (number === null) throw new Error("GitHub returned a stack without a number");

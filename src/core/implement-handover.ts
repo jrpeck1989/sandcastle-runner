@@ -52,6 +52,9 @@ export const renderReasons = (
 ): string[] =>
   reasons.flatMap((reason) => [heading(reason.code), "", "```text", fenceSafe(reason.detail, secrets), "```", ""]);
 
+/** Finding text is shown unfenced, so a zero-width space stops `@name` from notifying anybody. */
+const withoutMentions = (text: string): string => text.replace(/@(?=[A-Za-z0-9])/g, "@\u200b");
+
 /** Formats remaining review findings with secret redaction before truncation. */
 export const renderRemainingFindings = (
   findings: readonly ReviewFinding[],
@@ -60,8 +63,8 @@ export const renderRemainingFindings = (
   if (findings.length === 0) return [];
   const items = findings.flatMap((finding) => {
     const loc = finding.line !== undefined && finding.line !== null ? `${finding.file}:${String(finding.line)}` : finding.file;
-    const summary = sanitise(finding.summary, secrets, 500);
-    const fix = sanitise(finding.suggestedFix, secrets, 500);
+    const summary = withoutMentions(sanitise(finding.summary, secrets, 500));
+    const fix = withoutMentions(sanitise(finding.suggestedFix, secrets, 500));
     return [
       `- **${finding.id}** \`[${finding.axis}]\` (${finding.severity}) \`${loc}\`: ${summary}`,
       `  Suggested fix: ${fix}`,
