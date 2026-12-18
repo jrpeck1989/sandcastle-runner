@@ -5,7 +5,7 @@
 ARG HARNESS_BINARIES_IMAGE=sandcastle-runner-harness-binaries:local
 FROM ${HARNESS_BINARIES_IMAGE} AS harness-binaries
 
-FROM golang:1.24-bookworm@sha256:1a6d4452c65dea36aac2e2d606b01b4a029ec90cc1ae53890540ce6173ea77ac
+FROM golang:1.27-bookworm@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f
 
 LABEL org.opencontainers.image.title="sandcastle-runner-go" \
       org.opencontainers.image.description="Go 1.24 convenience sandbox image layered on sandcastle-runner harness-binaries." \
