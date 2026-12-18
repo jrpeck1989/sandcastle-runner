@@ -50,13 +50,15 @@ import {
   type CheckpointRecord,
 } from "../core/checkpoint.ts";
 import { validateParentSpecification, type RunMode } from "../core/claim-gate.ts";
+import { CONFIG_SCHEMA_VERSION, type ConfigIssue, type ResolvedRunnerConfig } from "../core/config-schema.ts";
+import { evaluateBranchProtection } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
 import { factoryBranch } from "../core/issue-branch.ts";
 import { queuePolicyFromConfig, type QueueSnapshot } from "../core/issue-tracker.ts";
 import { syncNativeStacks, type GitHubStackRegistrar } from "../core/native-stacks.ts";
 import { parseRepositorySlug, previewQueue } from "../core/queue-preview.ts";
-import { sanitise, secretValuesFrom } from "../core/redaction.ts";
+import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts";
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
@@ -86,6 +88,60 @@ const writeOutputs = (env: HostEnv, outputs: Readonly<Record<string, string>>): 
 const writeJsonFile = (filePath: string, value: unknown): void => {
   mkdirSync(resolve(filePath, ".."), { recursive: true });
   writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+};
+
+/** Later jobs run in an empty workspace, so Plan & Claim hands them the consumer config inside the plan artifact. */
+const CONFIG_SNAPSHOT_FILENAME = "runner-config.json";
+
+const writeConfigSnapshot = (outDir: string, sourcePath: string | undefined): void => {
+  const raw: unknown =
+    sourcePath === undefined ? { schemaVersion: CONFIG_SCHEMA_VERSION } : JSON.parse(readFileSync(sourcePath, "utf8"));
+  writeJsonFile(join(outDir, CONFIG_SNAPSHOT_FILENAME), raw);
+};
+
+const configIssuesResult = (issues: readonly ConfigIssue[]): CliResult => {
+  const lines = issues.map((i) => `[${i.code}] ${i.path || "<root>"}: ${i.message}`);
+  return { exitCode: 1, stdout: errorCommand(lines.join("; ")), stderr: `${lines.join("\n")}\n` };
+};
+
+type StageConfig =
+  | { readonly ok: true; readonly config: ResolvedRunnerConfig }
+  | { readonly ok: false; readonly result: CliResult };
+
+/**
+ * Loads a downstream stage's config: an explicit `config-path` in the workspace,
+ * else the snapshot Plan & Claim wrote into `artifact-dir` (which must still
+ * match the plan's policy digest), else the built-in defaults.
+ */
+const loadStageConfig = (cwd: string, configPath: string | undefined, artifactDir: string | undefined): StageConfig => {
+  const snapshotDir = configPath === undefined && artifactDir !== undefined ? resolve(cwd, artifactDir) : undefined;
+  if (snapshotDir === undefined || !existsSync(join(snapshotDir, CONFIG_SNAPSHOT_FILENAME))) {
+    const loaded = loadRunnerConfig({
+      rootDir: cwd,
+      allowMissingDefaults: configPath === undefined,
+      ...(configPath !== undefined ? { configPath } : {}),
+    });
+    return loaded.ok ? { ok: true, config: loaded.config } : { ok: false, result: configIssuesResult(loaded.issues) };
+  }
+  const loaded = loadRunnerConfig({ rootDir: snapshotDir, configPath: CONFIG_SNAPSHOT_FILENAME });
+  if (!loaded.ok) return { ok: false, result: configIssuesResult(loaded.issues) };
+  const planFile = join(snapshotDir, "delivery-plan.json");
+  if (existsSync(planFile)) {
+    const parsed = parseDeliveryPlan(JSON.parse(readFileSync(planFile, "utf8")) as unknown);
+    if (!parsed.ok) {
+      return { ok: false, result: { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsed.reason}`), stderr: "" } };
+    }
+    const digest = computePolicyDigest({
+      config: loaded.config,
+      checkCommand: loaded.config.checks.command ?? "true",
+      skillsCommit: loadBundledSkills().commit,
+    });
+    if (parsed.plan.policyDigest !== undefined && parsed.plan.policyDigest !== digest) {
+      const message = "The config snapshot in the plan artifact does not match the plan's policy digest. Refusing to run with a changed config.";
+      return { ok: false, result: { exitCode: 1, stdout: errorCommand(message), stderr: "" } };
+    }
+  }
+  return { ok: true, config: loaded.config };
 };
 
 const parseMode = (raw: string | undefined): RunMode => {
@@ -130,6 +186,60 @@ const readHeadSha = async (cwd: string): Promise<string> => {
   const head = await gitTry(["rev-parse", "HEAD"], { cwd });
   const sha = head.code === 0 ? head.stdout.trim() : "";
   return /^[0-9a-f]{40}$/.test(sha) ? sha : "0".repeat(40);
+};
+
+/**
+ * Bundles the verified base commit for Engineer, which has no GitHub credentials.
+ * A stacked ticket's base is its parent's branch, which the default-branch
+ * checkout does not contain, so that branch is fetched first. The bundle names
+ * the base as `refs/heads/<baseBranch>`.
+ */
+export const createBaseBundle = async (options: {
+  readonly cwd: string;
+  readonly bundlePath: string;
+  readonly baseBranch: string;
+  readonly baseSha: string;
+  /** Read token for the fetch. Passed through git's environment, never its arguments. */
+  readonly token: string;
+}): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> => {
+  const { cwd, bundlePath, baseBranch, baseSha, token } = options;
+  const hasBase = async (): Promise<boolean> => (await gitTry(["cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
+  if (!(await hasBase())) {
+    const auth = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
+    const fetched = await gitTry(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseBranch}`], {
+      cwd,
+      ...(token === ""
+        ? {}
+        : {
+            env: {
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: "http.extraHeader",
+              GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}`,
+            },
+          }),
+    });
+    if (!(await hasBase())) {
+      return {
+        ok: false,
+        reason: `The verified base commit ${baseSha} of "${baseBranch}" is not on origin (${fetched.stderr.trim() || "fetch did not return it"}).`,
+      };
+    }
+  }
+  const ref = `refs/heads/${baseBranch}`;
+  const checkedOut = await gitTry(["symbolic-ref", "--quiet", "HEAD"], { cwd });
+  if (checkedOut.code === 0 && checkedOut.stdout.trim() === ref) {
+    const head = await readHeadSha(cwd);
+    if (head !== baseSha) {
+      return { ok: false, reason: `The checked-out "${baseBranch}" is at ${head}, not the verified base ${baseSha}.` };
+    }
+  } else {
+    const pinned = await gitTry(["update-ref", ref, baseSha], { cwd });
+    if (pinned.code !== 0) return { ok: false, reason: `Could not point ${ref} at ${baseSha}: ${pinned.stderr.trim()}` };
+  }
+  const bundled = await gitTry(["bundle", "create", bundlePath, ref], { cwd });
+  return bundled.code === 0
+    ? { ok: true }
+    : { ok: false, reason: `Failed to create base git bundle for Engineer: ${bundled.stderr.trim()}` };
 };
 
 const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
@@ -193,7 +303,10 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       autoDrain: config.stack.autoDrain,
     };
     const planPath = artifactDir !== undefined ? join(resolve(cwd, artifactDir), "delivery-plan.json") : undefined;
-    if (planPath !== undefined) writeJsonFile(planPath, plan);
+    if (planPath !== undefined) {
+      writeJsonFile(planPath, plan);
+      writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
+    }
     writeOutputs(env, planOutputs(plan, planPath));
     return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
@@ -209,19 +322,14 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       repo,
       get: createGitHubReadOnlyTransport(token, fetchFn),
     });
-    if (protection.kind !== "checked") {
-      const detail = protection.kind === "unreadable" ? protection.message : protection.kind;
+    // The same rules `doctor` enforces: required human review, no force pushes, deletions, bypasses, or auto-merge.
+    const failures = evaluateBranchProtection(protection).filter((finding) => finding.status === "fail");
+    if (failures.length > 0) {
+      const detail = failures.map((finding) => finding.message).join(" ");
       return {
         exitCode: 1,
-        stdout: errorCommand(`Refused Plan & Claim: unable to verify branch protection (${detail}).`),
-        stderr: "",
-      };
-    }
-    if (protection.allowAutoMerge) {
-      return {
-        exitCode: 1,
-        stdout: errorCommand("Refused Plan & Claim: repository allow_auto_merge must be disabled."),
-        stderr: "",
+        stdout: errorCommand(`Refused Plan & Claim: the default branch is not protected well enough. ${detail}`),
+        stderr: `${failures.map((finding) => `[${finding.code}] ${finding.message}`).join("\n")}\n`,
       };
     }
   }
@@ -263,7 +371,10 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       autoDrain: config.stack.autoDrain,
     };
     const planPath = artifactDir !== undefined ? join(resolve(cwd, artifactDir), "delivery-plan.json") : undefined;
-    if (planPath !== undefined) writeJsonFile(planPath, plan);
+    if (planPath !== undefined) {
+      writeJsonFile(planPath, plan);
+      writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
+    }
     writeOutputs(env, planOutputs(plan, planPath));
     return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
@@ -323,15 +434,11 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     mkdirSync(outDir, { recursive: true });
     planPath = join(outDir, "delivery-plan.json");
     writeJsonFile(planPath, plan);
+    writeConfigSnapshot(outDir, loadedConfig.sourcePath);
     // Export a git bundle of the verified base commit so Engineer runs with ZERO GitHub credentials.
-    const bundlePath = join(outDir, "repo-base.bundle");
-    const bundled = await gitTry(["bundle", "create", bundlePath, "HEAD"], { cwd });
-    if (bundled.code !== 0) {
-      return {
-        exitCode: 1,
-        stdout: errorCommand(`Failed to create base git bundle for Engineer: ${bundled.stderr.trim()}`),
-        stderr: "",
-      };
+    const bundled = await createBaseBundle({ cwd, bundlePath: join(outDir, "repo-base.bundle"), baseBranch, baseSha, token });
+    if (!bundled.ok) {
+      return { exitCode: 1, stdout: errorCommand(bundled.reason), stderr: "" };
     }
   }
 
@@ -348,15 +455,8 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
   const planPath = actionInput(env, "plan-path");
   const artifactDir = actionInput(env, "artifact-dir");
 
-  const loadedConfig = loadRunnerConfig({
-    rootDir: cwd,
-    allowMissingDefaults: configPath === undefined,
-    ...(configPath !== undefined ? { configPath } : {}),
-  });
-  if (!loadedConfig.ok) {
-    const lines = loadedConfig.issues.map((i) => `[${i.code}] ${i.path || "<root>"}: ${i.message}`);
-    return { exitCode: 1, stdout: errorCommand(lines.join("; ")), stderr: `${lines.join("\n")}\n` };
-  }
+  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  if (!loadedConfig.ok) return loadedConfig.result;
   const { config } = loadedConfig;
 
   const envFilePath = join(cwd, ".sandcastle", ".env");
@@ -452,57 +552,15 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
     }
   }
 
-  // Live Engineer: validate plan & base bundle exist before running hardened containerised agent + secret-free check containers.
-  if (plan === undefined) {
-    return {
-      exitCode: 1,
-      stdout: errorCommand("Live Engineer requires a trusted delivery-plan.json produced by Plan & Claim."),
-      stderr: "",
-    };
-  }
-  const outDir = artifactDir !== undefined ? resolve(cwd, artifactDir) : undefined;
-  const bundlePath = outDir !== undefined ? join(outDir, "repo-base.bundle") : undefined;
-  if (bundlePath === undefined || !existsSync(bundlePath)) {
-    return {
-      exitCode: 1,
-      stdout: errorCommand("Live Engineer requires repo-base.bundle from Plan & Claim so it operates with zero GitHub credentials."),
-      stderr: "",
-    };
-  }
-  if (config.checks.command === undefined || config.checks.command.trim() === "") {
-    return {
-      exitCode: 1,
-      stdout: errorCommand("Missing checks.command in sandcastle-runner configuration for secret-free verification container."),
-      stderr: "",
-    };
-  }
-
-  // Verify live preflight for this job's active provider before touching the candidate bundle.
-  const preflight = await runPreflightCommand({
-    cwd,
-    env,
-    mode: "live",
-    profile: env.GITHUB_ACTIONS === "true" ? "ci" : "local",
-    ...(configPath !== undefined ? { configPath } : {}),
-    ...(provider !== undefined ? { provider } : {}),
-    confirmation: env.SANDCASTLE_LIVE_CONFIRM ?? "run live preflight",
-    requireVerifiedModels: config.verifiedCapabilities.requireVerifiedModels,
-  });
-  if (preflight.exitCode !== 0 || preflight.liveProof === undefined) {
-    return {
-      exitCode: 1,
-      stdout: errorCommand(`Live Engineer preflight refused to proceed (${roleScope}).`),
-      stderr: preflight.stdout + preflight.stderr,
-    };
-  }
-
-  writeOutputs(env, {
-    outcome: "ready-for-publish",
-    approved: "false",
-    needs_fix: "false",
-    checkpoint_path: join(outDir ?? cwd, "checkpoint.json"),
-  });
-  return { exitCode: 0, stdout: preflight.stdout, stderr: "" };
+  // Live Engineer is not built yet: it must unpack repo-base.bundle, run the
+  // role scope through the delivery engine in hardened containers, and export a
+  // candidate bundle that Publish pushes. Until then it fails closed, so a live
+  // run can never report a fake approval or reach Publish.
+  writeOutputs(env, { outcome: "not-implemented", approved: "false", needs_fix: "false", checkpoint_path: "" });
+  const message =
+    `Live Engineer (${roleScope}) is not implemented yet in the bundled GitHub Action. ` +
+    "Use mode: simulated in CI, or run live delivery on your own machine with `sandcastle-runner run --profile local`.";
+  return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
 };
 
 const runPublishStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
@@ -512,15 +570,8 @@ const runPublishStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<Cl
   const artifactDir = actionInput(env, "artifact-dir");
   const repo = actionInput(env, "repo");
 
-  const loadedConfig = loadRunnerConfig({
-    rootDir: cwd,
-    allowMissingDefaults: configPath === undefined,
-    ...(configPath !== undefined ? { configPath } : {}),
-  });
-  if (!loadedConfig.ok) {
-    const lines = loadedConfig.issues.map((i) => `[${i.code}] ${i.path || "<root>"}: ${i.message}`);
-    return { exitCode: 1, stdout: errorCommand(lines.join("; ")), stderr: `${lines.join("\n")}\n` };
-  }
+  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  if (!loadedConfig.ok) return loadedConfig.result;
   const { config } = loadedConfig;
 
   const problems = validatePublishContext({ env, registry: config.registry });
@@ -563,7 +614,7 @@ const runPublishStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<Cl
 
   const result = await runPublishCommand(
     ["--checkpoint", resolvedCheckpoint, ...optionalFlag("--repo", repo), "--json"],
-    { cwd, env, ...(fetchFn !== undefined ? { fetchFn } : {}) },
+    { cwd, env, config, ...(fetchFn !== undefined ? { fetchFn } : {}) },
   );
   if (result.exitCode !== 0) {
     return {
@@ -596,15 +647,8 @@ const runReportStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<Cli
   const pr = actionInput(env, "pr");
   const checkName = actionInput(env, "check-name");
 
-  const loadedConfig = loadRunnerConfig({
-    rootDir: cwd,
-    allowMissingDefaults: configPath === undefined,
-    ...(configPath !== undefined ? { configPath } : {}),
-  });
-  if (!loadedConfig.ok) {
-    const lines = loadedConfig.issues.map((i) => `[${i.code}] ${i.path || "<root>"}: ${i.message}`);
-    return { exitCode: 1, stdout: errorCommand(lines.join("; ")), stderr: `${lines.join("\n")}\n` };
-  }
+  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  if (!loadedConfig.ok) return loadedConfig.result;
 
   const problems = validateReportContext({ env, registry: loadedConfig.config.registry });
   if (problems.length > 0) {
@@ -701,17 +745,11 @@ const runSimulateStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<C
 const runStackStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
   const mode = parseMode(actionInput(env, "mode"));
   const configPath = actionInput(env, "config-path");
+  const artifactDir = actionInput(env, "artifact-dir");
   const repo = actionInput(env, "repo") ?? env.GITHUB_REPOSITORY;
 
-  const loadedConfig = loadRunnerConfig({
-    rootDir: cwd,
-    allowMissingDefaults: configPath === undefined,
-    ...(configPath !== undefined ? { configPath } : {}),
-  });
-  if (!loadedConfig.ok) {
-    const lines = loadedConfig.issues.map((i) => `[${i.code}] ${i.path || "<root>"}: ${i.message}`);
-    return { exitCode: 1, stdout: errorCommand(lines.join("; ")), stderr: `${lines.join("\n")}\n` };
-  }
+  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  if (!loadedConfig.ok) return loadedConfig.result;
   const { config } = loadedConfig;
 
   const problems = validatePublishContext({ env, registry: config.registry });
@@ -796,7 +834,8 @@ const runStackStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliR
   const tracker = createTrackerFromConfig({
     config,
     cwd,
-    env,
+    // The tracker reads GITHUB_TOKEN; this job holds the publish token under its own name.
+    env: { ...env, GITHUB_TOKEN: token },
     policy,
     repo,
     defaultBranch: () => Promise.resolve(missing("not used for github-issues")),
@@ -836,7 +875,10 @@ export const runActionStage = async (context: ActionContext): Promise<CliResult>
     return failed(`Unknown stage "${name}". Use one of: ${ACTION_STAGES.join(", ")}.`);
   }
   try {
-    return await stage(context);
+    // Stages return text built from tool output and config; redact it on the way out, as for thrown errors.
+    const secrets = secretValuesFrom(context.env);
+    const result = await stage(context);
+    return { ...result, stdout: redactSecrets(result.stdout, secrets), stderr: redactSecrets(result.stderr, secrets) };
   } catch (error) {
     return failed(errorMessage(error));
   }

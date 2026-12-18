@@ -19,7 +19,7 @@ import {
   type PublicationCheckpointState,
 } from "../core/checkpoint.ts";
 import type { RunMode } from "../core/claim-gate.ts";
-import type { ContainerRuntime } from "../core/config-schema.ts";
+import type { ContainerRuntime, ResolvedRunnerConfig } from "../core/config-schema.ts";
 import { allProviderCredentialNames } from "../core/credential-guard.ts";
 import type { GitHostCheckReporter, GitHostPublisher, NotificationEvent } from "../core/engine-ports.ts";
 import { checkSandboxEnvFile } from "../core/env-guard.ts";
@@ -45,6 +45,8 @@ export interface RunCliOptions {
   readonly onProgress?: (line: string) => void;
   /** Stops a local run early. Without it, the first Ctrl-C or SIGTERM does. */
   readonly interrupt?: AbortSignal;
+  /** Config the caller already loaded and checked, such as the bundled action's config snapshot. Used instead of reading one from `cwd`. */
+  readonly config?: ResolvedRunnerConfig;
 }
 
 const takeFlagValue = (args: readonly string[], index: number, flag: string): string => {
@@ -283,7 +285,10 @@ const announcePublication = async (
   secrets: readonly string[],
 ): Promise<readonly string[]> => {
   const cwd = options.cwd ?? process.cwd();
-  const loaded = loadRunnerConfig({ rootDir: cwd, allowMissingDefaults: true });
+  const loaded =
+    options.config === undefined
+      ? loadRunnerConfig({ rootDir: cwd, allowMissingDefaults: true })
+      : { ok: true as const, config: options.config };
   if (!loaded.ok) return ["No alert was sent: the sandcastle-runner configuration is invalid."];
   const failures: string[] = [];
   const { notifier, warnings } = createNotifierFromConfig({
