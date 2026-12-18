@@ -60,6 +60,14 @@ describe("package and shared check command", () => {
     expect(pkg.scripts.check).toBe("npm run typecheck && npm run lint && npm run build && npm run test");
   });
 
+  it("builds the CLI on install from a git URL, since dist/ is not committed", () => {
+    // npm runs `prepare` (with devDependencies installed) when a package is
+    // installed from git, e.g. `npx github:jrpeck1989/sandcastle-runner#<sha>`.
+    // Without it the `bin` entry points at a missing dist/cli/index.js.
+    expect(pkg.scripts.prepare).toBe("npm run build");
+    expect(read(".gitignore").split("\n")).toContain("dist/");
+  });
+
   it("pins @ai-hero/sandcastle to an exact version in manifest and lockfile", () => {
     expect(pkg.dependencies["@ai-hero/sandcastle"]).toBe("0.19.0");
     const lock = json("package-lock.json") as { packages: Record<string, { version?: string }> };
