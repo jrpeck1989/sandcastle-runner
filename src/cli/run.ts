@@ -11,6 +11,7 @@ import {
   createGitHubReviewCheckReporter,
 } from "../adapters/github-host.ts";
 import { createGitHubHttpClient } from "../adapters/github-http.ts";
+import { createNotifierFromConfig } from "../adapters/notifiers.ts";
 import { createSimulatedFactory, dummyHostEnvForConfig } from "../adapters/simulated-factory.ts";
 import {
   parseCheckpointRecord,
@@ -20,7 +21,7 @@ import {
 import type { RunMode } from "../core/claim-gate.ts";
 import type { ContainerRuntime } from "../core/config-schema.ts";
 import { allProviderCredentialNames } from "../core/credential-guard.ts";
-import type { GitHostCheckReporter, GitHostPublisher } from "../core/engine-ports.ts";
+import type { GitHostCheckReporter, GitHostPublisher, NotificationEvent } from "../core/engine-ports.ts";
 import { checkSandboxEnvFile } from "../core/env-guard.ts";
 import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
 import { DEFAULT_APPROVAL_CHECK_NAME } from "../core/issue-tracker.ts";
@@ -272,6 +273,36 @@ export const runDeliveryCommand = async (
 };
 
 /**
+ * Sends the configured "pull request published" alerts and returns redacted
+ * warnings. It never fails the stage, whose pull request already exists. Alert
+ * commands are left out: this stage holds a write token and runs nothing from a checkout.
+ */
+const announcePublication = async (
+  event: Extract<NotificationEvent, { readonly type: "pr-published" }>,
+  options: RunCliOptions & { readonly env: Readonly<Record<string, string | undefined>> },
+  secrets: readonly string[],
+): Promise<readonly string[]> => {
+  const cwd = options.cwd ?? process.cwd();
+  const loaded = loadRunnerConfig({ rootDir: cwd, allowMissingDefaults: true });
+  if (!loaded.ok) return ["No alert was sent: the sandcastle-runner configuration is invalid."];
+  const failures: string[] = [];
+  const { notifier, warnings } = createNotifierFromConfig({
+    targets: loaded.config.notifier.targets.map((target) =>
+      target.type === "local" ? { type: "local", ...(target.file === undefined ? {} : { file: target.file }) } : target,
+    ),
+    cwd,
+    env: options.env,
+    secrets,
+    ...(options.fetchFn === undefined ? {} : { fetchFn: options.fetchFn }),
+    onFailure: ({ target, error }) => {
+      failures.push(`The ${target} alert was not delivered: ${error}`);
+    },
+  });
+  await notifier.notify(event);
+  return [...warnings, ...failures].map((warning) => sanitise(warning, secrets, 500));
+};
+
+/**
  * Standalone Publish stage CLI command (`sandcastle-runner publish`).
  * Uses ONLY `GITHUB_PUBLISH_TOKEN` (or `GITHUB_TOKEN`) with Contents + PR + Issues scope
  * — never writes GitHub Checks and never executes candidate code.
@@ -385,18 +416,38 @@ export const runPublishCommand = async (
     publicationState: nextPubState,
   };
   writeJsonAtomic(checkpointPath, updatedCheckpoint);
+  const warnings = await announcePublication(
+    {
+      type: "pr-published",
+      repositoryId: targetRepo,
+      ticketId: checkpoint.ticketId,
+      displayId: /^\d+$/.test(checkpoint.ticketId) ? `#${checkpoint.ticketId}` : checkpoint.ticketId,
+      branch: checkpoint.branch,
+      baseBranch: checkpoint.baseBranch,
+      baseSha: checkpoint.baseSha,
+      headSha: checkpoint.headSha,
+      prNumber: result.pull.number,
+      prUrl: result.pull.url,
+      action: result.action,
+      runId: checkpoint.runId,
+      timestamp: updatedCheckpoint.updatedAt,
+    },
+    { ...options, env },
+    hostSecrets,
+  );
+  const stderr = warnings.map((warning) => `${warning}\n`).join("");
 
   if (json) {
     return {
       exitCode: 0,
       stdout: `${JSON.stringify({ ok: true, action: result.action, autoMerge: result.autoMerge, pull: result.pull }, null, 2)}\n`,
-      stderr: "",
+      stderr,
     };
   }
   return {
     exitCode: 0,
     stdout: `Published PR #${String(result.pull.number)} (${result.action}): ${result.pull.url}\n`,
-    stderr: "",
+    stderr,
   };
 };
 
