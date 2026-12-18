@@ -174,4 +174,88 @@ describe("versioned checkpoints", () => {
     await store.clear(cp.repositoryId, cp.ticketId);
     expect(await store.load(cp.repositoryId, cp.ticketId)).toBeNull();
   });
+
+  it("persists, resumes, and invalidates reviewed and fixed checkpoints across review/fix rounds", () => {
+    const digest = makeDigest();
+    const reviewState = {
+      reviewRound: 2,
+      fixCyclesRun: 1,
+      outstandingFindings: [
+        {
+          id: "F-1",
+          axis: "correctness" as const,
+          severity: "blocking" as const,
+          file: "src/app.ts",
+          line: 10,
+          summary: "Missing guard",
+          evidence: "src/app.ts:10 throws on empty input",
+          suggestedFix: "Add empty guard",
+        },
+      ],
+      allFindingIds: ["F-1"],
+      rounds: [],
+      lastFixResponse: "F-1 — fixed — added guard",
+    };
+    const reviewed = makeCheckpoint({
+      stage: "reviewed",
+      round: 2,
+      checkStatus: "passed",
+      policyDigest: digest,
+      reviewState,
+    });
+
+    const parsed = parseCheckpointRecord(reviewed);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.record.reviewState?.fixCyclesRun).toBe(1);
+      expect(parsed.record.reviewState?.outstandingFindings.map((f) => f.id)).toEqual(["F-1"]);
+    }
+
+    const resumeReviewed = evaluateCheckpointResume(reviewed, {
+      repositoryId: "example-org/example-repo",
+      ticketId: "7",
+      baseBranch: "main",
+      baseSha: SHA_A,
+      policyDigest: digest,
+      remoteHeadSha: SHA_HEAD,
+    });
+    expect(resumeReviewed.status).toBe("resume");
+    if (resumeReviewed.status === "resume") {
+      expect(resumeReviewed.skipImplement).toBe(true);
+      expect(resumeReviewed.skipVerify).toBe(true);
+    }
+
+    const driftReviewed = evaluateCheckpointResume(reviewed, {
+      repositoryId: "example-org/example-repo",
+      ticketId: "7",
+      baseBranch: "main",
+      baseSha: SHA_B,
+      policyDigest: digest,
+      remoteHeadSha: SHA_HEAD,
+    });
+    expect(driftReviewed.status).toBe("invalidate");
+    if (driftReviewed.status === "invalidate") {
+      expect(driftReviewed.reasonCode).toBe("base-drift");
+    }
+
+    const fixedUnverified = makeCheckpoint({
+      stage: "fixed",
+      round: 1,
+      policyDigest: digest,
+      reviewState,
+    });
+    const resumeFixed = evaluateCheckpointResume(fixedUnverified, {
+      repositoryId: "example-org/example-repo",
+      ticketId: "7",
+      baseBranch: "main",
+      baseSha: SHA_A,
+      policyDigest: digest,
+      remoteHeadSha: SHA_A,
+    });
+    expect(resumeFixed.status).toBe("resume");
+    if (resumeFixed.status === "resume") {
+      expect(resumeFixed.skipImplement).toBe(true);
+      expect(resumeFixed.skipVerify).toBe(false);
+    }
+  });
 });

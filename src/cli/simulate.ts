@@ -93,6 +93,16 @@ const formatScenarioJson = (run: KeptScenarioRun) => ({
           ...(step.result.recoveryRef !== undefined ? { recoveryRef: step.result.recoveryRef } : {}),
         }
       : {}),
+    ...(step.result.outcome === "approved"
+      ? {
+          branch: step.result.branch,
+          head: step.result.head,
+          resumed: step.result.resumed,
+          resumedFromCheckpoint: step.result.resumedFromCheckpoint,
+          fixCyclesRun: step.result.fixCyclesRun,
+          approvedRound: step.result.approval.approvedRound,
+        }
+      : {}),
     ...(step.result.outcome === "ready-for-review"
       ? {
           branch: step.result.branch,

@@ -10,7 +10,8 @@ import type { BlockedRun } from "./delivery-engine.ts";
 import type { BlockReason } from "./implement-outcome.ts";
 import { resolveLabelVocabulary, type LabelVocabulary } from "./issue-tracker.ts";
 import { shortSha } from "./primitives.ts";
-import { fenceSafe } from "./redaction.ts";
+import { fenceSafe, sanitise } from "./redaction.ts";
+import type { ReviewFinding } from "./review-verdict.ts";
 
 export const describeCheck = (check: CheckOutcome | null): string => {
   if (check === null) return "not run";
@@ -50,6 +51,24 @@ export const renderReasons = (
   heading: (code: string) => string,
 ): string[] =>
   reasons.flatMap((reason) => [heading(reason.code), "", "```text", fenceSafe(reason.detail, secrets), "```", ""]);
+
+/** Formats remaining review findings with secret redaction before truncation. */
+export const renderRemainingFindings = (
+  findings: readonly ReviewFinding[],
+  secrets: readonly string[],
+): string[] => {
+  if (findings.length === 0) return [];
+  const items = findings.flatMap((finding) => {
+    const loc = finding.line !== undefined && finding.line !== null ? `${finding.file}:${String(finding.line)}` : finding.file;
+    const summary = sanitise(finding.summary, secrets, 500);
+    const fix = sanitise(finding.suggestedFix, secrets, 500);
+    return [
+      `- **${finding.id}** \`[${finding.axis}]\` (${finding.severity}) \`${loc}\`: ${summary}`,
+      `  Suggested fix: ${fix}`,
+    ];
+  });
+  return ["### Remaining review findings", "", ...items, ""];
+};
 
 export interface HandoverOptions {
   readonly secrets: readonly string[];
@@ -95,12 +114,16 @@ export const renderHandover = (result: BlockedRun, options: HandoverOptions): st
       : [`- Base: \`${result.base.branch}\` at \`${shortSha(result.base.sha)}\`, recorded in the branch's first commit.`]),
     `- New commits from this run: ${String(result.newCommits)}.`,
     `- Verification check: ${describeCheck(result.check)}.`,
+    ...(result.review === undefined
+      ? []
+      : [`- Review rounds: ${String(result.review.rounds.length)} (${String(result.review.fixCyclesRun)} / ${String(result.review.maxFixCycles)} fix cycle(s)).`]),
     ...(result.checkpoint === undefined
       ? []
       : [
           `- Checkpoint: stage \`${result.checkpoint.stage}\`, run \`${result.checkpoint.runId}\`, attempt ${String(result.checkpoint.attempt)}.`,
         ]),
     "",
+    ...renderRemainingFindings(result.remainingFindings ?? result.review?.remainingFindings ?? [], secrets),
     "### What to do next",
     "",
     `Inspect the preserved branch${result.recoveryRef === undefined ? "" : " and recovery ref"} and resolve the blocking reason above.`,

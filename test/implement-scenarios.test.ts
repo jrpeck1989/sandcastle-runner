@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createSimulatedFactory, runImplementScenario } from "../src/adapters/simulated-factory.ts";
+import { parseRunnerConfig } from "../src/core/config-schema.ts";
 import {
   IMPLEMENT_SCENARIOS,
   SIMULATED_ISSUE_ID,
@@ -83,11 +84,71 @@ describe("end-to-end delivery simulation scenarios (real temp git repos, zero se
         baseOverride: { branch: "factory/issue-6", sha: stackedSha },
       });
 
-      expect(result.outcome).toBe("ready-for-review");
-      if (result.outcome !== "ready-for-review") return;
+      expect(result.outcome).toBe("approved");
+      if (result.outcome !== "approved") return;
       expect(result.base).toEqual({ branch: "factory/issue-6", sha: stackedSha });
+      expect(result.approval.baseSha).toBe(stackedSha);
       const commits = await factory.project.remoteLog("factory/issue-7", stackedSha);
       expect(commits).toHaveLength(3);
+    } finally {
+      factory.cleanup();
+    }
+  }, 15_000);
+
+  it("executes mixed-harness review-and-fix end-to-end on a real temp git repo (OpenCode implementer/fixer + Antigravity reviewer)", async () => {
+    const mixed = parseRunnerConfig({
+      schemaVersion: 1,
+      verifiedCapabilities: { requireVerifiedModels: false },
+      roles: {
+        implement: { preset: "opencode-deepseek" },
+        fix: { preset: "opencode-deepseek" },
+        review: { preset: "antigravity-neon" },
+      },
+    });
+    if (!mixed.ok) throw new Error(`unexpected config error: ${mixed.issues.map((i) => i.message).join("; ")}`);
+
+    const factory = await createSimulatedFactory({
+      repo: SIMULATED_REPO,
+      tickets: simulatedQueue(),
+      config: mixed.config,
+    });
+    try {
+      const result = await factory.run({
+        ticketId: SIMULATED_ISSUE_ID,
+        behaviour: "complete",
+        reviewerBehaviour: "approve-after-fix-1",
+        fixerBehaviour: "fix-clean",
+      });
+
+      expect(result.outcome).toBe("approved");
+      if (result.outcome !== "approved") return;
+      expect(result.fixCyclesRun).toBe(1);
+      expect(result.approval.implementerHarness).toBe("opencode");
+      expect(result.approval.reviewerHarness).toBe("antigravity");
+      expect(result.approval.distinctReviewerVerified).toBe(true);
+      expect(result.review.rounds).toHaveLength(2);
+    } finally {
+      factory.cleanup();
+    }
+  }, 15_000);
+
+  it("fails the fix cycle when verification checks fail or tamper after a fix on a real temp git repo", async () => {
+    const factory = await createSimulatedFactory({
+      repo: SIMULATED_REPO,
+      tickets: simulatedQueue(),
+    });
+    try {
+      const result = await factory.run({
+        ticketId: SIMULATED_ISSUE_ID,
+        behaviour: "complete",
+        reviewerBehaviour: "approve-after-fix-1",
+        fixerBehaviour: "fix-tampered-check",
+      });
+
+      expect(result.outcome).toBe("blocked");
+      if (result.outcome !== "blocked") return;
+      expect(result.reasons.map((r) => r.code)).toContain("checks-tampered");
+      expect(result.remainingFindings?.map((f) => f.id)).toEqual(["F-1"]);
     } finally {
       factory.cleanup();
     }

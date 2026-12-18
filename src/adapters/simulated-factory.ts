@@ -29,6 +29,12 @@ import {
   simulatedImplementerCommand,
   type ImplementerBehaviour,
 } from "../core/simulated-implementer.ts";
+import {
+  simulatedFixerCommand,
+  simulatedReviewerCommand,
+  type FixerBehaviour,
+  type ReviewerBehaviour,
+} from "../core/simulated-reviewer.ts";
 import { createSimulatedTracker, type SimulatedTracker } from "../core/simulated-tracker.ts";
 import { createFileCheckpointStore, type FileCheckpointStore } from "./checkpoint-store.ts";
 import { gitTry } from "./git.ts";
@@ -52,14 +58,20 @@ export interface SimulatedFactoryOptions {
 export interface SimulatedRunOptions {
   readonly ticketId: string;
   readonly behaviour?: ImplementerBehaviour;
+  readonly reviewerBehaviour?: ReviewerBehaviour;
+  readonly fixerBehaviour?: FixerBehaviour;
+  readonly stopAfterVerify?: boolean;
   readonly config?: ResolvedRunnerConfig;
   readonly unverifiedImplementModel?: boolean;
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
   readonly probeBehaviours?: Readonly<Partial<Record<string, SimulationBehaviour>>>;
   readonly agentLimits?: ExecutionLimits;
+  readonly reviewLimits?: ExecutionLimits;
+  readonly fixLimits?: ExecutionLimits;
   readonly baseOverride?: BaseRef;
   readonly crashDuringVerify?: boolean;
   readonly runId?: string;
+  readonly runUrl?: string;
 }
 
 export interface SimulatedFactory {
@@ -161,6 +173,9 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
     const repoInstructionsPath = join(project.repoDir, "AGENTS.md");
     const repoInstructions = existsSync(repoInstructionsPath) ? readFileSync(repoInstructionsPath, "utf8") : undefined;
 
+    let reviewCallIndex = 0;
+    let fixCycleIndex = 0;
+
     const baseWorkspace = gitWorkspace({
       repoDir: project.repoDir,
       worktreeRoot: project.worktreeRoot,
@@ -168,15 +183,51 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       checkLimitMs: 15_000,
       gitEnv: project.gitEnv,
       runAgent: async (cwd, request) => {
-        const assignment = request.assignment ?? effectiveConfig.roles.implement;
-        const spec = simulatedImplementerCommand({
-          harness: assignment.harness,
-          modelId: assignment.modelId,
-          behaviour: runOptions.behaviour ?? "complete",
-          title: tracker.ticket(runOptions.ticketId)?.title ?? "",
-          skillsCommit: skills.commit,
-          env: request.env ?? {},
-        });
+        const assignment =
+          request.assignment ??
+          (request.mode === "review"
+            ? effectiveConfig.roles.review
+            : request.mode === "fix"
+              ? effectiveConfig.roles.fix
+              : effectiveConfig.roles.implement);
+        const title = tracker.ticket(runOptions.ticketId)?.title ?? "";
+
+        let spec;
+        if (request.mode === "review") {
+          const idx = reviewCallIndex;
+          reviewCallIndex += 1;
+          spec = simulatedReviewerCommand({
+            harness: assignment.harness,
+            modelId: assignment.modelId,
+            behaviour: runOptions.reviewerBehaviour ?? "approve-first",
+            callIndex: idx,
+            title,
+            structuredOutputMode:
+              request.structuredOutputMode ?? effectiveConfig.registry.harnesses[assignment.harness].structuredOutput,
+            env: request.env ?? {},
+          });
+        } else if (request.mode === "fix") {
+          fixCycleIndex += 1;
+          spec = simulatedFixerCommand({
+            harness: assignment.harness,
+            modelId: assignment.modelId,
+            behaviour: runOptions.fixerBehaviour ?? "fix-clean",
+            cycle: fixCycleIndex,
+            title,
+            skillsCommit: skills.commit,
+            env: request.env ?? {},
+          });
+        } else {
+          spec = simulatedImplementerCommand({
+            harness: assignment.harness,
+            modelId: assignment.modelId,
+            behaviour: runOptions.behaviour ?? "complete",
+            title,
+            skillsCommit: skills.commit,
+            env: request.env ?? {},
+          });
+        }
+
         const result = await runProcess({
           cwd,
           command: spec.command,
@@ -237,6 +288,10 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
         ...(repoInstructions === undefined ? {} : { repoInstructions }),
       },
       ...(runOptions.agentLimits === undefined ? {} : { agentLimits: runOptions.agentLimits }),
+      ...(runOptions.reviewLimits === undefined ? {} : { reviewLimits: runOptions.reviewLimits }),
+      ...(runOptions.fixLimits === undefined ? {} : { fixLimits: runOptions.fixLimits }),
+      ...(runOptions.stopAfterVerify === undefined ? {} : { stopAfterVerify: runOptions.stopAfterVerify }),
+      ...(runOptions.runUrl === undefined ? {} : { runUrl: runOptions.runUrl }),
     });
   };
 
@@ -302,7 +357,8 @@ export const runImplementScenario = async ({
               }
             : null,
         lastAgentOutput: () => factory.agentRuns.at(-1)?.run.lines ?? null,
-        agentRunCount: () => factory.agentRuns.length,
+        agentRunCount: () =>
+          factory.agentRuns.filter((entry) => (entry.request.mode ?? "implement") === "implement").length,
       },
       log,
     );

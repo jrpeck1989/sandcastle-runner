@@ -1,7 +1,8 @@
 /**
- * Single-ticket delivery engine (`preflight -> claim -> implement -> verify`)
- * with versioned checkpoints, crash-resilient resume, parameterised base
- * branches for lightweight stacking, and unforgeable claim gating.
+ * Single-ticket delivery engine (`preflight -> claim -> implement -> verify -> review <-> fix`)
+ * with independent fresh-context read-only review, structured finding accounting,
+ * bounded fix cycles, versioned checkpoints, crash-resilient resume, parameterised
+ * base branches for lightweight stacking, and unforgeable claim gating.
  *
  * Pure core module: all external I/O arrives through injected ports
  * (`IssueTracker`, `GitWorkspace`, `GitHost`, `CheckpointStore`, `Notifier`,
@@ -16,6 +17,7 @@ import {
   type CheckpointRecord,
   type CheckpointStage,
   type CheckpointStore,
+  type ReviewCheckpointState,
 } from "./checkpoint.ts";
 import {
   authoriseClaim,
@@ -36,10 +38,15 @@ import {
   type Notifier,
 } from "./engine-ports.ts";
 import type { GitWorkspace, WorkSession } from "./git-workspace-port.ts";
-import type { ExecutionLimits } from "./harness-registry.ts";
+import {
+  canonicalUnderlyingModel,
+  type ExecutionLimits,
+  type ResolvedRoleAssignment,
+} from "./harness-registry.ts";
 import { renderHandover } from "./implement-handover.ts";
 import {
   classifyImplementation,
+  readAgentAnswerText,
   readAgentReport,
   type AgentReport,
   type BlockCode,
@@ -63,9 +70,28 @@ import type {
 } from "./live-proof.ts";
 import type { PinnedSkills } from "./pinned-skills.ts";
 import { runPreflight, type PreflightReport, type ProbeFn } from "./preflight.ts";
+import { shortSha } from "./primitives.ts";
+import { finalResult } from "./provider-result.ts";
 import type { PublishResult } from "./publish-plan.ts";
 import { previewQueue } from "./queue-preview.ts";
 import { secretValuesFrom } from "./redaction.ts";
+import {
+  buildFixPrompt,
+  buildReviewPrompt,
+  extractAddressedFindingIds,
+} from "./review-prompt.ts";
+import {
+  parseReviewVerdict,
+  reconcileReviewVerdict,
+  REVIEW_VERDICT_JSON_SCHEMA,
+  validateReviewApproval,
+  type ApprovedReviewEvidence,
+  type FixCycleRecord,
+  type ReconciledReviewVerdict,
+  type ReviewFinding,
+  type ReviewRecord,
+  type ReviewRoundRecord,
+} from "./review-verdict.ts";
 
 export type RunTicketPreflightInput =
   | {
@@ -108,6 +134,10 @@ interface RunTicketDepsBase {
   readonly preflight: RunTicketPreflightInput;
   readonly prompt: RunTicketPromptConfig;
   readonly agentLimits?: ExecutionLimits;
+  readonly reviewLimits?: ExecutionLimits;
+  readonly fixLimits?: ExecutionLimits;
+  /** When true, stops after verification and returns `ready-for-review` without running review/fix. */
+  readonly stopAfterVerify?: boolean;
   /** Additional secret values to redact from tracker comments and diagnostics. */
   readonly secrets?: readonly string[];
   readonly runUrl?: string;
@@ -155,6 +185,8 @@ export interface BlockedResult {
   readonly check: CheckOutcome | null;
   readonly reasons: readonly BlockReason[];
   readonly recoveryRef?: string;
+  readonly review?: ReviewRecord;
+  readonly remainingFindings?: readonly ReviewFinding[];
   readonly checkpoint?: CheckpointRecord;
   readonly handover: HandoverWrites;
 }
@@ -176,7 +208,26 @@ export interface ReadyResult {
   readonly next: "independent-review";
 }
 
-export type RunTicketResult = RefusedResult | BlockedResult | ReadyResult;
+export interface ApprovedResult {
+  readonly outcome: "approved";
+  readonly ticketId: TicketId;
+  readonly displayId: string;
+  readonly issue: number;
+  readonly branch: string;
+  readonly base: BaseRef;
+  readonly head: string;
+  readonly resumed: boolean;
+  readonly resumedFromCheckpoint: boolean;
+  readonly newCommits: number;
+  readonly fixCyclesRun: number;
+  readonly check: CheckOutcome;
+  readonly review: ReviewRecord;
+  readonly approval: ApprovedReviewEvidence;
+  readonly checkpoint?: CheckpointRecord;
+  readonly next: "pr-copy";
+}
+
+export type RunTicketResult = RefusedResult | BlockedResult | ReadyResult | ApprovedResult;
 
 export type TicketSelection =
   | { readonly ok: true; readonly ticket: TrackedTicket; readonly base: BaseRef }
@@ -220,6 +271,7 @@ const parseNumericIssueId = (ticketId: TicketId): number | null => {
 const branchBlockToBlockCode = (code: BranchBlockCode): BlockCode => code;
 
 const WRITE_TRIES = 2;
+const BUDGET_ERROR_RE = /error_max_turns|error_max_budget|max[ _-]turns|budget/i;
 
 const safeNotify = async (notifier: Notifier, event: Parameters<Notifier["notify"]>[0]): Promise<void> => {
   try {
@@ -255,8 +307,49 @@ const loadParentSpec = async (
   };
 };
 
+const resolveIsolatedRoleEnv = (
+  assignment: ResolvedRoleAssignment,
+  hostEnv: Readonly<Record<string, string | undefined>>,
+  config: ResolvedRunnerConfig,
+): { readonly ok: true; readonly env: Readonly<Record<string, string>> } | { readonly ok: false; readonly reasons: readonly string[] } => {
+  const creds = credentialPlan(assignment.harness, hostEnv, {
+    registry: config.registry,
+    credentialMode: assignment.credentialMode,
+  });
+  if (!creds.ok) {
+    return { ok: false, reasons: [creds.reason] };
+  }
+  const problems = checkContainerEnv(assignment.harness, creds.env, {
+    registry: config.registry,
+    credentialMode: assignment.credentialMode,
+  });
+  if (problems.length > 0) {
+    return { ok: false, reasons: problems };
+  }
+  return { ok: true, env: creds.env };
+};
+
+const checkDistinctReviewerInvariant = (
+  config: ResolvedRunnerConfig,
+  implementAssignment: ResolvedRoleAssignment,
+  fixAssignment: ResolvedRoleAssignment,
+  reviewAssignment: ResolvedRoleAssignment,
+): string | null => {
+  if (!config.requireDistinctReviewer) return null;
+  const reviewModel = canonicalUnderlyingModel(reviewAssignment.modelId, reviewAssignment.underlyingModel);
+  const implementModel = canonicalUnderlyingModel(implementAssignment.modelId, implementAssignment.underlyingModel);
+  const fixModel = canonicalUnderlyingModel(fixAssignment.modelId, fixAssignment.underlyingModel);
+  if (reviewModel === implementModel) {
+    return `independent reviewer underlying model "${reviewModel}" must differ from implementer model "${implementModel}" while requireDistinctReviewer is enabled`;
+  }
+  if (reviewModel === fixModel) {
+    return `independent reviewer underlying model "${reviewModel}" must differ from fixer model "${fixModel}" while requireDistinctReviewer is enabled`;
+  }
+  return null;
+};
+
 /**
- * Executes the single-ticket `preflight -> claim -> implement -> verify`
+ * Executes the single-ticket `preflight -> claim -> implement -> verify -> review <-> fix`
  * delivery engine through injected ports.
  */
 export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> => {
@@ -316,6 +409,19 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   );
   if (!initialParentCheck.ok) {
     return refuse("ticket", [initialParentCheck.reason]);
+  }
+
+  // Runtime defense-in-depth: verify distinct reviewer invariant before making any model call.
+  if (deps.stopAfterVerify !== true) {
+    const configDistinctError = checkDistinctReviewerInvariant(
+      deps.config,
+      deps.config.roles.implement,
+      deps.config.roles.fix,
+      deps.config.roles.review,
+    );
+    if (configDistinctError !== null) {
+      return refuse("preflight", [configDistinctError]);
+    }
   }
 
   // 2. Model preflight (always runs with verified model checks enforced by config/mode).
@@ -387,37 +493,55 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   }
 
   const implementAssignment = report.roles.find((role) => role.role === "implement")?.assignment;
+  const reviewAssignment = report.roles.find((role) => role.role === "review")?.assignment;
+  const fixAssignment = report.roles.find((role) => role.role === "fix")?.assignment;
   if (implementAssignment === undefined) {
     return refuse("preflight", ["the preflight resolved no model assignment for implementation"], report);
   }
-
-  const credentials = credentialPlan(implementAssignment.harness, deps.preflight.hostEnv, {
-    registry: deps.config.registry,
-    credentialMode: implementAssignment.credentialMode,
-  });
-  if (!credentials.ok) {
-    return refuse("preflight", [credentials.reason], report);
+  if (deps.stopAfterVerify !== true && (reviewAssignment === undefined || fixAssignment === undefined)) {
+    return refuse("preflight", ["the preflight must resolve review and fix role assignments"], report);
   }
-  const containerEnvProblems = checkContainerEnv(implementAssignment.harness, credentials.env, {
-    registry: deps.config.registry,
-    credentialMode: implementAssignment.credentialMode,
-  });
-  if (containerEnvProblems.length > 0) {
-    return refuse("preflight", containerEnvProblems, report);
+  if (deps.stopAfterVerify !== true && reviewAssignment !== undefined && fixAssignment !== undefined) {
+    const distinctError = checkDistinctReviewerInvariant(
+      deps.config,
+      implementAssignment,
+      fixAssignment,
+      reviewAssignment,
+    );
+    if (distinctError !== null) {
+      return refuse("preflight", [distinctError], report);
+    }
+  }
+
+  const implementCredentials = resolveIsolatedRoleEnv(implementAssignment, deps.preflight.hostEnv, deps.config);
+  if (!implementCredentials.ok) {
+    return refuse("preflight", implementCredentials.reasons, report);
+  }
+
+  let reviewCredentials: Readonly<Record<string, string>> = {};
+  let fixCredentials: Readonly<Record<string, string>> = {};
+  if (deps.stopAfterVerify !== true && reviewAssignment !== undefined && fixAssignment !== undefined) {
+    const revCreds = resolveIsolatedRoleEnv(reviewAssignment, deps.preflight.hostEnv, deps.config);
+    if (!revCreds.ok) return refuse("preflight", revCreds.reasons, report);
+    const fCreds = resolveIsolatedRoleEnv(fixAssignment, deps.preflight.hostEnv, deps.config);
+    if (!fCreds.ok) return refuse("preflight", fCreds.reasons, report);
+    reviewCredentials = revCreds.env;
+    fixCredentials = fCreds.env;
   }
 
   const branch = factoryBranch(issueNumber, policy.branchPrefix);
   const comments = await deps.tracker.readComments(deps.ticketId);
+  const promptTicket = {
+    id: selected.ticket.id,
+    displayId: selected.ticket.displayId,
+    title: selected.ticket.title,
+    body: selected.ticket.body,
+    comments,
+    parent: loadedParent.parent,
+  };
   const builtPrompt = buildImplementPrompt({
     ...(deps.prompt.template === undefined ? {} : { template: deps.prompt.template }),
-    ticket: {
-      id: selected.ticket.id,
-      displayId: selected.ticket.displayId,
-      title: selected.ticket.title,
-      body: selected.ticket.body,
-      comments,
-      parent: loadedParent.parent,
-    },
+    ticket: promptTicket,
     skills: deps.prompt.skills,
     branch,
     baseBranch: selected.base.branch,
@@ -457,6 +581,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       readonly newCommits?: number;
       readonly recoveryRef?: string;
       readonly blockReasons?: readonly BlockReason[];
+      readonly reviewState?: ReviewCheckpointState;
     },
   ): Promise<CheckpointRecord> => {
     const record: CheckpointRecord = {
@@ -477,6 +602,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       ...(fields.newCommits === undefined ? {} : { newCommits: fields.newCommits }),
       ...(fields.recoveryRef === undefined ? {} : { recoveryRef: fields.recoveryRef }),
       ...(fields.blockReasons === undefined ? {} : { blockReasons: fields.blockReasons }),
+      ...(fields.reviewState === undefined ? {} : { reviewState: fields.reviewState }),
     };
     checkpointToSave = record;
     if (deps.checkpoints !== undefined) {
@@ -622,8 +748,81 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       timestamp: clock.nowIso(),
     });
 
-    // Verified checkpoint matching exact base, policy, and remote head: skip both implement and verify!
-    if (resumeDecision.skipVerify && resumeDecision.skipImplement && resumeDecision.checkpoint.headSha !== null) {
+    // If checkpoint already holds a validated approval matching exact base, head, and policy, return it directly.
+    if (
+      deps.stopAfterVerify !== true &&
+      resumeDecision.checkpoint.stage === "reviewed" &&
+      resumeDecision.skipVerify &&
+      resumeDecision.checkpoint.headSha !== null &&
+      resumeDecision.checkpoint.reviewState?.approvedEvidence !== undefined
+    ) {
+      const approval = resumeDecision.checkpoint.reviewState.approvedEvidence;
+      const approvalCheck = validateReviewApproval(approval, {
+        baseBranch: plan.base.branch,
+        baseSha: plan.base.sha,
+        headSha: resumeDecision.checkpoint.headSha,
+        policyDigest,
+      });
+      if (approvalCheck.valid) {
+        const reviewState = resumeDecision.checkpoint.reviewState;
+        const review: ReviewRecord = {
+          status: "approved",
+          fixCyclesRun: reviewState.fixCyclesRun,
+          maxFixCycles: deps.config.maxFixCycles,
+          maxReviewParseRetries: deps.config.maxReviewParseRetries,
+          rounds: reviewState.rounds,
+          remainingFindings: [],
+        };
+        const updated = await saveCheckpoint("reviewed", {
+          base: plan.base,
+          headSha: resumeDecision.checkpoint.headSha,
+          round: reviewState.reviewRound,
+          checkStatus: "passed",
+          newCommits: resumeDecision.checkpoint.newCommits ?? 0,
+          reviewState,
+        });
+        await safeNotify(notifier, {
+          type: "approved",
+          repositoryId: deps.repositoryId,
+          ticketId: deps.ticketId,
+          branch,
+          baseBranch: plan.base.branch,
+          baseSha: plan.base.sha,
+          headSha: resumeDecision.checkpoint.headSha,
+          fixCyclesRun: reviewState.fixCyclesRun,
+          reviewerHarness: approval.reviewerHarness,
+          reviewerModelId: approval.reviewerModelId,
+          runId,
+          timestamp: clock.nowIso(),
+        });
+        return {
+          outcome: "approved",
+          ticketId: deps.ticketId,
+          displayId,
+          issue: issueNumber,
+          branch,
+          base: plan.base,
+          head: resumeDecision.checkpoint.headSha,
+          resumed: plan.kind === "resume",
+          resumedFromCheckpoint: true,
+          newCommits: resumeDecision.checkpoint.newCommits ?? 0,
+          fixCyclesRun: reviewState.fixCyclesRun,
+          check: { status: "passed" },
+          review,
+          approval,
+          checkpoint: updated,
+          next: "pr-copy",
+        };
+      }
+    }
+
+    // Verified checkpoint matching exact base, policy, and remote head when stopping after verify: skip both implement and verify!
+    if (
+      deps.stopAfterVerify === true &&
+      resumeDecision.skipVerify &&
+      resumeDecision.skipImplement &&
+      resumeDecision.checkpoint.headSha !== null
+    ) {
       const updated = await saveCheckpoint("verified", {
         base: plan.base,
         headSha: resumeDecision.checkpoint.headSha,
@@ -661,13 +860,45 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   const defaultBranchName = snapshot.defaultBranch.status === "loaded" ? snapshot.defaultBranch.value.name : "main";
   let session: WorkSession | undefined;
 
+  const preserveRecoveryBranchIfRejected = async (
+    published: PublishResult,
+    headSha: string,
+    quarantineRef: string | undefined,
+  ): Promise<string | undefined> => {
+    let recoveryRef: string | undefined =
+      published.status === "rejected" ? (published.quarantineRef ?? quarantineRef) : quarantineRef;
+    if (published.status === "rejected" && deps.gitHost !== undefined) {
+      const recoveryBranch = buildRecoveryBranchName(branch, published.code, runId);
+      const saved = await deps.gitHost
+        .saveRecoveryBranch({
+          sourceBranch: branch,
+          recoveryBranch,
+          commitSha: headSha,
+          defaultBranch: defaultBranchName,
+        })
+        .catch(() => ({ ok: false as const, detail: "recovery branch save failed" }));
+      if (saved.ok) {
+        recoveryRef = saved.recoveryRef;
+      }
+    }
+    return recoveryRef;
+  };
+
   try {
     // 7. Claim ticket & persist claimed checkpoint.
-    await deps.writer.target.setStage(deps.ticketId, "implementing");
-    await saveCheckpoint("claimed", {
-      base: plan.base,
-      headSha: plan.kind === "resume" ? plan.tip : null,
-    });
+    const resumingIntoReviewOrFix =
+      resumeDecision.status === "resume" &&
+      resumeDecision.skipImplement &&
+      resumeDecision.skipVerify &&
+      resumeDecision.checkpoint.headSha !== null;
+
+    if (!resumingIntoReviewOrFix) {
+      await deps.writer.target.setStage(deps.ticketId, "implementing");
+      await saveCheckpoint("claimed", {
+        base: plan.base,
+        headSha: plan.kind === "resume" ? plan.tip : null,
+      });
+    }
     await safeNotify(notifier, {
       type: "run-started",
       repositoryId: deps.repositoryId,
@@ -678,167 +909,684 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       timestamp: clock.nowIso(),
     });
 
-    // 8. Open workspace & run implementer (or skip implementer if resuming from exact implemented checkpoint).
+    // 8. Open workspace & run implementer + verify (unless skipped by verified/reviewed/fixed checkpoint).
     session = await deps.workspace.open(plan);
-    let agent: AgentReport;
-    let state;
 
-    const canResumeImplemented =
-      resumeDecision.status === "resume" &&
-      resumeDecision.skipImplement &&
-      resumeDecision.checkpoint.headSha !== null;
+    let currentHead: string;
+    let totalNewCommits: number;
+    let lastCheck: CheckOutcome = { status: "passed" };
+    let verifiedCheckpoint: CheckpointRecord;
 
-    if (canResumeImplemented) {
+    if (resumingIntoReviewOrFix) {
       const preState = await session.state();
-      if (
-        preState.head === resumeDecision.checkpoint.headSha &&
-        preState.uncommitted.length === 0 &&
-        preState.branchStatus === "ok"
-      ) {
-        agent = { kind: "answer", completed: true, blocked: null };
-        state = preState;
+      currentHead = preState.head;
+      totalNewCommits = resumeDecision.checkpoint.newCommits ?? preState.newCommits;
+      verifiedCheckpoint = resumeDecision.checkpoint;
+    } else {
+      let agent: AgentReport;
+      let state;
+
+      const canResumeImplemented =
+        resumeDecision.status === "resume" &&
+        resumeDecision.skipImplement &&
+        resumeDecision.checkpoint.headSha !== null;
+
+      if (canResumeImplemented) {
+        const preState = await session.state();
+        if (
+          preState.head === resumeDecision.checkpoint.headSha &&
+          preState.uncommitted.length === 0 &&
+          preState.branchStatus === "ok"
+        ) {
+          agent = { kind: "answer", completed: true, blocked: null };
+          state = preState;
+        } else {
+          resumedFromCheckpoint = false;
+          const run = await session.runAgent({
+            prompt: builtPrompt.prompt,
+            assignment: implementAssignment,
+            env: implementCredentials.env,
+            limits: deps.agentLimits ?? implementAssignment.limits,
+            mode: "implement",
+          });
+          agent = readAgentReport(implementAssignment.harness, run);
+          state = await session.state();
+        }
       } else {
-        resumedFromCheckpoint = false;
         const run = await session.runAgent({
           prompt: builtPrompt.prompt,
           assignment: implementAssignment,
-          env: credentials.env,
+          env: implementCredentials.env,
           limits: deps.agentLimits ?? implementAssignment.limits,
           mode: "implement",
         });
         agent = readAgentReport(implementAssignment.harness, run);
         state = await session.state();
       }
-    } else {
-      const run = await session.runAgent({
-        prompt: builtPrompt.prompt,
-        assignment: implementAssignment,
-        env: credentials.env,
-        limits: deps.agentLimits ?? implementAssignment.limits,
-        mode: "implement",
-      });
-      agent = readAgentReport(implementAssignment.harness, run);
-      state = await session.state();
-    }
 
-    // Persist implemented checkpoint before verification so a crash during check does not lose work.
-    if (agent.kind === "answer" && agent.completed && agent.blocked === null && state.branchStatus === "ok") {
-      await saveCheckpoint("implemented", {
-        base: plan.base,
-        headSha: state.head,
-        newCommits: state.newCommits,
-        ...(state.quarantineRef === undefined ? {} : { recoveryRef: state.quarantineRef }),
-      });
-    }
-
-    // 9. Run verification checks on a clean git-less copy (inside secret-free container when configured).
-    let check: CheckOutcome;
-    if (state.uncommitted.length > 0) {
-      check = {
-        status: "not-run",
-        reason: "the agent left uncommitted changes, so the branch is not its finished work and was not checked",
-      };
-    } else if (state.branchStatus !== "ok") {
-      check = {
-        status: "not-run",
-        reason: `the agent left the branch in state "${state.branchStatus}", so the branch was not checked`,
-      };
-    } else {
-      check = await session.runCheck();
-    }
-
-    const verdict = classifyImplementation({ agent, branch: state, check });
-
-    // 10. Publish non-force (preserving partial commits on the issue branch or safe recovery ref).
-    const published = await session.publish();
-    const reasons: BlockReason[] = [...(verdict.outcome === "blocked" ? verdict.reasons : [])];
-    if (published.status === "rejected" && !reasons.some((existing) => existing.code === published.code)) {
-      reasons.push({ code: published.code, detail: published.detail });
-    }
-
-    let recoveryRef: string | undefined =
-      published.status === "rejected" ? (published.quarantineRef ?? state.quarantineRef) : state.quarantineRef;
-
-    if (reasons.length > 0) {
-      // On rejected push, preserve commits under a unique non-force remote recovery branch when GitHost is wired.
-      if (published.status === "rejected" && deps.gitHost !== undefined) {
-        const recoveryBranch = buildRecoveryBranchName(branch, published.code, runId);
-        const saved = await deps.gitHost
-          .saveRecoveryBranch({
-            sourceBranch: branch,
-            recoveryBranch,
-            commitSha: state.head,
-            defaultBranch: defaultBranchName,
-          })
-          .catch(() => ({ ok: false as const, detail: "recovery branch save failed" }));
-        if (saved.ok) {
-          recoveryRef = saved.recoveryRef;
-        }
+      // Persist implemented checkpoint before verification so a crash during check does not lose work.
+      if (agent.kind === "answer" && agent.completed && agent.blocked === null && state.branchStatus === "ok") {
+        await saveCheckpoint("implemented", {
+          base: plan.base,
+          headSha: state.head,
+          newCommits: state.newCommits,
+          ...(state.quarantineRef === undefined ? {} : { recoveryRef: state.quarantineRef }),
+        });
       }
 
-      const blockedCheckpoint = await saveCheckpoint("blocked", {
+      // 9. Run verification checks on a clean git-less copy (inside secret-free container when configured).
+      let check: CheckOutcome;
+      if (state.uncommitted.length > 0) {
+        check = {
+          status: "not-run",
+          reason: "the agent left uncommitted changes, so the branch is not its finished work and was not checked",
+        };
+      } else if (state.branchStatus !== "ok") {
+        check = {
+          status: "not-run",
+          reason: `the agent left the branch in state "${state.branchStatus}", so the branch was not checked`,
+        };
+      } else {
+        check = await session.runCheck();
+      }
+
+      const verdict = classifyImplementation({ agent, branch: state, check });
+
+      // 10. Publish non-force (preserving partial commits on the issue branch or safe recovery ref).
+      const published = await session.publish();
+      const reasons: BlockReason[] = [...(verdict.outcome === "blocked" ? verdict.reasons : [])];
+      if (published.status === "rejected" && !reasons.some((existing) => existing.code === published.code)) {
+        reasons.push({ code: published.code, detail: published.detail });
+      }
+
+      const recoveryRef = await preserveRecoveryBranchIfRejected(published, state.head, state.quarantineRef);
+
+      if (reasons.length > 0) {
+        const blockedCheckpoint = await saveCheckpoint("blocked", {
+          base: plan.base,
+          headSha: state.head,
+          checkStatus: check.status,
+          newCommits: state.newCommits,
+          ...(recoveryRef === undefined ? {} : { recoveryRef }),
+          blockReasons: reasons,
+        });
+
+        return await block({
+          base: plan.base,
+          head: state.head,
+          published: published.status,
+          resumed,
+          newCommits: state.newCommits,
+          check,
+          reasons,
+          ...(recoveryRef === undefined ? {} : { recoveryRef }),
+          checkpoint: blockedCheckpoint,
+        });
+      }
+
+      currentHead = state.head;
+      totalNewCommits = state.newCommits;
+      lastCheck = check;
+
+      verifiedCheckpoint = await saveCheckpoint("verified", {
         base: plan.base,
-        headSha: state.head,
-        checkStatus: check.status,
-        newCommits: state.newCommits,
-        ...(recoveryRef === undefined ? {} : { recoveryRef }),
-        blockReasons: reasons,
+        headSha: currentHead,
+        checkStatus: "passed",
+        newCommits: totalNewCommits,
       });
 
-      return await block({
-        base: plan.base,
-        head: state.head,
-        published: published.status,
-        resumed,
-        newCommits: state.newCommits,
-        check,
-        reasons,
-        ...(recoveryRef === undefined ? {} : { recoveryRef }),
-        checkpoint: blockedCheckpoint,
+      await safeNotify(notifier, {
+        type: "ready-for-review",
+        repositoryId: deps.repositoryId,
+        ticketId: deps.ticketId,
+        branch,
+        headSha: currentHead,
+        runId,
+        timestamp: clock.nowIso(),
       });
     }
 
-    const verifiedCheckpoint = await saveCheckpoint("verified", {
-      base: plan.base,
-      headSha: state.head,
-      checkStatus: "passed",
-      newCommits: state.newCommits,
+    if (deps.stopAfterVerify === true) {
+      return {
+        outcome: "ready-for-review",
+        ticketId: deps.ticketId,
+        displayId,
+        issue: issueNumber,
+        branch,
+        base: plan.base,
+        head: currentHead,
+        resumed,
+        resumedFromCheckpoint,
+        newCommits: totalNewCommits,
+        checkpoint: verifiedCheckpoint,
+        next: "independent-review",
+      };
+    }
+
+    // 11. Independent Review & Bounded Fix Loop.
+    if (reviewAssignment === undefined || fixAssignment === undefined) {
+      throw new Error("missing review or fix assignment after preflight");
+    }
+
+    const maxFixCycles = deps.config.maxFixCycles;
+    const maxReviewParseRetries = deps.config.maxReviewParseRetries;
+    const reviewStructuredMode = deps.config.registry.harnesses[reviewAssignment.harness].structuredOutput;
+    const reviewOutputSchema =
+      reviewStructuredMode === "native-json-schema" ? REVIEW_VERDICT_JSON_SCHEMA : undefined;
+
+    // Restore review state when resuming from a reviewed/fixed checkpoint.
+    const restoredReviewState =
+      resumeDecision.status === "resume" ? resumeDecision.checkpoint.reviewState : undefined;
+
+    let fixCyclesRun = restoredReviewState?.fixCyclesRun ?? 0;
+    let outstandingFindings: readonly ReviewFinding[] = restoredReviewState?.outstandingFindings ?? [];
+    const allFindingIds = new Set<string>(restoredReviewState?.allFindingIds ?? []);
+    const rounds: ReviewRoundRecord[] = [...(restoredReviewState?.rounds ?? [])];
+    let lastFixResponse: string | undefined = restoredReviewState?.lastFixResponse;
+    let pendingFixFromCheckpoint =
+      resumeDecision.status === "resume" &&
+      resumeDecision.checkpoint.stage === "reviewed" &&
+      outstandingFindings.length > 0;
+
+    const currentReviewState = (approvedEvidence?: ApprovedReviewEvidence): ReviewCheckpointState => ({
+      reviewRound: rounds.length,
+      fixCyclesRun,
+      outstandingFindings,
+      allFindingIds: [...allFindingIds],
+      rounds,
+      ...(lastFixResponse === undefined ? {} : { lastFixResponse }),
+      ...(approvedEvidence === undefined ? {} : { approvedEvidence }),
     });
 
-    await safeNotify(notifier, {
-      type: "ready-for-review",
-      repositoryId: deps.repositoryId,
-      ticketId: deps.ticketId,
-      branch,
-      headSha: state.head,
-      runId,
-      timestamp: clock.nowIso(),
+    const buildBlockedReviewRecord = (): ReviewRecord => ({
+      status: "blocked",
+      fixCyclesRun,
+      maxFixCycles,
+      maxReviewParseRetries,
+      rounds,
+      remainingFindings: outstandingFindings,
     });
 
-    return {
-      outcome: "ready-for-review",
-      ticketId: deps.ticketId,
-      displayId,
-      issue: issueNumber,
-      branch,
-      base: plan.base,
-      head: state.head,
-      resumed,
-      resumedFromCheckpoint,
-      newCommits: state.newCommits,
-      checkpoint: verifiedCheckpoint,
-      next: "independent-review",
+    const parkReviewBlock = async (
+      reasons: readonly BlockReason[],
+      published: PublishResult["status"] | "not-attempted" = "up-to-date",
+      recoveryRef?: string,
+    ): Promise<BlockedResult> => {
+      const reviewRecord = buildBlockedReviewRecord();
+      const blockedCheckpoint = await saveCheckpoint("blocked", {
+        base: plan.base,
+        headSha: currentHead,
+        round: rounds.length,
+        checkStatus: lastCheck.status,
+        newCommits: totalNewCommits,
+        ...(recoveryRef === undefined ? {} : { recoveryRef }),
+        blockReasons: reasons,
+        reviewState: currentReviewState(),
+      });
+      return block({
+        base: plan.base,
+        head: currentHead,
+        published,
+        resumed,
+        newCommits: totalNewCommits,
+        check: lastCheck,
+        reasons,
+        ...(recoveryRef === undefined ? {} : { recoveryRef }),
+        review: reviewRecord,
+        remainingFindings: outstandingFindings,
+        checkpoint: blockedCheckpoint,
+      });
     };
+
+    const checkForBaseDrift = async (context: string): Promise<BlockReason | null> => {
+      const liveBaseTip = await session?.checkBaseTip();
+      if (liveBaseTip !== null && liveBaseTip !== undefined && liveBaseTip !== plan.base.sha) {
+        return {
+          code: "base-drift",
+          detail: `base branch "${plan.base.branch}" moved from ${shortSha(plan.base.sha)} to ${shortSha(liveBaseTip)} ${context}; prior review cannot be approved`,
+        };
+      }
+      return null;
+    };
+
+    // Main bounded loop: round 1..maxFixCycles+1 (ensuring final fix cycle is ALWAYS verified and re-reviewed, never allowing maxFixCycles+1 fixes).
+    const maxLoopIterations = maxFixCycles + 2;
+    for (let iteration = 0; iteration < maxLoopIterations; iteration += 1) {
+      if (!pendingFixFromCheckpoint) {
+        const preReviewDrift = await checkForBaseDrift("before independent review");
+        if (preReviewDrift !== null) {
+          return await parkReviewBlock([preReviewDrift]);
+        }
+
+        const round = fixCyclesRun + 1;
+        const stage = round === 1 ? "review" : `re-review-${String(round - 1)}`;
+        await deps.writer.target.setStage(deps.ticketId, "reviewing");
+
+        const diff = await session.diffAgainstBase();
+        const builtReview = buildReviewPrompt({
+          round,
+          ticket: promptTicket,
+          branch,
+          diff,
+          checkCommand: deps.prompt.checkCommand,
+          check: lastCheck,
+          ...(deps.prompt.repoInstructions === undefined ? {} : { repoInstructions: deps.prompt.repoInstructions }),
+          structuredOutputMode: reviewStructuredMode,
+          priorFindings: outstandingFindings,
+          ...(lastFixResponse === undefined ? {} : { fixResponse: lastFixResponse }),
+        });
+        if (!builtReview.ok) {
+          return await parkReviewBlock([{ code: "review-error", detail: builtReview.reason }]);
+        }
+
+        // Independent malformed-output retry loop (does NOT consume fix budget or overwrite prior findings).
+        let reconciled: ReconciledReviewVerdict | undefined;
+        let parseAttempts = 0;
+        let lastParseError = "reviewer produced malformed output";
+
+        for (let parseAttempt = 0; parseAttempt <= maxReviewParseRetries; parseAttempt += 1) {
+          parseAttempts = parseAttempt + 1;
+          const reviewOutcome = await session.runReview({
+            prompt: builtReview.prompt,
+            assignment: reviewAssignment,
+            env: reviewCredentials,
+            limits: deps.reviewLimits ?? reviewAssignment.limits,
+            mode: "review",
+            ...(reviewOutputSchema === undefined ? {} : { outputSchema: reviewOutputSchema }),
+            structuredOutputMode: reviewStructuredMode,
+          });
+
+          // Fail-closed branch/working-tree mutation check (never retry a rogue mutating reviewer).
+          if (reviewOutcome.mutated) {
+            rounds.push({
+              round,
+              stage,
+              baseSha: plan.base.sha,
+              headSha: currentHead,
+              reviewerHarness: reviewAssignment.harness,
+              reviewerModelId: reviewAssignment.modelId,
+              parseAttempts,
+              verdict: null,
+              accountingIssues: [],
+              outstandingCount: outstandingFindings.length,
+            });
+            return await parkReviewBlock([
+              {
+                code: "reviewer-mutated-branch",
+                detail:
+                  reviewOutcome.mutationDetail ??
+                  `independent reviewer attempted to mutate read-only checkout (${reviewOutcome.mutatedFiles.join(", ")})`,
+              },
+            ]);
+          }
+
+          const rawRun = reviewOutcome.run;
+          if (rawRun.sandboxFailed === true) {
+            return await parkReviewBlock([
+              { code: "sandbox-failure", detail: rawRun.error ?? "review sandbox failed" },
+            ]);
+          }
+          if (rawRun.timedOut) {
+            return await parkReviewBlock([
+              { code: "budget-exhausted", detail: `independent reviewer timed out on ${stage}` },
+            ]);
+          }
+
+          const final = finalResult(reviewAssignment.harness, rawRun.lines);
+          if (final?.kind === "error") {
+            const code: BlockCode = BUDGET_ERROR_RE.test(final.text) ? "budget-exhausted" : "review-error";
+            return await parkReviewBlock([{ code, detail: `independent reviewer error on ${stage}: ${final.text}` }]);
+          }
+          if (final === undefined) {
+            lastParseError = rawRun.error ?? `no ${reviewAssignment.harness} result could be read on ${stage}`;
+            continue;
+          }
+
+          const parsed = parseReviewVerdict({
+            structuredOutput: final.structuredOutput,
+            text: final.text,
+          });
+          if (!parsed.ok) {
+            lastParseError = parsed.reason;
+            continue;
+          }
+
+          reconciled = reconcileReviewVerdict({
+            parsed: parsed.verdict,
+            priorOutstanding: outstandingFindings,
+            knownFindingIds: allFindingIds,
+          });
+          break;
+        }
+
+        if (reconciled === undefined) {
+          // Malformed retries exhausted: record null verdict while PRESERVING prior outstandingFindings!
+          rounds.push({
+            round,
+            stage,
+            baseSha: plan.base.sha,
+            headSha: currentHead,
+            reviewerHarness: reviewAssignment.harness,
+            reviewerModelId: reviewAssignment.modelId,
+            parseAttempts,
+            verdict: null,
+            accountingIssues: [],
+            outstandingCount: outstandingFindings.length,
+          });
+          return await parkReviewBlock([
+            {
+              code: "review-malformed",
+              detail: `independent reviewer produced malformed output across ${String(parseAttempts)} attempt(s) on ${stage}: ${lastParseError}`,
+            },
+          ]);
+        }
+
+        outstandingFindings = reconciled.outstandingFindings;
+        for (const f of reconciled.findings) {
+          allFindingIds.add(f.id);
+        }
+
+        rounds.push({
+          round,
+          stage,
+          baseSha: plan.base.sha,
+          headSha: currentHead,
+          reviewerHarness: reviewAssignment.harness,
+          reviewerModelId: reviewAssignment.modelId,
+          parseAttempts,
+          verdict: reconciled,
+          accountingIssues: reconciled.accountingIssues,
+          outstandingCount: outstandingFindings.length,
+        });
+
+        if (reconciled.approved) {
+          // Final base-drift guard before sealing approval!
+          const postReviewDrift = await checkForBaseDrift("during independent review");
+          if (postReviewDrift !== null) {
+            return await parkReviewBlock([postReviewDrift]);
+          }
+
+          const approval: ApprovedReviewEvidence = {
+            repositoryId: deps.repositoryId,
+            ticketId: deps.ticketId,
+            branch,
+            baseBranch: plan.base.branch,
+            baseSha: plan.base.sha,
+            headSha: currentHead,
+            policyDigest,
+            reviewerHarness: reviewAssignment.harness,
+            reviewerModelId: reviewAssignment.modelId,
+            reviewerUnderlyingModel: canonicalUnderlyingModel(
+              reviewAssignment.modelId,
+              reviewAssignment.underlyingModel,
+            ),
+            implementerHarness: implementAssignment.harness,
+            implementerModelId: implementAssignment.modelId,
+            implementerUnderlyingModel: canonicalUnderlyingModel(
+              implementAssignment.modelId,
+              implementAssignment.underlyingModel,
+            ),
+            distinctReviewerVerified:
+              canonicalUnderlyingModel(reviewAssignment.modelId, reviewAssignment.underlyingModel) !==
+                canonicalUnderlyingModel(implementAssignment.modelId, implementAssignment.underlyingModel) &&
+              canonicalUnderlyingModel(reviewAssignment.modelId, reviewAssignment.underlyingModel) !==
+                canonicalUnderlyingModel(fixAssignment.modelId, fixAssignment.underlyingModel),
+            approvedRound: round,
+            fixCyclesRun,
+            approvedAt: clock.nowIso(),
+          };
+
+          const validation = validateReviewApproval(approval, {
+            baseBranch: plan.base.branch,
+            baseSha: plan.base.sha,
+            headSha: currentHead,
+            policyDigest,
+          });
+          if (!validation.valid) {
+            return await parkReviewBlock([
+              {
+                code: validation.reasonCode === "base-drift" ? "base-drift" : "review-error",
+                detail: validation.detail,
+              },
+            ]);
+          }
+
+          const reviewRecord: ReviewRecord = {
+            status: "approved",
+            fixCyclesRun,
+            maxFixCycles,
+            maxReviewParseRetries,
+            rounds,
+            remainingFindings: [],
+          };
+
+          const approvedCheckpoint = await saveCheckpoint("reviewed", {
+            base: plan.base,
+            headSha: currentHead,
+            round,
+            checkStatus: "passed",
+            newCommits: totalNewCommits,
+            reviewState: currentReviewState(approval),
+          });
+
+          await safeNotify(notifier, {
+            type: "approved",
+            repositoryId: deps.repositoryId,
+            ticketId: deps.ticketId,
+            branch,
+            baseBranch: plan.base.branch,
+            baseSha: plan.base.sha,
+            headSha: currentHead,
+            fixCyclesRun,
+            reviewerHarness: reviewAssignment.harness,
+            reviewerModelId: reviewAssignment.modelId,
+            runId,
+            timestamp: clock.nowIso(),
+          });
+
+          return {
+            outcome: "approved",
+            ticketId: deps.ticketId,
+            displayId,
+            issue: issueNumber,
+            branch,
+            base: plan.base,
+            head: currentHead,
+            resumed,
+            resumedFromCheckpoint,
+            newCommits: totalNewCommits,
+            fixCyclesRun,
+            check: lastCheck,
+            review: reviewRecord,
+            approval,
+            checkpoint: approvedCheckpoint,
+            next: "pr-copy",
+          };
+        }
+
+        // Persist reviewed checkpoint before entering the fix cycle (crash-resilient!).
+        await saveCheckpoint("reviewed", {
+          base: plan.base,
+          headSha: currentHead,
+          round,
+          checkStatus: lastCheck.status,
+          newCommits: totalNewCommits,
+          reviewState: currentReviewState(),
+        });
+      }
+
+      pendingFixFromCheckpoint = false;
+
+      // Exhaustion check: after final fix cycle has been verified and re-reviewed, NEVER run another fix.
+      if (fixCyclesRun >= maxFixCycles) {
+        const remainingIds = outstandingFindings.map((f) => f.id).join(", ");
+        const latestIssues = rounds.at(-1)?.accountingIssues ?? [];
+        const accountingNote =
+          latestIssues.length > 0
+            ? ` (accounting violations: ${latestIssues.map((i) => `${i.code}:${i.findingId}`).join(", ")})`
+            : "";
+        return await parkReviewBlock([
+          {
+            code: "review-exhausted",
+            detail: `review did not approve after ${String(fixCyclesRun)} / ${String(maxFixCycles)} fix cycle(s); remaining findings: ${remainingIds || "(accounting violation)"}${accountingNote}`,
+          },
+        ]);
+      }
+
+      // Fail-closed when approval was blocked purely by a protocol/accounting violation (e.g. unknown-prior-id) with zero actionable findings.
+      if (outstandingFindings.length === 0) {
+        const issuesSummary = (rounds.at(-1)?.accountingIssues ?? [])
+          .map((i) => `${i.code} (${i.findingId}): ${i.detail}`)
+          .join("; ");
+        return await parkReviewBlock([
+          {
+            code: "review-error",
+            detail:
+              issuesSummary !== ""
+                ? `independent review blocked approval due to finding-accounting violation(s) with no actionable findings to fix: ${issuesSummary}`
+                : "independent reviewer requested changes without reporting any actionable findings",
+          },
+        ]);
+      }
+
+      // Run Fix Cycle `cycle = fixCyclesRun + 1`.
+      const cycle = fixCyclesRun + 1;
+      await deps.writer.target.setStage(deps.ticketId, "fixing");
+
+      const expectedFindingIds = outstandingFindings.map((f) => f.id);
+      const builtFix = buildFixPrompt({
+        cycle,
+        maxFixCycles,
+        ticket: promptTicket,
+        skills: deps.prompt.skills,
+        branch,
+        baseBranch: plan.base.branch,
+        checkCommand: deps.prompt.checkCommand,
+        findings: outstandingFindings,
+        ...(deps.prompt.repoInstructions === undefined ? {} : { repoInstructions: deps.prompt.repoInstructions }),
+      });
+      if (!builtFix.ok) {
+        return await parkReviewBlock([{ code: "review-error", detail: builtFix.reason }]);
+      }
+
+      const headShaBeforeFix = currentHead;
+      const fixRun = await session.runAgent({
+        prompt: builtFix.prompt,
+        assignment: fixAssignment,
+        env: fixCredentials,
+        limits: deps.fixLimits ?? fixAssignment.limits,
+        mode: "fix",
+      });
+
+      const fixAgent = readAgentReport(fixAssignment.harness, fixRun);
+      const fixResponseText = readAgentAnswerText(fixAssignment.harness, fixRun);
+      const fixState = await session.state();
+
+      // Persist pre-verify fixed checkpoint so a crash during verification preserves fix commits & review history.
+      if (fixAgent.kind === "answer" && fixAgent.completed && fixAgent.blocked === null && fixState.branchStatus === "ok") {
+        await saveCheckpoint("fixed", {
+          base: plan.base,
+          headSha: fixState.head,
+          round: cycle,
+          newCommits: fixState.newCommits,
+          ...(fixState.quarantineRef === undefined ? {} : { recoveryRef: fixState.quarantineRef }),
+          reviewState: {
+            ...currentReviewState(),
+            fixCyclesRun: cycle,
+            lastFixResponse: fixResponseText,
+          },
+        });
+      }
+
+      // ALWAYS re-run verification checks in the clean secret-free container after every fix!
+      let fixCheck: CheckOutcome;
+      if (fixState.uncommitted.length > 0) {
+        fixCheck = {
+          status: "not-run",
+          reason: `the fix agent left uncommitted changes in cycle ${String(cycle)}, so the branch was not checked`,
+        };
+      } else if (fixState.branchStatus !== "ok") {
+        fixCheck = {
+          status: "not-run",
+          reason: `the fix agent left the branch in state "${fixState.branchStatus}" in cycle ${String(cycle)}, so the branch was not checked`,
+        };
+      } else {
+        fixCheck = await session.runCheck();
+      }
+
+      const fixVerdict = classifyImplementation({ agent: fixAgent, branch: fixState, check: fixCheck });
+      const fixPublished = await session.publish();
+      const fixReasons: BlockReason[] = [...(fixVerdict.outcome === "blocked" ? fixVerdict.reasons : [])];
+      if (fixPublished.status === "rejected" && !fixReasons.some((existing) => existing.code === fixPublished.code)) {
+        fixReasons.push({ code: fixPublished.code, detail: fixPublished.detail });
+      }
+
+      const fixRecord: FixCycleRecord = {
+        cycle,
+        fixerHarness: fixAssignment.harness,
+        fixerModelId: fixAssignment.modelId,
+        addressedFindingIds: extractAddressedFindingIds(fixResponseText, expectedFindingIds),
+        fixResponse: fixResponseText,
+        headShaBefore: headShaBeforeFix,
+        headShaAfter: fixState.head,
+        newCommits: fixState.newCommits,
+        check: fixCheck,
+      };
+
+      const lastRound = rounds.at(-1);
+      if (lastRound !== undefined) {
+        rounds[rounds.length - 1] = { ...lastRound, fixCycle: fixRecord };
+      }
+
+      currentHead = fixState.head;
+      totalNewCommits = fixState.newCommits;
+      lastCheck = fixCheck;
+      lastFixResponse = fixResponseText;
+      fixCyclesRun = cycle;
+
+      if (fixReasons.length > 0) {
+        const recoveryRef = await preserveRecoveryBranchIfRejected(
+          fixPublished,
+          fixState.head,
+          fixState.quarantineRef,
+        );
+        return await parkReviewBlock(fixReasons, fixPublished.status, recoveryRef);
+      }
+
+      // Persist verified fixed checkpoint before looping into the re-review (including final re-review after maxFixCycles!).
+      await saveCheckpoint("fixed", {
+        base: plan.base,
+        headSha: currentHead,
+        round: cycle,
+        checkStatus: "passed",
+        newCommits: totalNewCommits,
+        reviewState: currentReviewState(),
+      });
+    }
+
+    return await parkReviewBlock([
+      {
+        code: "review-exhausted",
+        detail: `review loop reached maximum iterations after ${String(fixCyclesRun)} / ${String(maxFixCycles)} fix cycle(s)`,
+      },
+    ]);
   } catch (error) {
     const reasons: readonly BlockReason[] = [{ code: "orchestrator-error", detail: errorMessage(error) }];
     const head = checkpointToSave?.headSha ?? (plan.kind === "resume" ? plan.tip : null);
-    const preservedStage: CheckpointStage = checkpointToSave?.stage === "implemented" ? "implemented" : "blocked";
+    const preservedStage: CheckpointStage =
+      checkpointToSave?.stage === "implemented" ||
+      checkpointToSave?.stage === "reviewed" ||
+      checkpointToSave?.stage === "fixed"
+        ? checkpointToSave.stage
+        : "blocked";
     let savedOnCatch: CheckpointRecord | undefined = checkpointToSave;
     try {
       savedOnCatch = await saveCheckpoint(preservedStage, {
         base: plan.base,
         headSha: head,
+        ...(checkpointToSave?.round === undefined ? {} : { round: checkpointToSave.round }),
         ...(checkpointToSave?.newCommits === undefined ? {} : { newCommits: checkpointToSave.newCommits }),
+        ...(checkpointToSave?.reviewState === undefined ? {} : { reviewState: checkpointToSave.reviewState }),
         blockReasons: reasons,
       });
     } catch {
@@ -852,6 +1600,9 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       newCommits: checkpointToSave?.newCommits ?? 0,
       check: null,
       reasons,
+      ...(checkpointToSave?.reviewState === undefined
+        ? {}
+        : { remainingFindings: checkpointToSave.reviewState.outstandingFindings }),
       ...(savedOnCatch === undefined ? {} : { checkpoint: savedOnCatch }),
     });
   } finally {

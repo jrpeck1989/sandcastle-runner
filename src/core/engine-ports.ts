@@ -6,6 +6,7 @@
  */
 import type { CheckpointInvalidationCode, CheckpointStage } from "./checkpoint.ts";
 import type { TicketId } from "./dependency-graph.ts";
+import type { HarnessId } from "./harness-registry.ts";
 import type { BlockReason } from "./implement-outcome.ts";
 
 export interface Clock {
@@ -65,6 +66,20 @@ export type NotificationEvent =
       readonly ticketId: TicketId;
       readonly branch: string;
       readonly headSha: string;
+      readonly runId: string;
+      readonly timestamp: string;
+    }
+  | {
+      readonly type: "approved";
+      readonly repositoryId: string;
+      readonly ticketId: TicketId;
+      readonly branch: string;
+      readonly baseBranch: string;
+      readonly baseSha: string;
+      readonly headSha: string;
+      readonly fixCyclesRun: number;
+      readonly reviewerHarness: HarnessId;
+      readonly reviewerModelId: string;
       readonly runId: string;
       readonly timestamp: string;
     }

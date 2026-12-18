@@ -14,6 +14,11 @@ import type { TicketId } from "./dependency-graph.ts";
 import type { BlockReason } from "./implement-outcome.ts";
 import { sha256Hex } from "./pinned-skills.ts";
 import { describeValue, isNonNegativeInteger, isPositiveInteger, isRecord, shortSha } from "./primitives.ts";
+import type {
+  ApprovedReviewEvidence,
+  ReviewFinding,
+  ReviewRoundRecord,
+} from "./review-verdict.ts";
 
 export const CHECKPOINT_SCHEMA_VERSION = 1 as const;
 
@@ -29,6 +34,16 @@ export const CHECKPOINT_STAGES = [
   "blocked",
 ] as const;
 export type CheckpointStage = (typeof CHECKPOINT_STAGES)[number];
+
+export interface ReviewCheckpointState {
+  readonly reviewRound: number;
+  readonly fixCyclesRun: number;
+  readonly outstandingFindings: readonly ReviewFinding[];
+  readonly allFindingIds: readonly string[];
+  readonly rounds: readonly ReviewRoundRecord[];
+  readonly lastFixResponse?: string;
+  readonly approvedEvidence?: ApprovedReviewEvidence;
+}
 
 export interface CheckpointRecord {
   readonly schemaVersion: typeof CHECKPOINT_SCHEMA_VERSION;
@@ -52,6 +67,7 @@ export interface CheckpointRecord {
   readonly newCommits?: number;
   readonly recoveryRef?: string;
   readonly blockReasons?: readonly BlockReason[];
+  readonly reviewState?: ReviewCheckpointState;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -178,6 +194,36 @@ export const parseCheckpointRecord = (raw: unknown): CheckpointParseResult => {
     }
   }
 
+  let reviewState: ReviewCheckpointState | undefined;
+  if (raw.reviewState !== undefined) {
+    if (!isRecord(raw.reviewState)) {
+      return { ok: false, reason: "checkpoint reviewState must be an object when present" };
+    }
+    if (!isNonNegativeInteger(raw.reviewState.reviewRound) || !isNonNegativeInteger(raw.reviewState.fixCyclesRun)) {
+      return { ok: false, reason: "checkpoint reviewState requires non-negative integer reviewRound and fixCyclesRun" };
+    }
+    if (
+      !Array.isArray(raw.reviewState.outstandingFindings) ||
+      !Array.isArray(raw.reviewState.allFindingIds) ||
+      !Array.isArray(raw.reviewState.rounds)
+    ) {
+      return { ok: false, reason: "checkpoint reviewState requires outstandingFindings, allFindingIds, and rounds arrays" };
+    }
+    if (
+      raw.reviewState.lastFixResponse !== undefined &&
+      typeof raw.reviewState.lastFixResponse !== "string"
+    ) {
+      return { ok: false, reason: "checkpoint reviewState.lastFixResponse must be a string when present" };
+    }
+    if (
+      raw.reviewState.approvedEvidence !== undefined &&
+      !isRecord(raw.reviewState.approvedEvidence)
+    ) {
+      return { ok: false, reason: "checkpoint reviewState.approvedEvidence must be an object when present" };
+    }
+    reviewState = raw.reviewState as unknown as ReviewCheckpointState;
+  }
+
   let metadata: Readonly<Record<string, unknown>> | undefined;
   if (raw.metadata !== undefined) {
     if (!isRecord(raw.metadata)) {
@@ -206,6 +252,7 @@ export const parseCheckpointRecord = (raw: unknown): CheckpointParseResult => {
       ...(newCommits !== undefined ? { newCommits } : {}),
       ...(recoveryRef !== undefined ? { recoveryRef } : {}),
       ...(blockReasons !== undefined ? { blockReasons } : {}),
+      ...(reviewState !== undefined ? { reviewState } : {}),
       ...(metadata !== undefined ? { metadata } : {}),
     },
   };
@@ -290,6 +337,62 @@ export const evaluateCheckpointResume = (
   }
 
   const nextAttempt = checkpoint.attempt + 1;
+
+  if (checkpoint.stage === "reviewed" && checkpoint.headSha !== null) {
+    if (expected.remoteHeadSha !== null && expected.remoteHeadSha !== checkpoint.headSha) {
+      return {
+        status: "invalidate",
+        reasonCode: "head-mismatch",
+        detail: `remote branch head ${shortSha(expected.remoteHeadSha)} differs from reviewed checkpoint head ${shortSha(checkpoint.headSha)}`,
+        checkpoint,
+      };
+    }
+    if (expected.remoteHeadSha === checkpoint.headSha) {
+      return {
+        status: "resume",
+        checkpoint,
+        nextAttempt,
+        skipImplement: true,
+        skipVerify: true,
+      };
+    }
+    return {
+      status: "resume",
+      checkpoint,
+      nextAttempt,
+      skipImplement: true,
+      skipVerify: false,
+    };
+  }
+
+  if (checkpoint.stage === "fixed" && checkpoint.headSha !== null) {
+    if (checkpoint.checkStatus === "passed") {
+      if (expected.remoteHeadSha !== null && expected.remoteHeadSha !== checkpoint.headSha) {
+        return {
+          status: "invalidate",
+          reasonCode: "head-mismatch",
+          detail: `remote branch head ${shortSha(expected.remoteHeadSha)} differs from verified fix checkpoint head ${shortSha(checkpoint.headSha)}`,
+          checkpoint,
+        };
+      }
+      if (expected.remoteHeadSha === checkpoint.headSha) {
+        return {
+          status: "resume",
+          checkpoint,
+          nextAttempt,
+          skipImplement: true,
+          skipVerify: true,
+        };
+      }
+    }
+    return {
+      status: "resume",
+      checkpoint,
+      nextAttempt,
+      skipImplement: true,
+      skipVerify: false,
+    };
+  }
 
   if (checkpoint.stage === "verified" && checkpoint.checkStatus === "passed" && checkpoint.headSha !== null) {
     if (expected.remoteHeadSha !== null && expected.remoteHeadSha !== checkpoint.headSha) {

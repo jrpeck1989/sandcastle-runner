@@ -109,6 +109,13 @@ export interface ImplementEvidence {
   readonly check: CheckOutcome;
 }
 
+/** Extracts the raw final answer text from raw JSONL lines (or empty string if unavailable). */
+export const readAgentAnswerText = (harness: HarnessId, run: ProbeRun): string => {
+  if (run.sandboxFailed === true || run.timedOut) return "";
+  const final = finalResult(harness, run.lines);
+  return final?.kind === "answer" ? final.text : "";
+};
+
 export const BLOCK_CODES = [
   "agent-blocked",
   "budget-exhausted",
@@ -128,6 +135,11 @@ export const BLOCK_CODES = [
   "remote-unreachable",
   "history-rewritten",
   "branch-renamed",
+  "review-exhausted",
+  "review-malformed",
+  "reviewer-mutated-branch",
+  "reviewer-not-distinct",
+  "review-error",
   "orchestrator-error",
 ] as const;
 export type BlockCode = (typeof BLOCK_CODES)[number];

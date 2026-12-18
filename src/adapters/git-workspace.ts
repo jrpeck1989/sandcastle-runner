@@ -32,6 +32,8 @@ import type {
   BranchState,
   CheckCommandRunner,
   GitWorkspace,
+  ReviewDiffContext,
+  ReviewRunOutcome,
   WorkSession,
 } from "../core/git-workspace-port.ts";
 import {
@@ -307,6 +309,7 @@ export const gitWorkspace = (options: GitWorkspaceOptions): GitWorkspace => {
         root: options.worktreeRoot,
         dir: join(options.worktreeRoot, slug),
         checkPrefix: `${slug}.check`,
+        reviewPrefix: `${slug}.review`,
         indexPrefix: `${slug}.index`,
       };
       await clearLeftover(paths, branch);
@@ -403,6 +406,7 @@ interface SessionPaths {
   readonly root: string;
   readonly dir: string;
   readonly checkPrefix: string;
+  readonly reviewPrefix: string;
   readonly indexPrefix: string;
 }
 
@@ -422,7 +426,7 @@ const matchingEntries = (root: string, prefixes: readonly string[]): string[] =>
 };
 
 const removePaths = (paths: SessionPaths): Stuck[] =>
-  [paths.dir, ...matchingEntries(paths.root, [paths.checkPrefix, paths.indexPrefix])].flatMap((path) => {
+  [paths.dir, ...matchingEntries(paths.root, [paths.checkPrefix, paths.reviewPrefix, paths.indexPrefix])].flatMap((path) => {
     const reason = removeTree(path);
     return reason === null ? [] : [{ path, reason }];
   });
@@ -450,6 +454,8 @@ const session = (ctx: SessionContext): WorkSession => {
   const { inRepo } = repo;
   const remoteBranch = `refs/heads/${branch}`;
   let fetchedAgentState: FetchedAgentState | undefined;
+  let lastKnownRemoteTip = ctx.lastKnownRemoteTip;
+  let currentAnchorTip = ctx.startTip;
   const warn = ctx.warn ?? ((message: string) => void process.stderr.write(`sandcastle-runner: ${message}\n`));
 
   const randomIndexPath = (dir: string, prefix: string): string =>
@@ -463,7 +469,7 @@ const session = (ctx: SessionContext): WorkSession => {
     const { headBranch, hasHead } = await repo.readAgentHeadSymref(paths.dir);
     let headTip: string | null = null;
     const needsHeadFetch =
-      hasHead && (expectedBranchTip === null || (expectedBranchTip === ctx.startTip && headBranch !== branch));
+      hasHead && (expectedBranchTip === null || (expectedBranchTip === currentAnchorTip && headBranch !== branch));
     if (needsHeadFetch) {
       const tempHeadRef = `refs/factory/agent-head/${branch}-${randomBytes(6).toString("hex")}`;
       try {
@@ -477,11 +483,11 @@ const session = (ctx: SessionContext): WorkSession => {
     }
 
     const keepsStartFirstParent =
-      expectedBranchTip !== null && (await repo.isFirstParentAncestor(ctx.startTip, expectedBranchTip));
+      expectedBranchTip !== null && (await repo.isFirstParentAncestor(currentAnchorTip, expectedBranchTip));
 
     const classification = classifyAgentBranch({
       expectedBranch: branch,
-      startTip: ctx.startTip,
+      startTip: currentAnchorTip,
       expectedBranchTip,
       headBranch,
       headTip,
@@ -490,17 +496,17 @@ const session = (ctx: SessionContext): WorkSession => {
 
     const keepDecision = decideKeepAfterAgentRead(
       classification.kind === "ok"
-        ? { kind: "ok", tip: classification.tip, lastKnownRemoteTip: ctx.lastKnownRemoteTip }
+        ? { kind: "ok", tip: classification.tip, lastKnownRemoteTip }
         : classification.kind === "history-rewritten"
           ? {
               kind: "history-rewritten",
               preserveTip: classification.preserveTip,
-              lastKnownRemoteTip: ctx.lastKnownRemoteTip,
+              lastKnownRemoteTip,
             }
           : {
               kind: "branch-renamed",
               preserveTip: classification.preserveTip,
-              lastKnownRemoteTip: ctx.lastKnownRemoteTip,
+              lastKnownRemoteTip,
             },
     );
 
@@ -516,7 +522,7 @@ const session = (ctx: SessionContext): WorkSession => {
         ? classification.tip
         : classification.kind === "history-rewritten"
           ? classification.tip
-          : (classification.preserveTip ?? ctx.startTip);
+          : (classification.preserveTip ?? currentAnchorTip);
 
     return (fetchedAgentState = {
       tip: resolvedTip,
@@ -639,7 +645,7 @@ const session = (ctx: SessionContext): WorkSession => {
       const plan = planPublish({
         branch,
         tip: current.tip,
-        expected: ctx.lastKnownRemoteTip,
+        expected: lastKnownRemoteTip,
         remote: remoteBefore,
         branchOutcome: toPublishBranchOutcome(current),
       });
@@ -655,7 +661,7 @@ const session = (ctx: SessionContext): WorkSession => {
         } else {
           // Re-check remote tip on push failure to distinguish tip movement from hook/permission refusals.
           const remoteAfter = await repo.readRemoteTip(remoteBranch);
-          result = pushOutcome(branch, pushed, { expected: ctx.lastKnownRemoteTip, remoteAfter });
+          result = pushOutcome(branch, pushed, { expected: lastKnownRemoteTip, remoteAfter });
         }
       } else {
         result = plan.result;
@@ -663,8 +669,125 @@ const session = (ctx: SessionContext): WorkSession => {
 
       if (shouldForgetKeptAfterPublish(result)) {
         await repo.forget(keptRef(branch));
+        lastKnownRemoteTip = current.tip;
+        currentAnchorTip = current.tip;
       }
       return result;
+    },
+
+    diffAgainstBase: async (): Promise<ReviewDiffContext> => {
+      const { tip } = fetchedAgentState ?? (await readAgentBranch());
+      const range = `${base.sha}..${tip}`;
+      const [diffStat, namesRaw, diff] = await Promise.all([
+        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--stat", "--no-ext-diff", "--no-textconv", range], inRepo),
+        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", range], inRepo),
+        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--no-ext-diff", "--no-textconv", range], inRepo),
+      ]);
+      const changedFiles = namesRaw
+        .split("\0")
+        .filter((entry) => entry !== "")
+        .sort();
+      return {
+        baseBranch: base.branch,
+        baseSha: base.sha,
+        headSha: tip,
+        diffStat,
+        diff,
+        changedFiles,
+      };
+    },
+
+    runReview: async (request: AgentRunRequest): Promise<ReviewRunOutcome> => {
+      const { tip } = fetchedAgentState ?? (await readAgentBranch());
+      const reviewHome = realpathSync(mkdtempSync(join(paths.root, `${paths.reviewPrefix}-`)));
+      const reviewDir = join(reviewHome, "repo");
+      const verifyIndex = randomIndexPath(reviewHome, "review-verify-index");
+      const reviewRef = `refs/factory/review/${branch}-${randomBytes(6).toString("hex")}`;
+      const baseTempRef = `refs/factory/review-base/${branch}-${randomBytes(6).toString("hex")}`;
+      const inReviewDir: GitOptions = { ...inRepo, cwd: reviewDir };
+      const agentReadEnv: Readonly<Record<string, string>> = { ...ctx.gitEnv, GIT_NO_LAZY_FETCH: "1" };
+
+      try {
+        await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", reviewRef, tip], inRepo);
+        await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", baseTempRef, base.sha], inRepo);
+        await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, reviewDir], inRepo);
+        await git(
+          [
+            ...ORCHESTRATOR_GIT_FLAGS,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            ctx.repoDir,
+            `+${reviewRef}:refs/remotes/${REMOTE}/${branch}`,
+            `+${baseTempRef}:refs/remotes/${REMOTE}/${base.branch}`,
+          ],
+          inReviewDir,
+        );
+        await git(
+          [...ORCHESTRATOR_GIT_FLAGS, "checkout", "--quiet", "-B", branch, `refs/remotes/${REMOTE}/${branch}`],
+          inReviewDir,
+        );
+
+        const run = await ctx.runAgent(reviewDir, { ...request, mode: "review" });
+
+        // Fail-closed mutation checks: inspect working tree, HEAD symref, HEAD commit, and all branch refs.
+        const mutationReasons: string[] = [];
+        const { changed, added } = await compareWithCommit(reviewDir, tip, verifyIndex);
+        const mutatedFiles = [...changed, ...added].sort();
+        if (mutatedFiles.length > 0) {
+          mutationReasons.push(`modified or added files: ${mutatedFiles.join(", ")}`);
+        }
+
+        const sym = await repo.readAgentHeadSymref(reviewDir);
+        if (sym.headBranch !== branch) {
+          mutationReasons.push(
+            `changed HEAD from branch "${branch}" to ${sym.headBranch === null ? "detached HEAD" : `branch "${sym.headBranch}"`}`,
+          );
+        }
+
+        const listedHeads = await gitTry(
+          [...ORCHESTRATOR_GIT_FLAGS, "-c", "fetch.fsckObjects=true", "ls-remote", "--heads", reviewDir],
+          { ...inRepo, env: agentReadEnv },
+        );
+        if (listedHeads.code !== 0) {
+          mutationReasons.push("corrupted review repository refs");
+        } else {
+          const headEntries = listedHeads.stdout
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line !== "")
+            .map((line) => {
+              const [sha = "", ref = ""] = line.split(/\s+/);
+              return { sha, ref };
+            });
+          const expectedRef = `refs/heads/${branch}`;
+          const soleEntry = headEntries.length === 1 ? headEntries[0] : undefined;
+          if (soleEntry === undefined || soleEntry.ref !== expectedRef || soleEntry.sha !== tip) {
+            const summary = headEntries.map((e) => `${e.ref}@${shortSha(e.sha)}`).join(", ") || "(none)";
+            mutationReasons.push(
+              `mutated branch refs (expected ${expectedRef}@${shortSha(tip)}, found ${summary})`,
+            );
+          }
+        }
+
+        const mutated = mutationReasons.length > 0;
+        return {
+          run,
+          mutated,
+          mutatedFiles,
+          ...(mutated ? { mutationDetail: `independent reviewer mutated its read-only checkout: ${mutationReasons.join("; ")}` } : {}),
+        };
+      } finally {
+        await repo.forget(reviewRef);
+        await repo.forget(baseTempRef);
+        const reason = removeTree(reviewHome);
+        if (reason !== null) warn(`could not remove ${reviewHome}: ${reason}`);
+      }
+    },
+
+    checkBaseTip: async (): Promise<string | null> => {
+      const read = await repo.readRemoteTip(`refs/heads/${base.branch}`);
+      return read.ok ? read.tip : null;
     },
 
     close: () => {
