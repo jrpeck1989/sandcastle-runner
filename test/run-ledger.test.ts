@@ -213,7 +213,7 @@ describe("ledger commands", () => {
     expect(env).toContain("LEDGER_TOKEN=dummy-ledger-token");
     expect(env).toContain("SANDCASTLE_RUN_ID=run-1");
     expect(env).not.toContain("dummy-github-token");
-    expect(hook.end).toBeUndefined();
+    expect(hook).not.toHaveProperty("end");
   });
 
   it("rejects when the command fails", async () => {

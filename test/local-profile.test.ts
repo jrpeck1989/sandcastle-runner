@@ -3,7 +3,7 @@
  * engine, real temporary git repositories, fake `docker` / `podman` programs on
  * PATH, and a stubbed GitHub API.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -313,6 +313,31 @@ describe.concurrent("run --profile local", () => {
     expect(world.runtime.removed()).toContain(agent[agent.indexOf("--name") + 1]);
     expect(readFileSync(world.ticketFile, "utf8")).toContain("blocked");
     expect(readLedger(ledgerFile).map(({ phase }) => phase)).toEqual(["begin", "end"]);
+    expect(readdirSync(join(world.stateDir, "locks"))).toEqual([]);
+  }, 60_000);
+
+  it("handles a real Ctrl-C in the real command", async () => {
+    const world = await makeWorld({}, { behaviour: "hang" });
+    const cli = join(import.meta.dirname, "..", "src", "cli", "index.ts");
+    const child = spawn(
+      process.execPath,
+      [cli, "run", "--profile", "local", "--ticket", "7", "--state-dir", world.stateDir, "--json"],
+      { cwd: world.project.repoDir, env: { ...world.env, GITHUB_TOKEN: "" }, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => (stdout += chunk.toString("utf8")));
+    child.stderr.on("data", (chunk: Buffer) => {
+      const before = stderr;
+      stderr += chunk.toString("utf8");
+      if (!before.includes("Running implement") && stderr.includes("Running implement")) {
+        setTimeout(() => child.kill("SIGINT"), 500);
+      }
+    });
+    const exitCode = await new Promise((resolve) => child.on("close", resolve));
+    expect(exitCode).toBe(1);
+    expect(JSON.parse(stdout)).toMatchObject({ outcome: "blocked" });
+    expect(readFileSync(world.ticketFile, "utf8")).toContain("factory:blocked");
     expect(readdirSync(join(world.stateDir, "locks"))).toEqual([]);
   }, 60_000);
 
