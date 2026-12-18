@@ -488,5 +488,35 @@ describe("action-stages pure core", () => {
       expect(detPreflight.exitCode).toBe(0);
       expect(detPreflight.report?.roles.map((r) => r.role)).toEqual(["implement", "review", "fix"]);
     });
+
+    it("drops the runner-injected ACTIONS_RUNTIME_TOKEN before the live preflight guard, so `uses: ./` runs are not refused", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sandcastle-preflight-runtime-token-"));
+      tempDirs.push(dir);
+      writeFileSync(join(dir, "AGENTS.md"), "# Test repo\n");
+      // GitHub injects ACTIONS_RUNTIME_TOKEN into every JavaScript action step.
+      // A wrong confirmation stops the run at the guard, before any container starts.
+      const env: Record<string, string | undefined> = {
+        INPUT_STAGE: "preflight",
+        INPUT_MODE: "live",
+        INPUT_PROVIDER: "antigravity",
+        INPUT_CHECK: "live",
+        INPUT_CONFIRM: "not the confirmation",
+        INPUT_DEFAULT_BRANCH: "main",
+        GITHUB_ACTIONS: "true",
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_REF_PROTECTED: "true",
+        SANDCASTLE_PROVIDER_MODE: "live",
+        SANDCASTLE_ANTIGRAVITY_API_KEY: "test-antigravity-key",
+        ACTIONS_RUNTIME_TOKEN: "runner-injected-token",
+      };
+
+      const result = await runActionStage({ cwd: dir, env });
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toContain("Confirmation mismatch");
+      expect(result.stdout).not.toContain("ACTIONS_RUNTIME_TOKEN");
+      expect("ACTIONS_RUNTIME_TOKEN" in env).toBe(false);
+    });
   });
 });

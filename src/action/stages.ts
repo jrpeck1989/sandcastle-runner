@@ -701,7 +701,18 @@ const runReportStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<Cli
   return result;
 };
 
+/**
+ * GitHub gives every JavaScript action step (`uses: ./`) an
+ * `ACTIONS_RUNTIME_TOKEN` for artifact and cache uploads. The preflight uses
+ * neither, and its guard refuses any GitHub credential, so the token is dropped
+ * here: before the guard runs and before any child process could inherit it.
+ */
+const RUNNER_INJECTED_ACTION_TOKENS = ["ACTIONS_RUNTIME_TOKEN"] as const;
+
 const runPreflightStage = async ({ cwd, env }: ActionContext): Promise<CliResult> => {
+  for (const name of RUNNER_INJECTED_ACTION_TOKENS) {
+    Reflect.deleteProperty(env, name);
+  }
   const mode = parseMode(actionInput(env, "mode"));
   const configPath = actionInput(env, "config-path");
   const provider = parseProvider(actionInput(env, "provider"));
