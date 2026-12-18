@@ -170,7 +170,7 @@ export const runSimulateCommand = async (
   }
   const envFilePath = join(cwd, ".sandcastle", ".env");
   const sandboxEnvFile = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : undefined;
-  startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile));
+  startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile, config.registry));
 
   if (startupProblems.length > 0) {
     const safeProblems = startupProblems.map((p) => sanitise(p, hostSecrets, 500));

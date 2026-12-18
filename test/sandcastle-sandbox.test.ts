@@ -4,6 +4,7 @@ import {
   toSandcastleProviderOptions,
   type SandcastleSandboxDeps,
 } from "../src/adapters/sandcastle-sandbox.ts";
+import { getDefaultRegistry } from "../src/core/harness-registry.ts";
 import { buildSandboxSpec } from "../src/core/sandbox-policy.ts";
 import type { SandboxExecRequest } from "../src/core/sandbox-runner.ts";
 
@@ -230,6 +231,39 @@ describe("Sandcastle Docker/Podman sandbox runner adapter", () => {
     );
     expect(leakedAgentEnv.outcome).toBe("setup-failed");
     expect(leakedAgentEnv.error).toContain("GITHUB_TOKEN");
+    expect(createSandbox).not.toHaveBeenCalled();
+  });
+
+  it("refuses a custom registry credential listed in .sandcastle/.env (STD-12)", async () => {
+    const base = getDefaultRegistry();
+    const registry = {
+      ...base,
+      harnesses: {
+        ...base.harnesses,
+        opencode: {
+          ...base.harnesses.opencode,
+          credentials: { "api-key": { hostEnvVar: "MY_CUSTOM_PROVIDER_VAR", containerEnvVar: "MY_CUSTOM_CONTAINER_VAR" } },
+        },
+      },
+    };
+    const createSandbox = vi.fn();
+    const runner = createSandcastleSandboxRunner(
+      { runtime: "docker", registry },
+      {
+        createSandbox,
+        containerExists: vi.fn().mockResolvedValue(false),
+        forceRemoveContainer: vi.fn().mockResolvedValue(undefined),
+        worktreeExists: vi.fn().mockReturnValue(false),
+        removeWorktree: vi.fn().mockResolvedValue(undefined),
+        pruneWorktrees: vi.fn().mockResolvedValue(undefined),
+        deleteBranch: vi.fn().mockResolvedValue(undefined),
+        readEnvFile: vi.fn().mockReturnValue("MY_CUSTOM_PROVIDER_VAR=\n"),
+        now: () => 0,
+      },
+    );
+    const result = await runner.run(makeRequest());
+    expect(result.outcome).toBe("setup-failed");
+    expect(result.error).toContain("MY_CUSTOM_PROVIDER_VAR");
     expect(createSandbox).not.toHaveBeenCalled();
   });
 });

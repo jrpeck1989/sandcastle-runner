@@ -212,7 +212,7 @@ export const runDeliveryCommand = async (
     }
     const envFilePath = join(cwd, ".sandcastle", ".env");
     const sandboxEnvFile = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : undefined;
-    problems.push(...checkSandboxEnvFile(sandboxEnvFile));
+    problems.push(...checkSandboxEnvFile(sandboxEnvFile, config.registry));
     if (problems.length === 0) {
       problems.push(
         "Live single-process execution requires an active sandbox runtime profile; run it on your own machine with `--profile local`, or invoke the separated CI jobs (`publish` / `report`).",
@@ -231,7 +231,7 @@ export const runDeliveryCommand = async (
   }
   const envFilePath = join(cwd, ".sandcastle", ".env");
   const sandboxEnvFile = existsSync(envFilePath) ? readFileSync(envFilePath, "utf8") : undefined;
-  startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile));
+  startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile, config.registry));
   if (startupProblems.length > 0) {
     return refuseToStart(startupProblems, hostSecrets, json);
   }

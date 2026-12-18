@@ -211,7 +211,7 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
         `Unset ${presentRealCreds.join(", ")}: simulated preflight must run without real provider credentials.`,
       );
     }
-    startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile));
+    startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile, config.registry));
     if (startupProblems.length > 0) {
       return formatRefusal("simulated", startupProblems, secrets, asJson);
     }
@@ -231,7 +231,7 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
         : createSimulatedSandboxProbe({
             repoDir: options.cwd,
             config,
-            runner: createSandcastleSandboxRunner({ runtime: backend }),
+            runner: createSandcastleSandboxRunner({ runtime: backend, registry: config.registry }),
             branchPrefix: `sandcastle-preflight/${scenario}-${Date.now()}`,
             behaviours: plan.behaviours,
             logDir: join(options.cwd, ".sandcastle", "logs"),
@@ -317,7 +317,7 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
   const probe = createLiveSandboxProbe({
     repoDir: options.cwd,
     config: effectiveConfig,
-    runner: createSandcastleSandboxRunner({ runtime }),
+    runner: createSandcastleSandboxRunner({ runtime, registry: effectiveConfig.registry }),
     branchPrefix: `sandcastle-live-preflight/${check}-${Date.now()}`,
     authority,
     logDir: join(options.cwd, ".sandcastle", "logs"),

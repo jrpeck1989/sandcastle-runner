@@ -74,6 +74,29 @@ describe("live preflight start guards and trusted workflow verifier", () => {
     expect(problems).toEqual([]);
   });
 
+  it("refuses a custom registry credential listed in .sandcastle/.env (STD-12)", () => {
+    const customRegistry = {
+      ...registry,
+      harnesses: {
+        ...registry.harnesses,
+        opencode: {
+          ...registry.harnesses.opencode,
+          credentials: { "api-key": { hostEnvVar: "MY_CUSTOM_PROVIDER_VAR", containerEnvVar: "MY_CUSTOM_CONTAINER_VAR" } },
+        },
+      },
+    };
+    const leaked = liveStartProblems({
+      profile: "local",
+      env: { SANDCASTLE_LIVE_CONFIRM: DEFAULT_LIVE_CONFIRMATION, MY_CUSTOM_PROVIDER_VAR: "key" },
+      check: "live",
+      requireVerifiedModels: false,
+      activeHarnesses: ["opencode"],
+      registry: customRegistry,
+      sandboxEnvFile: "MY_CUSTOM_PROVIDER_VAR=\n",
+    });
+    expect(leaked.some((p) => p.includes("MY_CUSTOM_PROVIDER_VAR") && p.includes(".sandcastle/.env"))).toBe(true);
+  });
+
   it("permits clean local live preflight without GitHub Actions vars while still blocking GitHub tokens and dual credentials", () => {
     const clean = liveStartProblems({
       profile: "local",

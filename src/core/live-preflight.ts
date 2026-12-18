@@ -118,7 +118,7 @@ export const liveStartProblems = (input: LiveStartInput): string[] => {
     }
   }
 
-  problems.push(...checkSandboxEnvFile(input.sandboxEnvFile));
+  problems.push(...checkSandboxEnvFile(input.sandboxEnvFile, registry));
 
   // Per-harness credential sanity checks before starting any container.
   for (const harness of new Set(input.activeHarnesses)) {

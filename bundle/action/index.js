@@ -11920,7 +11920,7 @@ var liveStartProblems = (input) => {
       );
     }
   }
-  problems.push(...checkSandboxEnvFile(input.sandboxEnvFile));
+  problems.push(...checkSandboxEnvFile(input.sandboxEnvFile, registry));
   for (const harness of new Set(input.activeHarnesses)) {
     const vars = hostVarsFor(harness, registry);
     const held = vars.filter((name) => isNonEmpty(input.env[name]));
@@ -78795,9 +78795,9 @@ var defaultDeps = {
   },
   now: () => performance.now()
 };
-var validatePreLaunchIsolation = (request2, deps) => {
+var validatePreLaunchIsolation = (request2, deps, registry) => {
   const problems = [];
-  problems.push(...checkSandboxEnvFile(deps.readEnvFile(request2.repoDir)));
+  problems.push(...checkSandboxEnvFile(deps.readEnvFile(request2.repoDir), registry));
   const policy = request2.spec.credentialPolicy;
   if (policy.kind === "secret-free") {
     problems.push(...checkSecretFreeEnv(request2.spec.env));
@@ -78818,7 +78818,7 @@ var createSandcastleSandboxRunner = (options, deps = defaultDeps) => ({
       limits: request2.limits,
       now: deps.now,
       setup: async (signal) => {
-        const isolationProblems2 = validatePreLaunchIsolation(request2, deps);
+        const isolationProblems2 = validatePreLaunchIsolation(request2, deps, options.registry);
         if (isolationProblems2.length > 0) {
           throw new Error(`Sandbox environment isolation check failed: ${isolationProblems2.join(" ")}`);
         }
@@ -79034,7 +79034,7 @@ var runPreflightCommand = async (options) => {
         `Unset ${presentRealCreds.join(", ")}: simulated preflight must run without real provider credentials.`
       );
     }
-    startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile));
+    startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile, config2.registry));
     if (startupProblems.length > 0) {
       return formatRefusal("simulated", startupProblems, secrets, asJson);
     }
@@ -79049,7 +79049,7 @@ var runPreflightCommand = async (options) => {
     const probe2 = backend === "process" ? createSimulatedProcessProbe({ repoDir: options.cwd, behaviours: plan.behaviours }) : createSimulatedSandboxProbe({
       repoDir: options.cwd,
       config: config2,
-      runner: createSandcastleSandboxRunner({ runtime: backend }),
+      runner: createSandcastleSandboxRunner({ runtime: backend, registry: config2.registry }),
       branchPrefix: `sandcastle-preflight/${scenario}-${Date.now()}`,
       behaviours: plan.behaviours,
       logDir: join11(options.cwd, ".sandcastle", "logs")
@@ -79118,7 +79118,7 @@ var runPreflightCommand = async (options) => {
   const probe = createLiveSandboxProbe({
     repoDir: options.cwd,
     config: effectiveConfig,
-    runner: createSandcastleSandboxRunner({ runtime: runtime5 }),
+    runner: createSandcastleSandboxRunner({ runtime: runtime5, registry: effectiveConfig.registry }),
     branchPrefix: `sandcastle-live-preflight/${check2}-${Date.now()}`,
     authority,
     logDir: join11(options.cwd, ".sandcastle", "logs")
@@ -91197,7 +91197,7 @@ var runDeliveryCommand = async (args2, options = {}) => {
     }
     const envFilePath2 = join19(cwd, ".sandcastle", ".env");
     const sandboxEnvFile2 = existsSync10(envFilePath2) ? readFileSync9(envFilePath2, "utf8") : void 0;
-    problems.push(...checkSandboxEnvFile(sandboxEnvFile2));
+    problems.push(...checkSandboxEnvFile(sandboxEnvFile2, config2.registry));
     if (problems.length === 0) {
       problems.push(
         "Live single-process execution requires an active sandbox runtime profile; run it on your own machine with `--profile local`, or invoke the separated CI jobs (`publish` / `report`)."
@@ -91214,7 +91214,7 @@ var runDeliveryCommand = async (args2, options = {}) => {
   }
   const envFilePath = join19(cwd, ".sandcastle", ".env");
   const sandboxEnvFile = existsSync10(envFilePath) ? readFileSync9(envFilePath, "utf8") : void 0;
-  startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile));
+  startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile, config2.registry));
   if (startupProblems.length > 0) {
     return refuseToStart(startupProblems, hostSecrets, json2);
   }
@@ -91652,7 +91652,7 @@ var runSimulateCommand = async (args2, options = {}) => {
   }
   const envFilePath = join20(cwd, ".sandcastle", ".env");
   const sandboxEnvFile = existsSync11(envFilePath) ? readFileSync10(envFilePath, "utf8") : void 0;
-  startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile));
+  startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile, config2.registry));
   if (startupProblems.length > 0) {
     const safeProblems = startupProblems.map((p) => sanitise(p, hostSecrets, 500));
     if (parsed.json) {

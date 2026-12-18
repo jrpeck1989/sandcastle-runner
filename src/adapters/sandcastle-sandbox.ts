@@ -12,6 +12,7 @@
  * - `idleTimeoutSeconds` positioned past `taskMs` so `withDeadline` cuts off deterministically
  * - pre-launch validation of `.sandcastle/.env` and container/agent environment isolation
  */
+import type { HarnessRegistry } from "../core/harness-registry.ts";
 import { execFile } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -245,9 +246,13 @@ const defaultDeps: SandcastleSandboxDeps = {
   now: () => performance.now(),
 };
 
-const validatePreLaunchIsolation = (request: SandboxExecRequest, deps: SandcastleSandboxDeps): string[] => {
+const validatePreLaunchIsolation = (
+  request: SandboxExecRequest,
+  deps: SandcastleSandboxDeps,
+  registry: HarnessRegistry | undefined,
+): string[] => {
   const problems: string[] = [];
-  problems.push(...checkSandboxEnvFile(deps.readEnvFile(request.repoDir)));
+  problems.push(...checkSandboxEnvFile(deps.readEnvFile(request.repoDir), registry));
 
   const policy = request.spec.credentialPolicy;
   if (policy.kind === "secret-free") {
@@ -264,6 +269,8 @@ const validatePreLaunchIsolation = (request: SandboxExecRequest, deps: Sandcastl
 
 export interface SandcastleSandboxRunnerOptions {
   readonly runtime: ContainerRuntime;
+  /** The effective registry, so custom provider credentials are refused in `.sandcastle/.env` too. */
+  readonly registry?: HarnessRegistry;
 }
 
 export const createSandcastleSandboxRunner = (
@@ -280,7 +287,7 @@ export const createSandcastleSandboxRunner = (
       limits: request.limits,
       now: deps.now,
       setup: async (signal) => {
-        const isolationProblems = validatePreLaunchIsolation(request, deps);
+        const isolationProblems = validatePreLaunchIsolation(request, deps, options.registry);
         if (isolationProblems.length > 0) {
           throw new Error(`Sandbox environment isolation check failed: ${isolationProblems.join(" ")}`);
         }
