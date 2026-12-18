@@ -8,7 +8,7 @@ FROM ${HARNESS_BINARIES_IMAGE} AS harness-binaries
 FROM python:3.15-slim-bookworm@sha256:703fe652e2a2e47adbeaad9e7513221004a80f013c7c2e01a5ddccf2854c43cc
 
 LABEL org.opencontainers.image.title="sandcastle-runner-python" \
-      org.opencontainers.image.description="Python 3.13 convenience sandbox image layered on sandcastle-runner harness-binaries." \
+      org.opencontainers.image.description="Python 3.15 convenience sandbox image layered on sandcastle-runner harness-binaries." \
       org.opencontainers.image.licenses="Apache-2.0"
 
 # Install system dependencies. ca-certificates must be >= 20250419~deb12u2 to
