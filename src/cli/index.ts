@@ -5,7 +5,8 @@
  * (simulated & live), and end-to-end `simulate`; additional subcommands (`run`)
  * plug into this dispatcher in subsequent milestones.
  */
-import { pathToFileURL } from "node:url";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
 import { runPreflightCommand, type PreflightRunnerBackend } from "../adapters/preflight-runner.ts";
 import type { RunMode } from "../core/claim-gate.ts";
@@ -190,7 +191,19 @@ export const runCliAsync = async (args: readonly string[], options: CliRunOption
   return runCli(args, options.cwd, options.env);
 };
 
-if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// npm installs `bin` entries as symlinks, and Node resolves the symlink for
+// import.meta.url but not for process.argv[1], so compare real paths.
+const isMainModule = (): boolean => {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+};
+
+if (isMainModule()) {
   runCliAsync(process.argv.slice(2), {
     onProgress: (line) => {
       process.stderr.write(`${line}\n`);
