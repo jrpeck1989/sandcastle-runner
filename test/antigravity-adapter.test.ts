@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHarnessRunner, type HarnessCommandExecutor, type HarnessInvocation } from "../src/core/harness-runner.ts";
-import { antigravityAdapter, antigravityStdin } from "../src/adapters/antigravity.ts";
+import { antigravityAdapter, parseAntigravityStreamLine } from "../src/adapters/antigravity.ts";
+import { antigravityTranscript, type AntigravityTranscript } from "./helpers/antigravity-transcripts.ts";
 
 const REVIEW_SCHEMA = {
   type: "object",
@@ -35,6 +36,7 @@ describe("antigravityAdapter", () => {
     expect(command).toContain("agy --input-format stream-json --output-format stream-json");
     expect(command).not.toMatch(/ (-p|--print|--prompt)( |=|$)/);
     expect(command).toContain(`--settings '{"modelProvider":"gemini"}'`);
+    expect(command).not.toContain('"deny"');
     expect(command).toContain("--model 'gemini-4-neon'");
     expect(command).toContain("--effort high");
     expect(command).toContain("--print-timeout 120s");
@@ -46,7 +48,7 @@ describe("antigravityAdapter", () => {
     expect(command).not.toContain("Implement the requested change.");
     expect(command).not.toContain("dummy-gemini-api-key");
     expect(JSON.parse(stdin ?? "")).toEqual({
-      type: "user",
+      event: "user",
       message: { role: "user", content: "Implement the requested change." },
     });
     expect(limitReport).toEqual({
@@ -59,33 +61,29 @@ describe("antigravityAdapter", () => {
     });
   });
 
-  it("uses unattended auto mode for fix, read-only plan mode with JSON schema for review, and disables slash commands for probes", () => {
-    const fix = antigravityAdapter.prepareCommand(baseInvocation({ mode: "fix" }));
-    expect(fix.ok).toBe(true);
-    if (fix.ok) {
-      expect(fix.prepared.command).toContain("--mode auto");
-      expect(fix.prepared.command).toContain("--dangerously-skip-permissions");
-      expect(fix.prepared.command).not.toContain("--effort");
+  it("uses unattended auto mode for fix, and deny rules without plan mode for every read-only role", () => {
+    const commandFor = (overrides: Partial<HarnessInvocation>): string => {
+      const prepared = antigravityAdapter.prepareCommand(baseInvocation(overrides));
+      if (!prepared.ok) throw new Error(prepared.detail);
+      return prepared.prepared.command;
+    };
+
+    const fix = commandFor({ mode: "fix" });
+    expect(fix).toContain("--mode auto");
+    expect(fix).toContain("--dangerously-skip-permissions");
+    expect(fix).not.toContain("--effort");
+
+    for (const mode of ["probe", "review", "pr-writer"] as const) {
+      const command = commandFor({ mode });
+      expect(command).toContain('"permissions":{"deny":["command(*)","write_file(*)"');
+      expect(command).toContain("--disable-slash-commands");
+      expect(command).not.toContain("--mode ");
+      expect(command).not.toContain("--dangerously-skip-permissions");
     }
 
-    const review = antigravityAdapter.prepareCommand(
-      baseInvocation({ mode: "review", effort: "high", outputSchema: REVIEW_SCHEMA }),
+    expect(commandFor({ mode: "review", outputSchema: REVIEW_SCHEMA })).toContain(
+      `--json-schema '${JSON.stringify(REVIEW_SCHEMA)}'`,
     );
-    expect(review.ok).toBe(true);
-    if (review.ok) {
-      expect(review.prepared.command).toContain("--mode plan");
-      expect(review.prepared.command).not.toContain("--mode auto");
-      expect(review.prepared.command).not.toContain("--dangerously-skip-permissions");
-      expect(review.prepared.command).toContain(`--json-schema '${JSON.stringify(REVIEW_SCHEMA)}'`);
-    }
-
-    const probe = antigravityAdapter.prepareCommand(baseInvocation({ mode: "probe" }));
-    expect(probe.ok).toBe(true);
-    if (probe.ok) {
-      expect(probe.prepared.command).toContain("--mode plan");
-      expect(probe.prepared.command).toContain("--disable-slash-commands");
-      expect(probe.prepared.command).not.toContain("--dangerously-skip-permissions");
-    }
   });
 
   it("explicitly refuses subscription mode with zero execution", async () => {
@@ -101,116 +99,99 @@ describe("antigravityAdapter", () => {
     expect(executor).not.toHaveBeenCalled();
   });
 
-  it("normalises effort-suffixed answering models, extracts token usage/cost from stats, and validates structured output", async () => {
-    const lines = [
-      JSON.stringify({ type: "init", model: "gemini-4-neon", cli_version: "1.9.0", session_id: "agy-sess-1" }),
-      JSON.stringify({
-        type: "assistant",
-        model: "models/gemini-4-neon-high",
-        message: { role: "assistant", model: "models/gemini-4-neon-high", content: '{"verdict":"approve","findings":[]}' },
-      }),
-      JSON.stringify({
-        type: "result",
-        status: "success",
-        model: "gemini-4-neon-high",
-        response: '{"verdict":"approve","findings":[]}',
-        structured_output: { verdict: "approve", findings: [] },
-        stats: {
-          models: {
-            "gemini-4-neon-high": {
-              tokens: {
-                input: 900,
-                output: 200,
-                cached: 300,
-                thoughts: 60,
-              },
-              cost_usd: 0.011,
-            },
-          },
-          total_cost_usd: 0.011,
-        },
-      }),
-    ];
-
-    const runner = createHarnessRunner(antigravityAdapter, async () =>
-      Promise.resolve({ lines, exitCode: 0, timedOut: false, durationMs: 250 }),
+  const parse = (name: AntigravityTranscript, exitCode: number, overrides: Partial<HarnessInvocation> = {}) =>
+    antigravityAdapter.parseOutput(
+      { lines: antigravityTranscript(name), exitCode, timedOut: false },
+      baseInvocation(overrides),
     );
 
-    const result = await runner.run(
-      baseInvocation({ mode: "review", effort: "high", outputSchema: REVIEW_SCHEMA }),
-    );
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.structuredOutput).toEqual({ verdict: "approve", findings: [] });
-    expect(result.evidence).toEqual({
-      clientVersion: "1.9.0",
-      sessionId: "agy-sess-1",
-      answeredBy: ["models/gemini-4-neon-high", "gemini-4-neon-high"],
-      usageFor: ["gemini-4-neon-high"],
-    });
-    expect(result.usage).toEqual({
-      inputTokens: 900,
-      outputTokens: 200,
-      cacheReadInputTokens: 300,
-      cacheCreationInputTokens: 0,
-      reasoningTokens: 60,
-      totalTokens: 1460,
-      reportedCostUsd: 0.011,
-      byModel: [
-        {
-          modelId: "gemini-4-neon-high",
-          inputTokens: 900,
-          outputTokens: 200,
-          cacheReadInputTokens: 300,
-          cacheCreationInputTokens: 0,
-          reasoningTokens: 60,
-          totalTokens: 1460,
-          reportedCostUsd: 0.011,
-        },
-      ],
+  it("reads the answer, served model, and token usage from a real probe", () => {
+    expect(parse("probe", 0, { mode: "probe" })).toMatchObject({
+      ok: true,
+      output: "ok\n",
+      evidence: {
+        sessionId: "00000000-0000-4000-8000-000000000001",
+        answeredBy: ["gemini-4-neon"],
+        usageFor: [],
+        turns: 1,
+      },
+      // Thinking tokens are already part of the output tokens.
+      usage: { inputTokens: 9206, outputTokens: 23, reasoningTokens: 21, cacheReadInputTokens: 0, totalTokens: 9229 },
     });
   });
 
-  it("classifies AGY_ERROR lines, error results on exit 0, and silent model/effort substitutions", () => {
-    const unavailable = antigravityAdapter.parseOutput(
-      {
-        lines: [
-          JSON.stringify({ type: "init", model: "gemini-4-neon" }),
-          `AGY_ERROR ${JSON.stringify({ code: "MODEL_NOT_FOUND", message: "model gemini-4-neon not found" })}`,
-        ],
-        exitCode: 3,
-        timedOut: false,
-      },
-      baseInvocation(),
-    );
-    expect(unavailable).toMatchObject({ ok: false, errorCode: "model-unavailable" });
+  it("reads native structured output from a real review and the final answer from a real tool run", () => {
+    expect(parse("review", 0, { mode: "review", effort: "high", outputSchema: REVIEW_SCHEMA })).toMatchObject({
+      ok: true,
+      structuredOutput: { verdict: "request_changes", findings: ["add.js:1 returns a - b instead of a + b."] },
+      usage: { inputTokens: 11856, outputTokens: 1251, cacheReadInputTokens: 7114, totalTokens: 20221 },
+    });
+    expect(parse("implement", 0, { modelId: "gemini-4-hydrogen" })).toMatchObject({
+      ok: true,
+      output: "done\n",
+      evidence: { answeredBy: ["gemini-4-hydrogen"] },
+    });
+  });
 
-    const authFailureOnExitZero = antigravityAdapter.parseOutput(
-      {
-        lines: [
-          JSON.stringify({ type: "init", model: "gemini-4-neon" }),
-          JSON.stringify({ type: "result", status: "error", error: { code: "API_KEY_INVALID", message: "Invalid Gemini API key" } }),
-        ],
-        exitCode: 0,
-        timedOut: false,
-      },
-      baseInvocation(),
-    );
-    expect(authFailureOnExitZero).toMatchObject({ ok: false, errorCode: "missing-access" });
+  it("rejects a swapped model even though init repeats the requested one", () => {
+    const lines = antigravityTranscript("swapped-model");
+    expect(lines[0]).toContain('"model":"gemini-4-hydrogen"');
+    expect(parse("swapped-model", 0, { modelId: "gemini-4-hydrogen" })).toMatchObject({
+      ok: false,
+      errorCode: "model-mismatch",
+    });
+  });
 
-    const downgradedEffort = antigravityAdapter.parseOutput(
-      {
-        lines: [
-          JSON.stringify({ type: "init", model: "gemini-4-neon" }),
-          JSON.stringify({ type: "result", status: "success", model: "gemini-4-neon-low", response: "ok" }),
-        ],
-        exitCode: 0,
-        timedOut: false,
-      },
-      baseInvocation({ effort: "high" }),
-    );
-    expect(downgradedEffort).toMatchObject({ ok: false, errorCode: "model-mismatch" });
+  it("refuses to confirm the model without a report for this conversation, and says why", () => {
+    const report = (fields: Record<string, unknown>) => JSON.stringify({ event: "sandcastle.answering_model", ...fields });
+    const withoutReport = antigravityTranscript("probe").filter((line) => !line.includes("sandcastle.answering_model"));
+    const parseLines = (lines: readonly string[]) =>
+      antigravityAdapter.parseOutput({ lines, exitCode: 0, timedOut: false }, baseInvocation());
 
-    expect(antigravityStdin("hello")).toBe('{"type":"user","message":{"role":"user","content":"hello"}}\n');
+    expect(parseLines(withoutReport)).toMatchObject({ ok: false, errorCode: "malformed-result" });
+    expect(parseLines([...withoutReport, report({ conversation_id: "a-subagent", models: ["gemini-4-neon"] })])).toMatchObject({
+      ok: false,
+      errorCode: "malformed-result",
+    });
+    expect(parseLines([...withoutReport, report({ error: "Node.js is not installed" })])).toMatchObject({
+      ok: false,
+      errorCode: "malformed-result",
+      detail: expect.stringContaining("Node.js is not installed") as string,
+    });
+  });
+
+  it("classifies real failures, including the ones agy reports as SUCCESS with exit code 0", () => {
+    expect(parse("bad-model", 1)).toMatchObject({ ok: false, errorCode: "model-unavailable" });
+    expect(parse("bad-key", 3)).toMatchObject({ ok: false, errorCode: "missing-access" });
+    expect(parse("print-timeout", 0)).toMatchObject({ ok: false, errorCode: "timeout" });
+    expect(parse("denied-tool", 0)).toMatchObject({
+      ok: false,
+      errorCode: "provider-error",
+      detail: "agy ended the turn without an answer after refusing a tool: Bash",
+    });
+
+    // Sandcastle sees stdout only, so the same timeout must be caught without the AGY_ERROR line.
+    const stdoutOnly = antigravityTranscript("print-timeout").filter((line) => line.startsWith("{"));
+    expect(
+      antigravityAdapter.parseOutput({ lines: stdoutOnly, exitCode: 0, timedOut: false }, baseInvocation()),
+    ).toMatchObject({ ok: false, errorCode: "timeout" });
+  });
+
+  it("does not mistake AGY_ERROR inside a tool result or answer for a failure", () => {
+    const lines = antigravityTranscript("probe").map((line) => line.replaceAll('"ok\\n"', '"mentions AGY_ERROR: {}"'));
+    expect(lines.join("\n")).toContain("AGY_ERROR");
+    expect(
+      antigravityAdapter.parseOutput({ lines, exitCode: 0, timedOut: false }, baseInvocation()),
+    ).toMatchObject({ ok: true, output: "mentions AGY_ERROR: {}" });
+  });
+
+  it("streams the session ID and result, and turns false successes into errors", () => {
+    const stream = (name: AntigravityTranscript) => antigravityTranscript(name).flatMap(parseAntigravityStreamLine);
+    expect(stream("probe")).toEqual([
+      { type: "session_id", sessionId: "00000000-0000-4000-8000-000000000001" },
+      { type: "result", result: "ok\n" },
+    ]);
+    expect(stream("denied-tool").at(-1)).toMatchObject({ type: "error" });
+    expect(stream("print-timeout").at(-1)).toMatchObject({ type: "error" });
   });
 });
