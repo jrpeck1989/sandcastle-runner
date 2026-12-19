@@ -53,6 +53,25 @@ describe("decideSettlement", () => {
     });
   });
 
+  it("does not list jobs after a cancel, because GitHub marks every waiting job as cancelled too", () => {
+    const cancelled = { result: "cancelled", outputs: {} };
+    const decided = decideSettlement(
+      jobs({
+        "engineer-claude": SKIPPED,
+        "engineer-implement-claude": cancelled,
+        "engineer-review-codex": cancelled,
+        "engineer-review-opencode": cancelled,
+        publish: cancelled,
+        report: cancelled,
+      }),
+    );
+    expect(decided).toEqual({ stage: "blocked", stoppedAt: "Engineer", reason: "cancelled", jobs: [] });
+    if (decided.stage !== "blocked") return;
+    const body = renderSettleHandover(decided, { displayId: "#5", labels: resolveLabelVocabulary(), secrets: [] });
+    expect(body).toContain("The **Engineer** stage was cancelled. Nothing was published.");
+    expect(body).not.toContain("engineer-review");
+  });
+
   it("blocks an unapproved provider-separated run even though no job failed", () => {
     const decided = decideSettlement(
       jobs({

@@ -92681,16 +92681,15 @@ var decideSettlement = (jobs) => {
     stage: "blocked",
     stoppedAt,
     reason: result2 === "cancelled" ? "cancelled" : "failed",
-    jobs: [job],
+    jobs: result2 === "cancelled" ? [] : [job],
     ...pr
   });
   if (published) return stoppedBy("Report", "report", report.result);
   if (planClaim.result !== "success") return stoppedBy("Plan & Claim", "plan-claim", planClaim.result);
-  for (const result2 of ["failure", "cancelled"]) {
-    const stopped = [...engineers].filter(([, job]) => job.result === result2).map(([id3]) => id3);
-    if (stopped.length > 0) {
-      return { stage: "blocked", stoppedAt: "Engineer", reason: result2 === "failure" ? "failed" : "cancelled", jobs: stopped };
-    }
+  const failed2 = [...engineers].filter(([, job]) => job.result === "failure").map(([id3]) => id3);
+  if (failed2.length > 0) return { stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: failed2 };
+  if ([...engineers.values()].some((job) => job.result === "cancelled")) {
+    return { stage: "blocked", stoppedAt: "Engineer", reason: "cancelled", jobs: [] };
   }
   if (publish.result === "skipped") return { stage: "blocked", stoppedAt: "Engineer", reason: "not-approved", jobs: [] };
   return stoppedBy("Publish", "publish", publish.result);
@@ -92700,8 +92699,8 @@ var whyItStopped = ({ stoppedAt, reason, jobs, prUrl }) => {
     return "The **Engineer** stage finished, but the independent review did not approve the change. Nothing was published.";
   }
   const how = reason === "cancelled" ? "was cancelled" : "failed";
-  const names = jobs.map((job) => `\`${job}\``).join(", ");
-  const stopped = `The **${stoppedAt}** stage ${how} (${names}).`;
+  const names = jobs.length === 0 ? "" : ` (${jobs.map((job) => `\`${job}\``).join(", ")})`;
+  const stopped = `The **${stoppedAt}** stage ${how}${names}.`;
   if (stoppedAt === "Report") {
     return `${stopped} The pull request${prUrl === void 0 ? "" : ` ${prUrl}`} is published, but it has no independent review check yet.`;
   }

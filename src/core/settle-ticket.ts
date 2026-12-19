@@ -58,7 +58,7 @@ export interface BlockedSettlement {
   readonly stage: "blocked";
   readonly stoppedAt: "Plan & Claim" | "Engineer" | "Publish" | "Report";
   readonly reason: "failed" | "cancelled" | "not-approved";
-  /** Jobs that failed or were cancelled. Empty when Engineer finished without an approval. */
+  /** Jobs that failed. Empty after a cancel, because GitHub marks every waiting job as cancelled too. */
   readonly jobs: readonly string[];
   readonly prUrl?: string;
 }
@@ -83,17 +83,16 @@ export const decideSettlement = (jobs: SettleJobs): TicketSettlement => {
     stage: "blocked",
     stoppedAt,
     reason: result === "cancelled" ? "cancelled" : "failed",
-    jobs: [job],
+    jobs: result === "cancelled" ? [] : [job],
     ...pr,
   });
   if (published) return stoppedBy("Report", "report", report.result);
   if (planClaim.result !== "success") return stoppedBy("Plan & Claim", "plan-claim", planClaim.result);
 
-  for (const result of ["failure", "cancelled"] as const) {
-    const stopped = [...engineers].filter(([, job]) => job.result === result).map(([id]) => id);
-    if (stopped.length > 0) {
-      return { stage: "blocked", stoppedAt: "Engineer", reason: result === "failure" ? "failed" : "cancelled", jobs: stopped };
-    }
+  const failed = [...engineers].filter(([, job]) => job.result === "failure").map(([id]) => id);
+  if (failed.length > 0) return { stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: failed };
+  if ([...engineers.values()].some((job) => job.result === "cancelled")) {
+    return { stage: "blocked", stoppedAt: "Engineer", reason: "cancelled", jobs: [] };
   }
   // Publish runs whenever Engineer approved the change, so a skipped Publish means it did not.
   if (publish.result === "skipped") return { stage: "blocked", stoppedAt: "Engineer", reason: "not-approved", jobs: [] };
@@ -116,8 +115,8 @@ const whyItStopped = ({ stoppedAt, reason, jobs, prUrl }: BlockedSettlement): st
     return "The **Engineer** stage finished, but the independent review did not approve the change. Nothing was published.";
   }
   const how = reason === "cancelled" ? "was cancelled" : "failed";
-  const names = jobs.map((job) => `\`${job}\``).join(", ");
-  const stopped = `The **${stoppedAt}** stage ${how} (${names}).`;
+  const names = jobs.length === 0 ? "" : ` (${jobs.map((job) => `\`${job}\``).join(", ")})`;
+  const stopped = `The **${stoppedAt}** stage ${how}${names}.`;
   if (stoppedAt === "Report") {
     return `${stopped} The pull request${prUrl === undefined ? "" : ` ${prUrl}`} is published, but it has no independent review check yet.`;
   }
