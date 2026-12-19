@@ -2083,7 +2083,12 @@ jobs:
   report:
     name: Report
     needs: [plan-claim, publish]
+    # always() is required: GitHub otherwise skips this job because the unused
+    # provider Engineer jobs further up the chain were skipped.
     if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.publish.result == 'success' &&
       needs.plan-claim.outputs.should_run == 'true' &&
       needs.publish.outputs.published == 'true'
     runs-on: ubuntu-24.04
