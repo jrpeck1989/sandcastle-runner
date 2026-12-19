@@ -16,6 +16,8 @@
    - **`go`** ([docker/go/Dockerfile](../docker/go/Dockerfile)) — `golang:1.24-bookworm`
 
 > **Runtime compatibility note:** The bundled binaries target glibc-based Linux distributions (Debian, Ubuntu, and official Debian-based language images).
+>
+> **Antigravity needs Node.js 24 in the image.** `agy` does not print which model answered, so the runner reads it from `agy`'s conversation store with a short Node script after each run. Without Node (the `go` and `python` images do not include it), live preflight fails with a message saying so. When you move the `agy` pin, run a live Antigravity preflight, because the store's format is undocumented.
 
 ## Adopting in a Polyglot Project (`COPY --from`)
 

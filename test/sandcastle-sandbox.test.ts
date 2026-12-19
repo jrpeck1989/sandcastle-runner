@@ -270,7 +270,7 @@ describe("Sandcastle Docker/Podman sandbox runner adapter", () => {
   it("delegates toSandcastleAgentProvider to BUILTIN_HARNESS_ADAPTERS across antigravity, codex, claude-code, and opencode (STD-13/SPEC-5)", () => {
     const limits = { timeoutMs: 30_000, maxTurns: 2, maxBudgetUsd: 1 };
 
-    // Antigravity probe: --mode plan + NDJSON stdin
+    // Antigravity probe: deny rules + NDJSON stdin
     const agyProbe = toSandcastleAgentProvider({
       kind: "harness",
       harness: "antigravity",
@@ -280,9 +280,9 @@ describe("Sandcastle Docker/Podman sandbox runner adapter", () => {
       env: { GEMINI_API_KEY: "dummy-gemini-key" },
     });
     const agyProbeCmd = agyProbe.buildPrintCommand({ prompt: "Reply READY", dangerouslySkipPermissions: false });
-    expect(agyProbeCmd.command).toContain("--mode plan");
+    expect(agyProbeCmd.command).toContain('"deny":["command(*)"');
     expect(JSON.parse(agyProbeCmd.stdin?.trim() ?? "")).toMatchObject({
-      type: "user",
+      event: "user",
       message: { role: "user", content: "Reply READY" },
     });
 
