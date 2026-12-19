@@ -133,6 +133,21 @@ describe("antigravityAdapter", () => {
     });
   });
 
+  it("uses the model's own JSON answer when agy asked it to fit the schema a second time", () => {
+    const lines = antigravityTranscript("schema-retry");
+    const agyVersion = lines.find((line) => line.includes('"event":"result"')) ?? "";
+    expect(agyVersion).toContain('"title":"PR copy for #1 (branch b)"');
+
+    const result = parse("schema-retry", 0, { mode: "review", modelId: "gemini-4-hydrogen", outputSchema: { type: "object" } });
+    expect(result).toMatchObject({
+      ok: true,
+      structuredOutput: {
+        title: "Return the sum of two inputs from add() (#1)",
+        body: expect.stringMatching(/^## Why/) as string,
+      },
+    });
+  });
+
   it("rejects a swapped model even though init repeats the requested one", () => {
     const lines = antigravityTranscript("swapped-model");
     expect(lines[0]).toContain('"model":"gemini-4-hydrogen"');

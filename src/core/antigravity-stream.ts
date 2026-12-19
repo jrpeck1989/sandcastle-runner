@@ -89,15 +89,48 @@ export const readAntigravityResult = (result: Readonly<Record<string, unknown>>)
   };
 };
 
+const parseObject = (value: string): Record<string, unknown> | undefined => {
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/**
+ * With `--json-schema`, a model that answers in plain JSON instead of calling
+ * `agy`'s finish tool gets a second, hidden user turn asking it to fit the
+ * schema. It then tends to nest its good answer inside a new object. This
+ * returns the answer given before that turn when it already has every required
+ * key. Callers still validate it, as they do `structured_output`.
+ */
+const answerBeforeSchemaRetry = (
+  events: readonly Record<string, unknown>[],
+  result: Readonly<Record<string, unknown>>,
+): Record<string, unknown> | undefined => {
+  const required = isRecord(result.json_schema) ? result.json_schema.required : undefined;
+  if (result.structured_output === undefined || !Array.isArray(required) || required.length === 0) return undefined;
+
+  const steps = events.flatMap((event) =>
+    event.event === "step_update" && isRecord(event.step_update) && event.step_update.conversation_id === result.conversation_id
+      ? [event.step_update]
+      : [],
+  );
+  const retryAt = steps.findLast((step) => step.step_type === "user_input")?.step_index;
+  const answerStep = typeof retryAt === "number" ? retryAt - 1 : undefined;
+  const answer = steps
+    .filter((step) => step.step_type === "agent_response" && step.step_index === answerStep)
+    .map((step) => (typeof step.text_delta === "string" ? step.text_delta : ""))
+    .join("");
+  const parsed = parseObject(answer);
+  return parsed !== undefined && required.every((key) => typeof key === "string" && key in parsed) ? parsed : undefined;
+};
+
 const parseEvents = (lines: readonly string[]): Record<string, unknown>[] =>
   lines.flatMap((line) => {
-    if (!line.trimStart().startsWith("{")) return [];
-    try {
-      const value: unknown = JSON.parse(line);
-      return isRecord(value) ? [value] : [];
-    } catch {
-      return [];
-    }
+    const event = parseObject(line);
+    return event === undefined ? [] : [event];
   });
 
 export const readAntigravityRun = (lines: readonly string[]): AntigravityRun => {
@@ -116,8 +149,14 @@ export const readAntigravityRun = (lines: readonly string[]): AntigravityRun => 
   const modelUnreadReason = reports.map((event) => text(event.error)).find((reason) => reason !== undefined);
 
   const agyError = lines.map(parseAgyErrorLine).find((error) => error !== undefined);
-  const outcome: AntigravityOutcome | undefined =
-    agyError !== undefined ? { kind: "error", ...agyError } : result === undefined ? undefined : readAntigravityResult(result);
+  let outcome: AntigravityOutcome | undefined;
+  if (agyError !== undefined) {
+    outcome = { kind: "error", ...agyError };
+  } else if (result !== undefined) {
+    outcome = readAntigravityResult(result);
+    const original = outcome?.kind === "answer" ? answerBeforeSchemaRetry(events, result) : undefined;
+    if (original !== undefined) outcome = { kind: "answer", text: JSON.stringify(original), structuredOutput: original };
+  }
 
   return {
     ...(conversationId !== undefined ? { conversationId } : {}),

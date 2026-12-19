@@ -12088,14 +12088,29 @@ var readAntigravityResult = (result2) => {
     ...structuredOutput !== void 0 ? { structuredOutput } : {}
   };
 };
-var parseEvents = (lines) => lines.flatMap((line) => {
-  if (!line.trimStart().startsWith("{")) return [];
+var parseObject = (value2) => {
   try {
-    const value2 = JSON.parse(line);
-    return isRecord(value2) ? [value2] : [];
+    const parsed = JSON.parse(value2);
+    return isRecord(parsed) ? parsed : void 0;
   } catch {
-    return [];
+    return void 0;
   }
+};
+var answerBeforeSchemaRetry = (events, result2) => {
+  const required3 = isRecord(result2.json_schema) ? result2.json_schema.required : void 0;
+  if (result2.structured_output === void 0 || !Array.isArray(required3) || required3.length === 0) return void 0;
+  const steps = events.flatMap(
+    (event) => event.event === "step_update" && isRecord(event.step_update) && event.step_update.conversation_id === result2.conversation_id ? [event.step_update] : []
+  );
+  const retryAt = steps.findLast((step4) => step4.step_type === "user_input")?.step_index;
+  const answerStep = typeof retryAt === "number" ? retryAt - 1 : void 0;
+  const answer = steps.filter((step4) => step4.step_type === "agent_response" && step4.step_index === answerStep).map((step4) => typeof step4.text_delta === "string" ? step4.text_delta : "").join("");
+  const parsed = parseObject(answer);
+  return parsed !== void 0 && required3.every((key) => typeof key === "string" && key in parsed) ? parsed : void 0;
+};
+var parseEvents = (lines) => lines.flatMap((line) => {
+  const event = parseObject(line);
+  return event === void 0 ? [] : [event];
 });
 var readAntigravityRun = (lines) => {
   const events = parseEvents(lines);
@@ -12107,7 +12122,14 @@ var readAntigravityRun = (lines) => {
   const answeredBy = Array.isArray(own?.models) ? [...new Set(own.models.flatMap((model) => text(model) ?? []))] : [];
   const modelUnreadReason = reports.map((event) => text(event.error)).find((reason) => reason !== void 0);
   const agyError = lines.map(parseAgyErrorLine).find((error3) => error3 !== void 0);
-  const outcome = agyError !== void 0 ? { kind: "error", ...agyError } : result2 === void 0 ? void 0 : readAntigravityResult(result2);
+  let outcome;
+  if (agyError !== void 0) {
+    outcome = { kind: "error", ...agyError };
+  } else if (result2 !== void 0) {
+    outcome = readAntigravityResult(result2);
+    const original = outcome?.kind === "answer" ? answerBeforeSchemaRetry(events, result2) : void 0;
+    if (original !== void 0) outcome = { kind: "answer", text: JSON.stringify(original), structuredOutput: original };
+  }
   return {
     ...conversationId !== void 0 ? { conversationId } : {},
     ...result2 !== void 0 ? { result: result2 } : {},

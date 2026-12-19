@@ -9,6 +9,7 @@ export type AntigravityTranscript =
   | "probe"
   | "review"
   | "implement"
+  | "schema-retry"
   | "bad-model"
   | "bad-key"
   | "print-timeout"
