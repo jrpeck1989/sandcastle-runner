@@ -406,6 +406,16 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     expect(raw).not.toContain("secrets: inherit");
   });
 
+  it("hands simulated-review to Plan & Claim in both modes, so a live run can refuse it before claiming (#22)", () => {
+    const inputs = (parsed.on.workflow_call as { readonly inputs: Record<string, { readonly default?: unknown }> }).inputs;
+    expect(inputs["simulated-review"]?.default).toBe("approve");
+    const planSteps = (parsed.jobs["plan-claim"]?.steps ?? []).filter((step) => step.env?.INPUT_STAGE === "plan-claim");
+    expect(planSteps.map((step) => step.env?.INPUT_MODE)).toEqual(["simulated", "live"]);
+    for (const step of planSteps) {
+      expect(step.env?.["INPUT_SIMULATED-REVIEW"]).toBe("${{ inputs.simulated-review }}");
+    }
+  });
+
   it("checks out _runner using job.workflow_repository and job.workflow_sha (never caller github.workflow_*) (SPEC-2)", () => {
     const planJob = parsed.jobs["plan-claim"];
     expect(planJob).toBeDefined();

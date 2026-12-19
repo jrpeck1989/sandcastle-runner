@@ -65,6 +65,11 @@ on:
         type: string
         required: false
         default: ""
+      simulated-review:
+        description: What the scripted reviewer does in simulated mode (approve or reject). Live mode refuses reject.
+        type: string
+        required: false
+        default: approve
     secrets:
       SANDCASTLE_APP_CLIENT_ID:
         description: GitHub App client ID for Plan & Claim, Publish, and Settle Ticket (never Checks write)
@@ -183,6 +188,7 @@ jobs:
           INPUT_CONFIG-PATH: ${{ inputs.config-path }}
           INPUT_TICKET: ${{ inputs.issue }}
           INPUT_DEFAULT-BRANCH: ${{ inputs.default-branch }}
+          INPUT_SIMULATED-REVIEW: ${{ inputs.simulated-review }}
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/delivery-plan
         run: node "$GITHUB_WORKSPACE/_runner/bundle/action/index.js"
 
@@ -196,6 +202,7 @@ jobs:
           INPUT_CONFIG-PATH: ${{ inputs.config-path }}
           INPUT_TICKET: ${{ inputs.issue }}
           INPUT_DEFAULT-BRANCH: ${{ inputs.default-branch }}
+          INPUT_SIMULATED-REVIEW: ${{ inputs.simulated-review }}
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/delivery-plan
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}

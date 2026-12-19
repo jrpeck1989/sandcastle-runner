@@ -36,6 +36,10 @@ export type ActionStageName = (typeof ACTION_STAGES)[number];
 export const ENGINEER_ROLE_SCOPES = ["all", "implement", "review", "fix", "pr-writer"] as const;
 export type EngineerRoleScope = (typeof ENGINEER_ROLE_SCOPES)[number];
 
+/** What the scripted reviewer does in a simulated delivery. */
+export const SIMULATED_REVIEWS = ["approve", "reject"] as const;
+export type SimulatedReview = (typeof SIMULATED_REVIEWS)[number];
+
 export const DELIVERY_PLAN_SCHEMA_VERSION = 1 as const;
 
 export type ProviderTopologyMode = "single-provider" | "provider-separated";
@@ -73,6 +77,8 @@ export interface DeliveryPlanRecord {
   readonly providerTopology: ProviderTopology;
   readonly stackMode: StackMode;
   readonly autoDrain: boolean;
+  /** Simulated plans only. Absent means the scripted reviewer approves. */
+  readonly simulatedReview?: SimulatedReview;
 }
 
 export interface TicketContextTicket {
@@ -478,6 +484,11 @@ export const parseDeliveryPlan = (raw: unknown): DeliveryPlanParseResult => {
     return { ok: false, reason: "delivery plan policyDigest must be a 64-hex SHA-256 digest" };
   }
 
+  const simulatedReview = SIMULATED_REVIEWS.find((known) => known === raw.simulatedReview);
+  if (raw.simulatedReview !== undefined && (simulatedReview === undefined || raw.mode !== "simulated")) {
+    return { ok: false, reason: "delivery plan simulatedReview must be approve or reject, on a simulated plan only" };
+  }
+
   if (!isRecord(raw.providerTopology)) {
     return { ok: false, reason: "delivery plan providerTopology must be an object" };
   }
@@ -539,6 +550,7 @@ export const parseDeliveryPlan = (raw: unknown): DeliveryPlanParseResult => {
     },
     stackMode: raw.stackMode as StackMode,
     autoDrain: raw.autoDrain,
+    ...(simulatedReview === undefined ? {} : { simulatedReview }),
   };
   return { ok: true, plan };
 };

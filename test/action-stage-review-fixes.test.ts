@@ -265,3 +265,81 @@ describe("simulated engineer PR copy (SPEC-6)", () => {
     expect(readFileSync(outputFile, "utf8")).toContain("approved");
   }, 60_000);
 });
+
+describe("simulated review rejection (#22)", () => {
+  const separated = {
+    roles: {
+      implement: { preset: "claude-opus" },
+      review: { preset: "antigravity-neon" },
+      fix: { preset: "claude-opus" },
+    },
+  };
+  const planWith = async (extraConfig: Record<string, unknown>, extraEnv: Record<string, string> = {}) => {
+    const workspace = tempDir("sandcastle-sim-reject-");
+    writeFileSync(
+      join(workspace, "sandcastle-runner.config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        checks: { command: "true" },
+        verifiedCapabilities: { requireVerifiedModels: false },
+        ...extraConfig,
+      }),
+    );
+    const artifactDir = join(workspace, "artifacts");
+    const planned = await runActionStage({
+      cwd: workspace,
+      env: {
+        INPUT_STAGE: "plan-claim",
+        INPUT_MODE: "simulated",
+        "INPUT_ARTIFACT-DIR": artifactDir,
+        "INPUT_SIMULATED-REVIEW": "reject",
+        ...extraEnv,
+      },
+    });
+    const engineer = async (roleScope: string) => {
+      const outputFile = join(workspace, `output-${roleScope}.txt`);
+      writeFileSync(outputFile, "");
+      const result = await runActionStage({
+        cwd: workspace,
+        env: {
+          INPUT_STAGE: "engineer",
+          INPUT_MODE: "simulated",
+          "INPUT_ROLE-SCOPE": roleScope,
+          "INPUT_ARTIFACT-DIR": artifactDir,
+          "INPUT_PLAN-PATH": join(artifactDir, "delivery-plan.json"),
+          GITHUB_OUTPUT: outputFile,
+        },
+      });
+      const output = (name: string) =>
+        new RegExp(`^${name}<<SANDCASTLE_EOF\\n(.*)\\n`, "m").exec(readFileSync(outputFile, "utf8"))?.[1];
+      return { exitCode: result.exitCode, stdout: result.stdout, approved: output("approved"), needsFix: output("needs_fix"), outcome: output("outcome") };
+    };
+    return { planned, engineer };
+  };
+
+  it("ends the single-provider Engineer unapproved once the fix cycles run out", async () => {
+    const { planned, engineer } = await planWith({});
+    expect(planned.exitCode).toBe(0);
+    expect(await engineer("all")).toMatchObject({ exitCode: 1, outcome: "blocked", approved: "false", needsFix: "false" });
+  }, 60_000);
+
+  it("sends the first separate review to Fix, then fails the re-review", async () => {
+    const { planned, engineer } = await planWith(separated);
+    expect(planned.exitCode).toBe(0);
+    expect(await engineer("implement")).toMatchObject({ exitCode: 0, outcome: "ready-for-review", approved: "false" });
+    expect(await engineer("review")).toMatchObject({ exitCode: 0, outcome: "needs-fix", approved: "false", needsFix: "true" });
+    expect(await engineer("fix")).toMatchObject({ exitCode: 0, outcome: "ready-for-review", approved: "false", needsFix: "false" });
+    const rereview = await engineer("review");
+    expect(rereview).toMatchObject({ exitCode: 1, outcome: "blocked", approved: "false", needsFix: "false" });
+    expect(rereview.stdout).toContain("1 / 1 fix cycle(s)");
+  }, 60_000);
+
+  it.each([
+    ["live mode", { INPUT_MODE: "live" }, /only works in simulated mode/],
+    ["an unknown value", { "INPUT_SIMULATED-REVIEW": "maybe" }, /Invalid simulated-review "maybe"/],
+  ])("refuses %s before claiming a ticket", async (_name, extraEnv, message) => {
+    const { planned } = await planWith({}, extraEnv);
+    expect(planned.exitCode).toBe(1);
+    expect(planned.stdout).toMatch(message);
+  });
+});
