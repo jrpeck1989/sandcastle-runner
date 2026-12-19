@@ -1003,14 +1003,14 @@ var require_foldFlowLines = __commonJS({
     var FOLD_FLOW = "flow";
     var FOLD_BLOCK = "block";
     var FOLD_QUOTED = "quoted";
-    function foldFlowLines(text2, indent, mode = "flow", { indentAtStart, lineWidth = 80, minContentWidth = 20, onFold, onOverflow } = {}) {
+    function foldFlowLines(text3, indent, mode = "flow", { indentAtStart, lineWidth = 80, minContentWidth = 20, onFold, onOverflow } = {}) {
       if (!lineWidth || lineWidth < 0)
-        return text2;
+        return text3;
       if (lineWidth < minContentWidth)
         minContentWidth = 0;
       const endStep = Math.max(1 + minContentWidth, 1 + lineWidth - indent.length);
-      if (text2.length <= endStep)
-        return text2;
+      if (text3.length <= endStep)
+        return text3;
       const folds = [];
       const escapedFolds = {};
       let end5 = lineWidth - indent.length;
@@ -1027,14 +1027,14 @@ var require_foldFlowLines = __commonJS({
       let escStart = -1;
       let escEnd = -1;
       if (mode === FOLD_BLOCK) {
-        i2 = consumeMoreIndentedLines(text2, i2, indent.length);
+        i2 = consumeMoreIndentedLines(text3, i2, indent.length);
         if (i2 !== -1)
           end5 = i2 + endStep;
       }
-      for (let ch; ch = text2[i2 += 1]; ) {
+      for (let ch; ch = text3[i2 += 1]; ) {
         if (mode === FOLD_QUOTED && ch === "\\") {
           escStart = i2;
-          switch (text2[i2 + 1]) {
+          switch (text3[i2 + 1]) {
             case "x":
               i2 += 3;
               break;
@@ -1051,12 +1051,12 @@ var require_foldFlowLines = __commonJS({
         }
         if (ch === "\n") {
           if (mode === FOLD_BLOCK)
-            i2 = consumeMoreIndentedLines(text2, i2, indent.length);
+            i2 = consumeMoreIndentedLines(text3, i2, indent.length);
           end5 = i2 + indent.length + endStep;
           split2 = void 0;
         } else {
           if (ch === " " && prev && prev !== " " && prev !== "\n" && prev !== "	") {
-            const next4 = text2[i2 + 1];
+            const next4 = text3[i2 + 1];
             if (next4 && next4 !== " " && next4 !== "\n" && next4 !== "	")
               split2 = i2;
           }
@@ -1068,12 +1068,12 @@ var require_foldFlowLines = __commonJS({
             } else if (mode === FOLD_QUOTED) {
               while (prev === " " || prev === "	") {
                 prev = ch;
-                ch = text2[i2 += 1];
+                ch = text3[i2 += 1];
                 overflow = true;
               }
               const j = i2 > escEnd + 1 ? i2 - 2 : escStart - 1;
               if (escapedFolds[j])
-                return text2;
+                return text3;
               folds.push(j);
               escapedFolds[j] = true;
               end5 = j + endStep;
@@ -1088,39 +1088,39 @@ var require_foldFlowLines = __commonJS({
       if (overflow && onOverflow)
         onOverflow();
       if (folds.length === 0)
-        return text2;
+        return text3;
       if (onFold)
         onFold();
-      let res = text2.slice(0, folds[0]);
+      let res = text3.slice(0, folds[0]);
       for (let i3 = 0; i3 < folds.length; ++i3) {
         const fold = folds[i3];
-        const end6 = folds[i3 + 1] || text2.length;
+        const end6 = folds[i3 + 1] || text3.length;
         if (fold === 0)
           res = `
-${indent}${text2.slice(0, end6)}`;
+${indent}${text3.slice(0, end6)}`;
         else {
           if (mode === FOLD_QUOTED && escapedFolds[fold])
-            res += `${text2[fold]}\\`;
+            res += `${text3[fold]}\\`;
           res += `
-${indent}${text2.slice(fold + 1, end6)}`;
+${indent}${text3.slice(fold + 1, end6)}`;
         }
       }
       return res;
     }
-    function consumeMoreIndentedLines(text2, i2, indent) {
+    function consumeMoreIndentedLines(text3, i2, indent) {
       let end5 = i2;
       let start3 = i2 + 1;
-      let ch = text2[start3];
+      let ch = text3[start3];
       while (ch === " " || ch === "	") {
         if (i2 < start3 + indent) {
-          ch = text2[++i2];
+          ch = text3[++i2];
         } else {
           do {
-            ch = text2[++i2];
+            ch = text3[++i2];
           } while (ch && ch !== "\n");
           end5 = i2;
           start3 = i2 + 1;
-          ch = text2[start3];
+          ch = text3[start3];
         }
       }
       return end5;
@@ -9944,11 +9944,11 @@ var assertApiUrl = (url3, apiBase) => {
 };
 var parseResponse = async (response) => {
   const link3 = response.headers.get("link");
-  const text2 = await response.text();
+  const text3 = await response.text();
   return {
     status: response.status,
     headers: link3 === null ? {} : { link: link3 },
-    body: text2 === "" ? null : JSON.parse(text2)
+    body: text3 === "" ? null : JSON.parse(text3)
   };
 };
 var createGitHubReadOnlyTransport = (token, fetchFn = fetch, apiBase = GITHUB_API_BASE) => {
@@ -12044,6 +12044,101 @@ var proofMatchesRoles = (claims, expectedRoles) => {
   return true;
 };
 
+// src/core/antigravity-stream.ts
+var ANTIGRAVITY_MODEL_EVENT = "sandcastle.answering_model";
+var text = (value2) => typeof value2 === "string" && value2.trim() !== "" ? value2 : void 0;
+var parseAgyErrorLine = (line) => {
+  const match6 = /^\s*AGY_ERROR\b:?\s*(.*)$/s.exec(line);
+  if (match6 === null) return void 0;
+  const body = match6[1] ?? "";
+  try {
+    const parsed = JSON.parse(body);
+    if (isRecord(parsed)) {
+      const code = text(parsed.status);
+      return { message: text(parsed.short_error) ?? body, ...code !== void 0 ? { code } : {} };
+    }
+  } catch {
+  }
+  return { message: text(body) ?? "antigravity error" };
+};
+var deniedActions = (result2) => Array.isArray(result2.denied_actions) ? result2.denied_actions.flatMap((entry) => {
+  const name = isRecord(entry) ? text(entry.display_name) ?? text(entry.action) : void 0;
+  return name === void 0 ? [] : [name];
+}) : [];
+var readAntigravityResult = (result2) => {
+  if (result2.status !== "SUCCESS") {
+    return { kind: "error", message: text(result2.error) ?? `status ${String(result2.status)}` };
+  }
+  const finishedReason = text(result2.finished_reason);
+  if (finishedReason === "print_timeout") {
+    return { kind: "error", message: "agy hit its print timeout before the turn finished", code: "timeout" };
+  }
+  if (finishedReason !== void 0) {
+    return { kind: "error", message: `agy stopped before the turn finished (${finishedReason})` };
+  }
+  const response = text(result2.response);
+  const structuredOutput = result2.structured_output;
+  if (response === void 0 && structuredOutput === void 0) {
+    const denied = deniedActions(result2);
+    return denied.length === 0 ? void 0 : { kind: "error", message: `agy ended the turn without an answer after refusing a tool: ${denied.join(", ")}` };
+  }
+  return {
+    kind: "answer",
+    text: response ?? JSON.stringify(structuredOutput),
+    ...structuredOutput !== void 0 ? { structuredOutput } : {}
+  };
+};
+var parseObject = (value2) => {
+  try {
+    const parsed = JSON.parse(value2);
+    return isRecord(parsed) ? parsed : void 0;
+  } catch {
+    return void 0;
+  }
+};
+var answerBeforeSchemaRetry = (events, result2) => {
+  const required3 = isRecord(result2.json_schema) ? result2.json_schema.required : void 0;
+  if (result2.structured_output === void 0 || !Array.isArray(required3) || required3.length === 0) return void 0;
+  const steps = events.flatMap(
+    (event) => event.event === "step_update" && isRecord(event.step_update) && event.step_update.conversation_id === result2.conversation_id ? [event.step_update] : []
+  );
+  const retryAt = steps.findLast((step4) => step4.step_type === "user_input")?.step_index;
+  const answerStep = typeof retryAt === "number" ? retryAt - 1 : void 0;
+  const answer = steps.filter((step4) => step4.step_type === "agent_response" && step4.step_index === answerStep).map((step4) => typeof step4.text_delta === "string" ? step4.text_delta : "").join("");
+  const parsed = parseObject(answer);
+  return parsed !== void 0 && required3.every((key) => typeof key === "string" && key in parsed) ? parsed : void 0;
+};
+var parseEvents = (lines) => lines.flatMap((line) => {
+  const event = parseObject(line);
+  return event === void 0 ? [] : [event];
+});
+var readAntigravityRun = (lines) => {
+  const events = parseEvents(lines);
+  const resultEvent = events.findLast((event) => event.event === "result");
+  const result2 = isRecord(resultEvent?.result) ? resultEvent.result : void 0;
+  const conversationId = text(result2?.conversation_id) ?? text(events.find((event) => event.event === "init")?.conversation_id);
+  const reports = events.filter((event) => event.event === ANTIGRAVITY_MODEL_EVENT);
+  const own = reports.findLast((event) => conversationId !== void 0 && event.conversation_id === conversationId);
+  const answeredBy = Array.isArray(own?.models) ? [...new Set(own.models.flatMap((model) => text(model) ?? []))] : [];
+  const modelUnreadReason = reports.map((event) => text(event.error)).find((reason) => reason !== void 0);
+  const agyError = lines.map(parseAgyErrorLine).find((error3) => error3 !== void 0);
+  let outcome;
+  if (agyError !== void 0) {
+    outcome = { kind: "error", ...agyError };
+  } else if (result2 !== void 0) {
+    outcome = readAntigravityResult(result2);
+    const original = outcome?.kind === "answer" ? answerBeforeSchemaRetry(events, result2) : void 0;
+    if (original !== void 0) outcome = { kind: "answer", text: JSON.stringify(original), structuredOutput: original };
+  }
+  return {
+    ...conversationId !== void 0 ? { conversationId } : {},
+    ...result2 !== void 0 ? { result: result2 } : {},
+    ...outcome !== void 0 ? { outcome } : {},
+    answeredBy,
+    ...answeredBy.length === 0 && modelUnreadReason !== void 0 ? { modelUnreadReason } : {}
+  };
+};
+
 // src/core/harness-credentials.ts
 var hasValue = (value2) => value2 !== void 0 && value2.trim() !== "";
 var CLAUDE_API_KEY_PREFIX = ["sk", "ant", "api"].join("-");
@@ -12330,7 +12425,7 @@ var parseJsonObjectLines = (lines) => lines.flatMap((line) => {
     return [];
   }
 });
-var resolveStructuredOutput = (text2, nativeStructured, schemaRequested) => {
+var resolveStructuredOutput = (text3, nativeStructured, schemaRequested) => {
   if (nativeStructured !== void 0) {
     return { ok: true, structuredOutput: nativeStructured };
   }
@@ -12338,7 +12433,7 @@ var resolveStructuredOutput = (text2, nativeStructured, schemaRequested) => {
     return { ok: true };
   }
   try {
-    const parsed = JSON.parse(text2.trim());
+    const parsed = JSON.parse(text3.trim());
     return { ok: true, structuredOutput: parsed };
   } catch {
     return { ok: false, detail: "harness returned non-JSON output when a JSON output schema was required" };
@@ -12347,7 +12442,7 @@ var resolveStructuredOutput = (text2, nativeStructured, schemaRequested) => {
 
 // src/core/live-evidence.ts
 var SYNTHETIC = "<synthetic>";
-var parseEvents = (lines) => lines.flatMap((line) => {
+var parseEvents2 = (lines) => lines.flatMap((line) => {
   try {
     const value2 = JSON.parse(line);
     return isRecord(value2) ? [value2] : [];
@@ -12438,30 +12533,13 @@ var readCodexEvidence = (all11) => {
     ...turns > 0 ? { turns } : {}
   };
 };
-var readAntigravityEvidence = (all11) => {
-  const answeredBy = [];
-  const usageFor = [];
-  let clientVersion;
-  for (const event of all11) {
-    if (event.type === "init") {
-      clientVersion ??= asNonEmptyString(event.cli_version) ?? asNonEmptyString(event.version);
-    }
-    const direct = asNonEmptyString(event.model);
-    if (direct !== void 0) answeredBy.push(direct);
-    if (event.type === "assistant" || event.type === "message" && event.role === "assistant") {
-      const msgModel = isRecord(event.message) ? asNonEmptyString(event.message.model) : void 0;
-      if (msgModel !== void 0) answeredBy.push(msgModel);
-    }
-    if (event.type === "result" && isRecord(event.stats) && isRecord(event.stats.models)) {
-      for (const modelId of Object.keys(event.stats.models)) {
-        if (modelId.trim() !== "") usageFor.push(modelId);
-      }
-    }
-  }
+var readAntigravityEvidence = (lines) => {
+  const { answeredBy, modelUnreadReason, result: result2 } = readAntigravityRun(lines);
   return {
-    ...clientVersion !== void 0 ? { clientVersion } : {},
-    answeredBy: unique(answeredBy),
-    usageFor: unique(usageFor)
+    answeredBy,
+    usageFor: [],
+    ...typeof result2?.num_turns === "number" ? { turns: result2.num_turns } : {},
+    ...modelUnreadReason !== void 0 ? { modelUnreadReason } : {}
   };
 };
 var readOpenCodeEvidence = (all11) => {
@@ -12487,26 +12565,26 @@ var readOpenCodeEvidence = (all11) => {
   };
 };
 var readClientEvidence = (harness, lines) => {
-  const all11 = parseEvents(lines);
+  const all11 = parseEvents2(lines);
   switch (harness) {
     case "claude-code":
       return readClaudeEvidence(all11);
     case "codex":
       return readCodexEvidence(all11);
     case "antigravity":
-      return readAntigravityEvidence(all11);
+      return readAntigravityEvidence(lines);
     case "opencode":
       return readOpenCodeEvidence(all11);
   }
 };
 var checkAnsweringModel = (harness, lines, requestedModelId) => {
-  const { answeredBy, usageFor } = readClientEvidence(harness, lines);
+  const { answeredBy, usageFor, modelUnreadReason } = readClientEvidence(harness, lines);
   const named2 = answeredBy.length > 0 ? answeredBy : usageFor;
   if (named2.length === 0) {
     return {
       ok: false,
       failure: "malformed-result",
-      detail: `the harness answered but did not report which model answered, so "${requestedModelId}" is not confirmed`
+      detail: `the harness answered but did not report which model answered, so "${requestedModelId}" is not confirmed${modelUnreadReason === void 0 ? "" : ` (${modelUnreadReason})`}`
     };
   }
   const matched = answeredBy.length > 0 ? answeredBy.every((reported) => matchesAnsweringModel(requestedModelId, reported)) : usageFor.some((reported) => matchesAnsweringModel(requestedModelId, reported));
@@ -12565,16 +12643,16 @@ var claudeFinal = (events) => {
   const result2 = events.findLast((event) => event.type === "result");
   if (result2 === void 0) return void 0;
   if (result2.is_error === true || result2.subtype !== "success") {
-    const text3 = str(result2.result) ?? str(result2.subtype) ?? "error result";
+    const text4 = str(result2.result) ?? str(result2.subtype) ?? "error result";
     const apiError = str(result2.api_error_type);
-    return { kind: "error", text: apiError === void 0 ? text3 : `${text3} (${apiError})` };
+    return { kind: "error", text: apiError === void 0 ? text4 : `${text4} (${apiError})` };
   }
-  const text2 = str(result2.result);
+  const text3 = str(result2.result);
   const structuredOutput = result2.structured_output;
-  if (text2 === void 0 && structuredOutput === void 0) return void 0;
+  if (text3 === void 0 && structuredOutput === void 0) return void 0;
   return {
     kind: "answer",
-    text: text2 ?? JSON.stringify(structuredOutput),
+    text: text3 ?? JSON.stringify(structuredOutput),
     ...structuredOutput !== void 0 ? { structuredOutput } : {}
   };
 };
@@ -12587,25 +12665,12 @@ var codexFinal = (events) => {
   const message = events.findLast(
     (event) => event.type === "item.completed" && isRecord(event.item) && event.item.type === "agent_message"
   );
-  const text2 = message !== void 0 && isRecord(message.item) ? str(message.item.text) : void 0;
-  return text2 === void 0 ? void 0 : { kind: "answer", text: text2 };
+  const text3 = message !== void 0 && isRecord(message.item) ? str(message.item.text) : void 0;
+  return text3 === void 0 ? void 0 : { kind: "answer", text: text3 };
 };
-var antigravityFinal = (events, lines) => {
-  const agyError = lines.find((line) => line.includes("AGY_ERROR"));
-  if (agyError !== void 0) return { kind: "error", text: agyError };
-  const result2 = events.findLast((event) => event.type === "result");
-  if (result2 === void 0) return void 0;
-  if (result2.status !== "success") {
-    return { kind: "error", text: errorText(result2.error ?? result2.status) };
-  }
-  const text2 = str(result2.response);
-  const structuredOutput = result2.structured_output;
-  if (text2 === void 0 && structuredOutput === void 0) return void 0;
-  return {
-    kind: "answer",
-    text: text2 ?? JSON.stringify(structuredOutput),
-    ...structuredOutput !== void 0 ? { structuredOutput } : {}
-  };
+var antigravityFinal = (lines) => {
+  const { outcome } = readAntigravityRun(lines);
+  return outcome?.kind === "error" ? { kind: "error", text: outcome.message } : outcome;
 };
 var opencodeFinal = (events) => {
   const failure = events.find((event) => event.type === "error");
@@ -12618,10 +12683,10 @@ var opencodeFinal = (events) => {
 };
 var UNAVAILABLE = /model[^\n]{0,40}(not[ _]found|not available|unavailable|does not exist|unknown|not supported|no access)|model_not_found|not_found_error|unknown model|invalid model|issue with the selected model|no endpoints found|zero data retention|zdr/i;
 var NO_ACCESS = /authenticat|unauthori[sz]ed|api[ _-]?key|invalid[ _]credential|permission[ _]denied|permission_error|\b401\b|\b403\b|not logged in|log ?in required/i;
-var classifyError = (text2) => {
-  if (UNAVAILABLE.test(text2)) return { ok: false, failure: "model-unavailable", detail: text2 };
-  if (NO_ACCESS.test(text2)) return { ok: false, failure: "missing-access", detail: text2 };
-  return { ok: false, failure: "provider-error", detail: text2 };
+var classifyError = (text3) => {
+  if (UNAVAILABLE.test(text3)) return { ok: false, failure: "model-unavailable", detail: text3 };
+  if (NO_ACCESS.test(text3)) return { ok: false, failure: "missing-access", detail: text3 };
+  return { ok: false, failure: "provider-error", detail: text3 };
 };
 var finalResult = (harness, lines) => {
   const events = jsonLines(lines);
@@ -12631,7 +12696,7 @@ var finalResult = (harness, lines) => {
     case "codex":
       return codexFinal(events);
     case "antigravity":
-      return antigravityFinal(events, lines);
+      return antigravityFinal(lines);
     case "opencode":
       return opencodeFinal(events);
   }
@@ -12709,8 +12774,8 @@ var collectRedactableValues = ({
   }
   return [...values];
 };
-var redactSecrets = (text2, secrets) => {
-  let out = text2.replace(ANSI, "");
+var redactSecrets = (text3, secrets) => {
+  let out = text3.replace(ANSI, "");
   const uniqueSecrets = [...new Set(secrets.filter((value2) => value2.trim().length >= MIN_SECRET_LENGTH))].sort(
     (a2, b) => b.length - a2.length
   );
@@ -12722,14 +12787,14 @@ var redactSecrets = (text2, secrets) => {
   }
   return out;
 };
-var sanitise = (text2, secrets, maxChars = DEFAULT_MAX_CHARS) => {
-  const out = redactSecrets(text2, secrets);
+var sanitise = (text3, secrets, maxChars = DEFAULT_MAX_CHARS) => {
+  const out = redactSecrets(text3, secrets);
   if (out.length > maxChars) {
     return `${out.slice(0, maxChars)}\u2026 [truncated ${out.length - maxChars} characters]`;
   }
   return out;
 };
-var fenceSafe = (text2, secrets, maxChars = DEFAULT_MAX_CHARS) => sanitise(text2, secrets, maxChars).trimEnd().replaceAll("```", "'''");
+var fenceSafe = (text3, secrets, maxChars = DEFAULT_MAX_CHARS) => sanitise(text3, secrets, maxChars).trimEnd().replaceAll("```", "'''");
 var redactStrings = (value2, secrets) => {
   const visit = (entry) => {
     if (typeof entry === "string") return redactSecrets(entry, secrets);
@@ -12763,7 +12828,7 @@ var simulatedOutput = (harness, behaviour, modelId, answer) => {
       const start3 = json({ type: "thread.started", thread_id: "simulated" });
       const message = json({ type: "item.completed", item: { id: "item_0", type: "agent_message", text: answer } });
       const done10 = json({ type: "turn.completed", usage: { input_tokens: 1, output_tokens: 1 } });
-      const failed2 = (text2) => json({ type: "turn.failed", error: { message: text2 } });
+      const failed2 = (text3) => json({ type: "turn.failed", error: { message: text3 } });
       if (behaviour === "ok") return { lines: [start3, message, done10], exitCode: 0 };
       if (behaviour === "model-unavailable") return { lines: [start3, failed2(unavailable)], exitCode: 1 };
       if (behaviour === "auth-error") return { lines: [json({ type: "error", message: denied })], exitCode: 1 };
@@ -12771,22 +12836,22 @@ var simulatedOutput = (harness, behaviour, modelId, answer) => {
       return { lines: [start3, `agent said: ${answer}`], exitCode: 0 };
     }
     case "antigravity": {
-      const init = json({ type: "init", model: modelId });
-      const result2 = (status3, extra) => json({ type: "result", status: status3, ...extra });
-      if (behaviour === "ok") return { lines: [init, result2("success", { response: answer })], exitCode: 0 };
-      if (behaviour === "model-unavailable") {
-        return { lines: [init, `AGY_ERROR ${json({ code: "MODEL_NOT_FOUND", message: unavailable })}`], exitCode: 3 };
-      }
-      if (behaviour === "auth-error") return { lines: [init, result2("error", { error: { message: denied } })], exitCode: 3 };
-      if (behaviour === "provider-error") return { lines: [init, result2("error", { error: { message: overloaded } })], exitCode: 0 };
+      const id3 = "simulated";
+      const init = json({ event: "init", conversation_id: id3, init: { model: modelId } });
+      const result2 = (status3, extra) => json({ event: "result", result: { conversation_id: id3, status: status3, response: "", ...extra } });
+      const failed2 = (error3) => result2("ERROR", { error: error3, finished_reason: "error" });
+      if (behaviour === "ok") return { lines: [init, result2("SUCCESS", { response: answer })], exitCode: 0 };
+      if (behaviour === "model-unavailable") return { lines: [failed2(unavailable)], exitCode: 1 };
+      if (behaviour === "auth-error") return { lines: [init, failed2(denied)], exitCode: 3 };
+      if (behaviour === "provider-error") return { lines: [init, failed2(overloaded)], exitCode: 3 };
       return { lines: [init, "<html>502 Bad Gateway</html>"], exitCode: 0 };
     }
     case "opencode": {
       const start3 = json({ type: "step_start", sessionID: "simulated" });
-      const text2 = json({ type: "text", part: { text: answer } });
+      const text3 = json({ type: "text", part: { text: answer } });
       const finish = json({ type: "step_finish", part: { model: modelId } });
       const failed2 = (message) => json({ type: "error", error: { message } });
-      if (behaviour === "ok") return { lines: [start3, text2, finish], exitCode: 0 };
+      if (behaviour === "ok") return { lines: [start3, text3, finish], exitCode: 0 };
       if (behaviour === "model-unavailable") return { lines: [start3, failed2(unavailable)], exitCode: 1 };
       if (behaviour === "auth-error") return { lines: [start3, failed2(denied)], exitCode: 1 };
       if (behaviour === "provider-error") return { lines: [start3, failed2(overloaded)], exitCode: 0 };
@@ -12794,7 +12859,7 @@ var simulatedOutput = (harness, behaviour, modelId, answer) => {
     }
   }
 };
-var shellQuote = (text2) => `'${text2.replaceAll("'", "'\\''")}'`;
+var shellQuote = (text3) => `'${text3.replaceAll("'", "'\\''")}'`;
 var simulationReportSteps = (harness, role) => [
   "set -u",
   "prompt=$(cat)",
@@ -13125,7 +13190,7 @@ var runPreflight = async (options) => {
     liveProof
   };
 };
-var safeCell = (text2, secrets) => sanitise(text2, secrets, 300).replaceAll("|", "\\|").replaceAll("\n", " ");
+var safeCell = (text3, secrets) => sanitise(text3, secrets, 300).replaceAll("|", "\\|").replaceAll("\n", " ");
 var renderPreflightSummary = (report, secrets = [], heading = `Sandcastle preflight (${report.mode})`) => {
   const lines = [
     `## ${heading}`,
@@ -13688,8 +13753,8 @@ var dropCarriageReturn = (line) => line.endsWith("\r") ? line.slice(0, -1) : lin
 var forEachLine = (stream3, onLine) => {
   const decoder2 = new StringDecoder("utf8");
   let partial3 = "";
-  const take = (text2) => {
-    const lines = (partial3 + text2).split("\n");
+  const take = (text3) => {
+    const lines = (partial3 + text3).split("\n");
     partial3 = lines.pop() ?? "";
     for (const line of lines) {
       onLine(dropCarriageReturn(line));
@@ -20965,18 +21030,18 @@ var fromFlatLoop = (flat, prefix, config2, split3) => {
   }
 };
 var fromFlatLoopFail = (prefix, path2) => (index) => left2(MissingData(prefix, `The element at index ${index} in a sequence at path "${path2}" was missing`));
-var splitPathString = (text2, delim) => {
-  const split3 = text2.split(new RegExp(`\\s*${escape(delim)}\\s*`));
+var splitPathString = (text3, delim) => {
+  const split3 = text3.split(new RegExp(`\\s*${escape(delim)}\\s*`));
   return split3;
 };
-var parsePrimitive = (text2, path2, primitive3, delimiter2, split3) => {
+var parsePrimitive = (text3, path2, primitive3, delimiter2, split3) => {
   if (!split3) {
-    return pipe(primitive3.parse(text2), mapBoth2({
+    return pipe(primitive3.parse(text3), mapBoth2({
       onFailure: prefixed(path2),
       onSuccess: of
     }));
   }
-  return pipe(splitPathString(text2, delimiter2), forEachSequential((char2) => primitive3.parse(char2.trim())), mapError(prefixed(path2)));
+  return pipe(splitPathString(text3, delimiter2), forEachSequential((char2) => primitive3.parse(char2.trim())), mapError(prefixed(path2)));
 };
 var transpose = (array7) => {
   return Object.keys(array7[0]).map((column) => array7.map((row) => row[column]));
@@ -23478,14 +23543,14 @@ var structuredMessage = (u3) => {
     }
   }
 };
-var withColor = (text2, ...colors2) => {
+var withColor = (text3, ...colors2) => {
   let out = "";
   for (let i2 = 0; i2 < colors2.length; i2++) {
     out += `\x1B[${colors2[i2]}m`;
   }
-  return out + text2 + "\x1B[0m";
+  return out + text3 + "\x1B[0m";
 };
-var withColorNoop = (text2, ..._colors) => text2;
+var withColorNoop = (text3, ..._colors) => text3;
 var colors = {
   bold: "1",
   red: "31",
@@ -32107,8 +32172,8 @@ var make46 = (bytes) => {
   redactedRegistry.set(secret3, bytes.map((byte) => String.fromCharCode(byte)).join(""));
   return secret3;
 };
-var fromString = (text2) => {
-  return make46(text2.split("").map((char2) => char2.charCodeAt(0)));
+var fromString = (text3) => {
+  return make46(text3.split("").map((char2) => char2.charCodeAt(0)));
 };
 var ConfigSymbolKey = "effect/Config";
 var ConfigTypeId = /* @__PURE__ */ Symbol.for(ConfigSymbolKey);
@@ -32124,8 +32189,8 @@ var proto5 = {
   }
 };
 var boolean2 = (name) => {
-  const config2 = primitive("a boolean property", (text2) => {
-    switch (text2) {
+  const config2 = primitive("a boolean property", (text3) => {
+    switch (text3) {
       case "true":
       case "yes":
       case "on":
@@ -32139,7 +32204,7 @@ var boolean2 = (name) => {
         return right2(false);
       }
       default: {
-        const error3 = InvalidData([], `Expected a boolean value but received ${formatUnknown(text2)}`);
+        const error3 = InvalidData([], `Expected a boolean value but received ${formatUnknown(text3)}`);
         return left2(error3);
       }
     }
@@ -32147,17 +32212,17 @@ var boolean2 = (name) => {
   return name === void 0 ? config2 : nested2(config2, name);
 };
 var url = (name) => {
-  const config2 = primitive("an URL property", (text2) => try_({
-    try: () => new URL(text2),
-    catch: (_) => InvalidData([], `Expected an URL value but received ${formatUnknown(text2)}`)
+  const config2 = primitive("an URL property", (text3) => try_({
+    try: () => new URL(text3),
+    catch: (_) => InvalidData([], `Expected an URL value but received ${formatUnknown(text3)}`)
   }));
   return name === void 0 ? config2 : nested2(config2, name);
 };
 var port = (name) => {
-  const config2 = primitive("a network port property", (text2) => {
-    const result2 = Number(text2);
-    if (Number.isNaN(result2) || result2.toString() !== text2.toString() || !Number.isInteger(result2) || result2 < 1 || result2 > 65535) {
-      return left2(InvalidData([], `Expected a network port value but received ${formatUnknown(text2)}`));
+  const config2 = primitive("a network port property", (text3) => {
+    const result2 = Number(text3);
+    if (Number.isNaN(result2) || result2.toString() !== text3.toString() || !Number.isInteger(result2) || result2 < 1 || result2 > 65535) {
+      return left2(InvalidData([], `Expected a network port value but received ${formatUnknown(text3)}`));
     }
     return right2(result2);
   });
@@ -32170,10 +32235,10 @@ var chunk2 = (config2, name) => {
   return map20(name === void 0 ? repeat2(config2) : nested2(repeat2(config2), name), unsafeFromArray);
 };
 var date = (name) => {
-  const config2 = primitive("a date property", (text2) => {
-    const result2 = Date.parse(text2);
+  const config2 = primitive("a date property", (text3) => {
+    const result2 = Date.parse(text3);
     if (Number.isNaN(result2)) {
-      return left2(InvalidData([], `Expected a Date value but received ${formatUnknown(text2)}`));
+      return left2(InvalidData([], `Expected a Date value but received ${formatUnknown(text3)}`));
     }
     return right2(new Date(result2));
   });
@@ -32187,20 +32252,20 @@ var fail12 = (message) => {
   return fail20;
 };
 var number4 = (name) => {
-  const config2 = primitive("a number property", (text2) => {
-    const result2 = Number(text2);
+  const config2 = primitive("a number property", (text3) => {
+    const result2 = Number(text3);
     if (Number.isNaN(result2)) {
-      return left2(InvalidData([], `Expected a number value but received ${formatUnknown(text2)}`));
+      return left2(InvalidData([], `Expected a number value but received ${formatUnknown(text3)}`));
     }
     return right2(result2);
   });
   return name === void 0 ? config2 : nested2(config2, name);
 };
 var integer = (name) => {
-  const config2 = primitive("an integer property", (text2) => {
-    const result2 = Number(text2);
+  const config2 = primitive("an integer property", (text3) => {
+    const result2 = Number(text3);
     if (!Number.isInteger(result2)) {
-      return left2(InvalidData([], `Expected an integer value but received ${formatUnknown(text2)}`));
+      return left2(InvalidData([], `Expected an integer value but received ${formatUnknown(text3)}`));
     }
     return right2(result2);
   });
@@ -32208,10 +32273,10 @@ var integer = (name) => {
 };
 var literal = (...literals) => (name) => {
   const valuesString = literals.map(String).join(", ");
-  const config2 = primitive(`one of (${valuesString})`, (text2) => {
-    const found = literals.find((value6) => String(value6) === text2);
+  const config2 = primitive(`one of (${valuesString})`, (text3) => {
+    const found = literals.find((value6) => String(value6) === text3);
     if (found === void 0) {
-      return left2(InvalidData([], `Expected one of (${valuesString}) but received ${formatUnknown(text2)}`));
+      return left2(InvalidData([], `Expected one of (${valuesString}) but received ${formatUnknown(text3)}`));
     }
     return right2(found);
   });
@@ -32290,7 +32355,7 @@ var repeat2 = (self) => {
   return repeat5;
 };
 var secret = (name) => {
-  const config2 = primitive("a secret property", (text2) => right2(fromString(text2)));
+  const config2 = primitive("a secret property", (text3) => right2(fromString(text3)));
   return name === void 0 ? config2 : nested2(config2, name);
 };
 var redacted = (nameOrConfig) => {
@@ -32310,7 +32375,7 @@ var string3 = (name) => {
   return name === void 0 ? config2 : nested2(config2, name);
 };
 var nonEmptyString = (name) => {
-  const config2 = primitive("a non-empty text property", liftPredicate((text2) => text2.length > 0, () => MissingData([], "Expected a non-empty string")));
+  const config2 = primitive("a non-empty text property", liftPredicate((text3) => text3.length > 0, () => MissingData([], "Expected a non-empty string")));
   return name === void 0 ? config2 : nested2(config2, name);
 };
 var all9 = (arg) => {
@@ -47304,10 +47369,10 @@ var terminalStyle = {
   status: (message) => styleText2("bold", message),
   summaryTitle: (title) => styleText2("bold", title),
   summaryRow: (key, value2) => `${styleText2("bold", key)}: ${styleText2("dim", value2)}`,
-  toolCall: (text2) => styleText2("dim", text2)
+  toolCall: (text3) => styleText2("dim", text3)
 };
-var printClackText = (text2) => {
-  const trimmed2 = text2.replaceAll(/^\n+|\n+$/gu, "");
+var printClackText = (text3) => {
+  const trimmed2 = text3.replaceAll(/^\n+|\n+$/gu, "");
   if (trimmed2.trim().length > 0) {
     log5.message(trimmed2);
   }
@@ -47316,9 +47381,9 @@ var makeTextBuffer = () => {
   let pendingText = "";
   return {
     flush: () => {
-      const text2 = pendingText;
+      const text3 = pendingText;
       pendingText = "";
-      printClackText(text2);
+      printClackText(text3);
     },
     write: (chunk) => {
       pendingText += chunk;
@@ -47365,12 +47430,12 @@ var clackTaskLog = (flushText) => (title, effect3) => Effect_exports.acquireUseR
   })
 );
 var makeClackDisplayService = Effect_exports.gen(function* () {
-  const text2 = makeTextBuffer();
+  const text3 = makeTextBuffer();
   const sync2 = (f) => Effect_exports.sync(() => {
-    text2.flush();
+    text3.flush();
     f();
   });
-  yield* Effect_exports.addFinalizer(() => Effect_exports.sync(text2.flush));
+  yield* Effect_exports.addFinalizer(() => Effect_exports.sync(text3.flush));
   return {
     intro: (title) => sync2(() => {
       intro(styleText2("inverse", ` ${title} `));
@@ -47378,17 +47443,17 @@ var makeClackDisplayService = Effect_exports.gen(function* () {
     status: (message, severity) => sync2(() => {
       severityToClack[severity](terminalStyle.status(message));
     }),
-    spinner: clackSpinner(text2.flush),
+    spinner: clackSpinner(text3.flush),
     summary: (title, rows) => sync2(() => {
       const lines = Object.entries(rows).map(([key, value2]) => terminalStyle.summaryRow(key, value2)).join("\n");
       note(lines, terminalStyle.summaryTitle(title));
     }),
-    taskLog: clackTaskLog(text2.flush),
+    taskLog: clackTaskLog(text3.flush),
     text: (message) => sync2(() => {
       log5.message(message);
     }),
     textChunk: (chunk) => Effect_exports.sync(() => {
-      text2.write(chunk);
+      text3.write(chunk);
     }),
     toolCall: (name, formattedArgs) => sync2(() => {
       log5.step(terminalStyle.toolCall(`${name}(${formattedArgs})`));
@@ -48850,9 +48915,9 @@ var checkPatchFileSymlinks = (paths, hostSymlinkAt2) => Effect_exports.gen(funct
   const patches = yield* Effect_exports.all(
     paths.map(
       (path2) => Effect_exports.async((resume2) => {
-        readFile(path2, "utf8", (error3, text2) => {
+        readFile(path2, "utf8", (error3, text3) => {
           resume2(
-            error3 === null ? Effect_exports.succeed(text2) : Effect_exports.fail(refusal2(path2, "the patch can't be read"))
+            error3 === null ? Effect_exports.succeed(text3) : Effect_exports.fail(refusal2(path2, "the patch can't be read"))
           );
         });
       })
@@ -49666,8 +49731,8 @@ var ownCommondirIn = (commonDir) => Effect_exports.gen(function* () {
   yield* ensureFile(commondir, "./\n");
   const stat5 = yield* statOf2(commondir);
   if (Option_exports.isSome(stat5) && stat5.value.isFile()) {
-    const text2 = yield* readText2(commondir);
-    if (Option_exports.isSome(text2) && (text2.value === "." || text2.value === ".\n")) {
+    const text3 = yield* readText2(commondir);
+    if (Option_exports.isSome(text3) && (text3.value === "." || text3.value === ".\n")) {
       yield* replaceFile(commondir, "./\n");
     }
   }
@@ -49737,7 +49802,7 @@ var controlPathsOf = (dir3) => Effect_exports.gen(function* () {
   const pointer = yield* readText2(dotGit);
   const gitdir = pointer.pipe(
     Option_exports.flatMap(
-      (text2) => Option_exports.fromNullable(GITDIR_LINE2.exec(text2.trim())?.groups?.["path"])
+      (text3) => Option_exports.fromNullable(GITDIR_LINE2.exec(text3.trim())?.groups?.["path"])
     )
   );
   return Option_exports.isSome(gitdir) ? yield* linkedWorktreeControlPaths(dir3, gitdir.value) : [];
@@ -76183,10 +76248,10 @@ var parseCodexStreamLine = (line) => {
       return [{ type: "session_id", sessionId: obj.thread_id }];
     }
     if (obj.type === "item.completed" && obj.item?.type === "agent_message" && typeof obj.item.text === "string") {
-      const { text: text2 } = obj.item;
+      const { text: text3 } = obj.item;
       return [
-        { type: "text", text: text2 },
-        { type: "result", result: text2 }
+        { type: "text", text: text3 },
+        { type: "result", result: text3 }
       ];
     }
     if (obj.type === "item.started" && obj.item?.type === "command_execution" && typeof obj.item.command === "string") {
@@ -76446,9 +76511,9 @@ var expandBlock = (block2, sandbox3, cwd) => Effect_exports.gen(function* () {
 var spliceOutputs = (prompt, expanded) => {
   let result2 = "";
   let cursor22 = 0;
-  for (const { index, text: text2, output } of expanded) {
+  for (const { index, text: text22, output } of expanded) {
     result2 += prompt.slice(cursor22, index) + output;
-    cursor22 = index + text2.length;
+    cursor22 = index + text22.length;
   }
   result2 += prompt.slice(cursor22);
   return result2.replaceAll(SHELL_BLOCK_MARKER, "");
@@ -76492,11 +76557,11 @@ var TextDeltaBuffer = class {
   constructor(onFlush) {
     this.onFlush = onFlush;
   }
-  write(text2) {
-    if (text2.length === 0) {
+  write(text22) {
+    if (text22.length === 0) {
       return;
     }
-    this.buffer += text2;
+    this.buffer += text22;
     this.clearTimer();
     if (this.shouldFlush()) {
       this.doFlush();
@@ -76531,9 +76596,9 @@ var TextDeltaBuffer = class {
     if (this.buffer.length === 0) {
       return;
     }
-    const text2 = this.buffer;
+    const text22 = this.buffer;
     this.buffer = "";
-    this.onFlush(text2);
+    this.onFlush(text22);
   }
   clearTimer() {
     if (this.timer !== null) {
@@ -76819,8 +76884,8 @@ var orchestrate = (options) => {
                 })
               );
             });
-            const onText = (text2) => {
-              textBuffer.write(text2);
+            const onText = (text22) => {
+              textBuffer.write(text22);
             };
             const onToolCall = (name, formattedArgs) => {
               textBuffer.flush();
@@ -77016,14 +77081,14 @@ var resolvePrompt = (options) => {
   }
   return Effect_exports.gen(function* () {
     const fs = yield* FileSystem_exports.FileSystem;
-    const text2 = yield* fs.readFileString(promptFile).pipe(
+    const text22 = yield* fs.readFileString(promptFile).pipe(
       Effect_exports.mapError(
         (e) => new PromptError({
           message: `Failed to read prompt from ${promptFile}: ${String(e)}`
         })
       )
     );
-    return { text: text2, source: "template" };
+    return { text: text22, source: "template" };
   });
 };
 var ESCAPES = {
@@ -77099,7 +77164,7 @@ var BUILT_IN_PROMPT_ARG_KEYS = [
   "TARGET_BRANCH"
 ];
 var PLACEHOLDER_PATTERN = /\{\{\s*(?<key>[A-Za-z_][A-Za-z0-9_]*)\s*\}\}/gu;
-var placeholderKeys = (text2) => [...text2.matchAll(PLACEHOLDER_PATTERN)].map((m) => m.groups?.["key"] ?? "");
+var placeholderKeys = (text22) => [...text22.matchAll(PLACEHOLDER_PATTERN)].map((m) => m.groups?.["key"] ?? "");
 var validateNoArgsWithInlinePrompt = (args2) => {
   if (Object.keys(args2).length === 0) {
     return Effect_exports.void;
@@ -77336,7 +77401,7 @@ var resolveSandboxPrompt = (options) => Effect_exports.gen(function* () {
     return { text: resolved.text, isInline };
   }
   yield* validateNoBuiltInArgOverride(userArgs);
-  const text2 = yield* substitutePromptArgs(
+  const text22 = yield* substitutePromptArgs(
     resolved.text,
     {
       SOURCE_BRANCH: options.branch,
@@ -77345,7 +77410,7 @@ var resolveSandboxPrompt = (options) => Effect_exports.gen(function* () {
     },
     new Set(BUILT_IN_PROMPT_ARG_KEYS)
   );
-  return { text: text2, isInline };
+  return { text: text22, isInline };
 });
 var runPromise32 = unwrapping(Effect_exports.runPromise);
 var withAgentEnv = (agent, sandboxProviderEnv) => {
@@ -78837,12 +78902,83 @@ var forceRemoveContainer = async (runtime5, containerId) => {
 // src/adapters/shell-quote.ts
 var shellQuote2 = (value2) => `'${value2.replaceAll("'", "'\\''")}'`;
 
+// src/adapters/antigravity-answering-model.ts
+var ANSWERING_MODEL_READER = `
+const emit = (fields) => console.log(JSON.stringify({ event: ${JSON.stringify(ANTIGRAVITY_MODEL_EVENT)}, ...fields }));
+const varint = (bytes, at) => {
+  let value = 0, scale = 1, i = at, byte;
+  do {
+    if (i >= bytes.length) throw new Error("truncated record");
+    byte = bytes[i++];
+    value += (byte & 127) * scale;
+    scale *= 128;
+  } while (byte > 127);
+  return [value, i];
+};
+const fields = (bytes, wanted) => {
+  const found = [];
+  let i = 0, key, size;
+  while (i < bytes.length) {
+    [key, i] = varint(bytes, i);
+    const wire = key % 8;
+    if (wire === 0) { [, i] = varint(bytes, i); continue; }
+    if (wire === 1) size = 8;
+    else if (wire === 5) size = 4;
+    else if (wire === 2) [size, i] = varint(bytes, i);
+    else throw new Error("unknown record format");
+    if (i + size > bytes.length) throw new Error("truncated record");
+    if (wire === 2 && Math.floor(key / 8) === wanted) found.push(bytes.subarray(i, i + size));
+    i += size;
+  }
+  return found;
+};
+try {
+  const { existsSync, readdirSync, statSync } = require("node:fs");
+  const { join } = require("node:path");
+  const { DatabaseSync } = require("node:sqlite");
+  const since = Number(process.argv[1]) * 1000;
+  const dir = join(require("node:os").homedir(), ".gemini/antigravity-cli/conversations");
+  const touched = (path) => existsSync(path) && statSync(path).mtimeMs >= since;
+  for (const name of readdirSync(dir).filter((file) => file.endsWith(".db"))) {
+    const path = join(dir, name);
+    if (!touched(path) && !touched(path + "-wal")) continue;
+    const conversation_id = name.slice(0, -3);
+    try {
+      const db = new DatabaseSync(path, { readOnly: true });
+      const models = db.prepare("SELECT data FROM gen_metadata ORDER BY idx").all()
+        .flatMap((row) => fields(row.data, 1))
+        .flatMap((generation) => fields(generation, 19))
+        .map((model) => Buffer.from(model).toString("utf8"));
+      db.close();
+      emit({ conversation_id, models: [...new Set(models)] });
+    } catch (error) {
+      emit({ conversation_id, error: "could not read the agy conversation store: " + error.message });
+    }
+  }
+} catch (error) {
+  emit({ error: "could not read the agy conversation store: " + error.message });
+}
+`.trim();
+var NODE_MISSING = JSON.stringify({
+  event: ANTIGRAVITY_MODEL_EVENT,
+  error: "Node.js is not installed in the sandbox image, so the agy conversation store cannot be read"
+});
+var withAnsweringModelReport = (agyCommand) => [
+  "agy_started=$(date +%s); agy_exit=0",
+  `${agyCommand} || agy_exit=$?`,
+  `if command -v node >/dev/null 2>&1; then node --no-warnings -e ${shellQuote2(ANSWERING_MODEL_READER)} "$agy_started" </dev/null; else echo ${shellQuote2(NODE_MISSING)}; fi`,
+  'exit "$agy_exit"'
+].join("\n");
+
 // src/adapters/antigravity.ts
-var ANTIGRAVITY_INLINE_SETTINGS = '{"modelProvider":"gemini"}';
-var asString = (value2) => typeof value2 === "string" ? value2 : void 0;
+var READ_ONLY_DENIED_ACTIONS = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"];
+var isReadOnly = (mode) => mode !== "implement" && mode !== "fix";
+var settingsFor = (mode) => JSON.stringify({
+  modelProvider: "gemini",
+  ...isReadOnly(mode) ? { permissions: { deny: READ_ONLY_DENIED_ACTIONS } } : {}
+});
 var asFiniteNumber = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
-var unique2 = (values) => [...new Set(values)];
-var antigravityStdin = (prompt) => `${JSON.stringify({ type: "user", message: { role: "user", content: prompt } })}
+var antigravityStdin = (prompt) => `${JSON.stringify({ event: "user", message: { role: "user", content: prompt } })}
 `;
 var buildAntigravityCommand = (invocation) => {
   const timeoutSeconds = Math.max(1, Math.ceil(invocation.limits.timeoutMs / 1e3));
@@ -78855,201 +78991,66 @@ var buildAntigravityCommand = (invocation) => {
     "--output-format",
     "stream-json",
     "--settings",
-    shellQuote2(ANTIGRAVITY_INLINE_SETTINGS),
+    shellQuote2(settingsFor(invocation.mode)),
     "--model",
     shellQuote2(invocation.modelId),
     ...invocation.effort !== void 0 ? ["--effort", invocation.effort] : [],
     "--print-timeout",
     `${timeoutSeconds}s`
   ];
-  if (invocation.mode === "implement" || invocation.mode === "fix") {
-    args2.push("--mode", "auto", "--dangerously-skip-permissions");
-  } else if (invocation.mode === "probe") {
-    args2.push("--mode", "plan", "--disable-slash-commands");
+  if (isReadOnly(invocation.mode)) {
+    args2.push("--disable-slash-commands");
   } else {
-    args2.push("--mode", "plan");
+    args2.push("--mode", "auto", "--dangerously-skip-permissions");
   }
   if (invocation.outputSchema !== void 0) {
     args2.push("--json-schema", shellQuote2(JSON.stringify(invocation.outputSchema)));
   }
-  return args2.join(" ");
+  return withAnsweringModelReport(args2.join(" "));
 };
-var parseAgyErrorLine = (line) => {
-  const trimmed2 = line.trim();
-  const jsonStart = trimmed2.indexOf("{");
-  if (jsonStart !== -1) {
-    try {
-      const parsed = JSON.parse(trimmed2.slice(jsonStart));
-      if (isRecord(parsed)) {
-        const message = asString(parsed.message) ?? trimmed2;
-        const code = asString(parsed.code) ?? asString(parsed.type);
-        return { message, ...code !== void 0 ? { code } : {} };
-      }
-    } catch {
-    }
-  }
-  return { message: trimmed2 };
-};
-var extractTokenBlock = (source) => {
-  const input = asFiniteNumber(source.input) ?? asFiniteNumber(source.input_tokens) ?? asFiniteNumber(source.inputTokens) ?? asFiniteNumber(source.prompt) ?? asFiniteNumber(source.prompt_token_count);
-  const output = asFiniteNumber(source.output) ?? asFiniteNumber(source.output_tokens) ?? asFiniteNumber(source.outputTokens) ?? asFiniteNumber(source.candidates) ?? asFiniteNumber(source.candidates_token_count);
-  const cacheRead = asFiniteNumber(source.cached) ?? asFiniteNumber(source.cached_input_tokens) ?? asFiniteNumber(source.cache_read_input_tokens) ?? asFiniteNumber(source.cacheReadInputTokens) ?? asFiniteNumber(source.cached_content_token_count) ?? 0;
-  const cacheCreation = asFiniteNumber(source.cache_creation_input_tokens) ?? asFiniteNumber(source.cacheCreationInputTokens) ?? 0;
-  const reasoning = asFiniteNumber(source.thoughts) ?? asFiniteNumber(source.thoughts_token_count) ?? asFiniteNumber(source.reasoning_tokens) ?? asFiniteNumber(source.reasoningTokens);
-  if (input === void 0 && output === void 0 && cacheRead === 0 && reasoning === void 0) {
-    return void 0;
-  }
+var extractUsage = (result2) => {
+  const usage = isRecord(result2?.usage) ? result2.usage : void 0;
+  const inputTokens = asFiniteNumber(usage?.input_tokens);
+  const outputTokens = asFiniteNumber(usage?.output_tokens);
+  if (inputTokens === void 0 || outputTokens === void 0) return void 0;
+  const cacheReadInputTokens = asFiniteNumber(usage?.cache_read_tokens) ?? 0;
+  const reasoningTokens = asFiniteNumber(usage?.thinking_tokens);
   return {
-    inputTokens: input ?? 0,
-    outputTokens: output ?? 0,
-    cacheReadInputTokens: cacheRead,
-    cacheCreationInputTokens: cacheCreation,
-    ...reasoning !== void 0 ? { reasoningTokens: reasoning } : {}
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens: 0,
+    ...reasoningTokens !== void 0 ? { reasoningTokens } : {},
+    totalTokens: inputTokens + outputTokens + cacheReadInputTokens
   };
 };
-var extractAntigravityUsage = (resultEvent) => {
-  if (resultEvent === void 0) return void 0;
-  const stats = isRecord(resultEvent.stats) ? resultEvent.stats : void 0;
-  const topCost = asFiniteNumber(resultEvent.total_cost_usd) ?? asFiniteNumber(resultEvent.cost_usd) ?? asFiniteNumber(stats?.total_cost_usd) ?? asFiniteNumber(stats?.cost_usd);
-  if (stats !== void 0 && isRecord(stats.models)) {
-    const byModel = [];
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadInputTokens = 0;
-    let cacheCreationInputTokens = 0;
-    let reasoningTokens = 0;
-    let hasReasoning = false;
-    let costSum = 0;
-    let hasCost = false;
-    for (const [modelId, rawModel] of Object.entries(stats.models)) {
-      if (!isRecord(rawModel)) continue;
-      const tokenSource = isRecord(rawModel.tokens) ? rawModel.tokens : rawModel;
-      const tokens = extractTokenBlock(tokenSource);
-      const cost = asFiniteNumber(rawModel.cost_usd) ?? asFiniteNumber(rawModel.costUSD);
-      if (cost !== void 0) {
-        costSum += cost;
-        hasCost = true;
-      }
-      if (tokens === void 0) continue;
-      inputTokens += tokens.inputTokens;
-      outputTokens += tokens.outputTokens;
-      cacheReadInputTokens += tokens.cacheReadInputTokens;
-      cacheCreationInputTokens += tokens.cacheCreationInputTokens;
-      if (tokens.reasoningTokens !== void 0) {
-        reasoningTokens += tokens.reasoningTokens;
-        hasReasoning = true;
-      }
-      const modelTotal = tokens.inputTokens + tokens.outputTokens + tokens.cacheReadInputTokens + tokens.cacheCreationInputTokens + (tokens.reasoningTokens ?? 0);
-      byModel.push({
-        modelId,
-        inputTokens: tokens.inputTokens,
-        outputTokens: tokens.outputTokens,
-        cacheReadInputTokens: tokens.cacheReadInputTokens,
-        cacheCreationInputTokens: tokens.cacheCreationInputTokens,
-        ...tokens.reasoningTokens !== void 0 ? { reasoningTokens: tokens.reasoningTokens } : {},
-        totalTokens: modelTotal,
-        ...cost !== void 0 ? { reportedCostUsd: cost } : {}
-      });
-    }
-    if (byModel.length > 0) {
-      const reportedCostUsd = topCost ?? (hasCost ? costSum : void 0);
-      return {
-        inputTokens,
-        outputTokens,
-        cacheReadInputTokens,
-        cacheCreationInputTokens,
-        ...hasReasoning ? { reasoningTokens } : {},
-        totalTokens: inputTokens + outputTokens + cacheReadInputTokens + cacheCreationInputTokens + (hasReasoning ? reasoningTokens : 0),
-        ...reportedCostUsd !== void 0 ? { reportedCostUsd } : {},
-        byModel
-      };
-    }
-  }
-  const usageSource = isRecord(resultEvent.usage) ? resultEvent.usage : stats;
-  if (usageSource !== void 0) {
-    const tokens = extractTokenBlock(usageSource);
-    const usageCost = topCost ?? asFiniteNumber(usageSource.total_cost_usd) ?? asFiniteNumber(usageSource.cost_usd) ?? asFiniteNumber(usageSource.costUSD);
-    if (tokens !== void 0) {
-      return {
-        ...tokens,
-        totalTokens: tokens.inputTokens + tokens.outputTokens + tokens.cacheReadInputTokens + tokens.cacheCreationInputTokens + (tokens.reasoningTokens ?? 0),
-        ...usageCost !== void 0 ? { reportedCostUsd: usageCost } : {}
-      };
-    }
-    if (usageCost !== void 0) {
-      return {
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheReadInputTokens: 0,
-        cacheCreationInputTokens: 0,
-        totalTokens: 0,
-        reportedCostUsd: usageCost
-      };
-    }
-  }
-  return void 0;
-};
-var extractAntigravityEvidence = (events, resultEvent) => {
-  const init = events.find((e) => e.type === "init");
-  const clientVersion = asString(init?.cli_version) ?? asString(init?.version) ?? asString(resultEvent?.cli_version);
-  const sessionId = asString(init?.session_id) ?? asString(resultEvent?.session_id);
-  const answeredBy = [];
-  for (const event of events) {
-    if (event.type === "assistant" || event.type === "message" && event.role === "assistant") {
-      const model = asString(event.model) ?? (isRecord(event.message) ? asString(event.message.model) : void 0);
-      if (model !== void 0 && model !== "") answeredBy.push(model);
-    }
-  }
-  const resultModel = asString(resultEvent?.model);
-  if (resultModel !== void 0 && resultModel !== "") {
-    answeredBy.push(resultModel);
-  }
-  const usageFor = [];
-  if (resultEvent !== void 0 && isRecord(resultEvent.stats) && isRecord(resultEvent.stats.models)) {
-    for (const modelId of Object.keys(resultEvent.stats.models)) {
-      usageFor.push(modelId);
-    }
-  }
-  if (resultModel !== void 0 && resultModel !== "" && !usageFor.includes(resultModel)) {
-    usageFor.push(resultModel);
-  }
-  const turns = asFiniteNumber(resultEvent?.num_turns) ?? asFiniteNumber(resultEvent?.turns);
+var extractEvidence = (run6) => {
+  const turns = asFiniteNumber(run6.result?.num_turns);
   return {
-    ...clientVersion !== void 0 ? { clientVersion } : {},
-    ...sessionId !== void 0 ? { sessionId } : {},
-    answeredBy: unique2(answeredBy),
-    usageFor: unique2(usageFor),
+    ...run6.conversationId !== void 0 ? { sessionId: run6.conversationId } : {},
+    answeredBy: run6.answeredBy,
+    usageFor: [],
     ...turns !== void 0 ? { turns } : {}
   };
 };
 var parseAntigravityStreamLine = (line) => {
-  const trimmed2 = line.trim();
-  if (trimmed2 === "") return [];
-  if (trimmed2.includes("AGY_ERROR")) {
-    return [{ type: "error", message: parseAgyErrorLine(trimmed2).message }];
-  }
-  if (!trimmed2.startsWith("{")) return [];
+  const agyError = parseAgyErrorLine(line);
+  if (agyError !== void 0) return [{ type: "error", message: agyError.message }];
+  if (!line.trimStart().startsWith("{")) return [];
   let value2;
   try {
-    value2 = JSON.parse(trimmed2);
+    value2 = JSON.parse(line);
   } catch {
     return [];
   }
   if (!isRecord(value2)) return [];
-  if (value2.type === "init" && typeof value2.session_id === "string") {
-    return [{ type: "session_id", sessionId: value2.session_id }];
+  if (value2.event === "init" && typeof value2.conversation_id === "string") {
+    return [{ type: "session_id", sessionId: value2.conversation_id }];
   }
-  if (value2.type === "error") {
-    const errObj2 = isRecord(value2.error) ? value2.error : value2;
-    const message = asString(errObj2.message) ?? "antigravity error";
-    return [{ type: "error", message }];
-  }
-  if (value2.type !== "result") return [];
-  if (value2.status === "success" && typeof value2.response === "string") {
-    return [{ type: "result", result: value2.response }];
-  }
-  const errObj = isRecord(value2.error) ? value2.error : void 0;
-  return [{ type: "error", message: asString(errObj?.message) ?? `status ${String(value2.status)}` }];
+  if (value2.event !== "result" || !isRecord(value2.result)) return [];
+  const outcome = readAntigravityResult(value2.result);
+  if (outcome === void 0) return [{ type: "error", message: "antigravity returned an empty answer" }];
+  return outcome.kind === "answer" ? [{ type: "result", result: outcome.text }] : [{ type: "error", message: outcome.message }];
 };
 var antigravityAdapter = {
   id: "antigravity",
@@ -79072,175 +79073,64 @@ var antigravityAdapter = {
     return parseAntigravityStreamLine(line);
   },
   parseOutput(raw, invocation) {
-    const limitReport = buildLimitReport("antigravity", invocation.limits, invocation.registry);
-    const events = parseJsonObjectLines(raw.lines);
-    const resultEvent = events.findLast((e) => e.type === "result");
-    const evidence = extractAntigravityEvidence(events, resultEvent);
-    const usage = extractAntigravityUsage(resultEvent);
-    const durationPart = raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {};
-    const usagePart = usage !== void 0 ? { usage } : {};
+    const run6 = readAntigravityRun(raw.lines);
+    const usage = extractUsage(run6.result);
+    const common = {
+      harness: "antigravity",
+      evidence: extractEvidence(run6),
+      ...usage !== void 0 ? { usage } : {},
+      limitReport: buildLimitReport("antigravity", invocation.limits, invocation.registry),
+      ...raw.durationMs !== void 0 ? { durationMs: raw.durationMs } : {}
+    };
+    const fail9 = (errorCode, detail) => ({
+      ok: false,
+      errorCode,
+      detail,
+      ...common
+    });
     if (raw.timedOut) {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: "timeout",
-        detail: raw.error ?? `antigravity exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
+      return fail9("timeout", raw.error ?? `antigravity exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`);
     }
-    const agyErrorLine = raw.lines.find((line) => line.includes("AGY_ERROR"));
-    if (agyErrorLine !== void 0) {
-      const { message, code } = parseAgyErrorLine(agyErrorLine);
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(message, code),
-        detail: message,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
+    const { outcome } = run6;
+    if (outcome?.kind === "error") {
+      return fail9(classifyHarnessErrorText(outcome.message, outcome.code), outcome.message);
     }
-    const errorEvent = events.find((e) => e.type === "error");
-    if (errorEvent !== void 0) {
-      const errObj = isRecord(errorEvent.error) ? errorEvent.error : errorEvent;
-      const message = asString(errObj.message) ?? "antigravity error";
-      const code = asString(errObj.code) ?? asString(errObj.type);
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(message, code),
-        detail: message,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    if (resultEvent !== void 0) {
-      if (resultEvent.status !== "success") {
-        const errObj = isRecord(resultEvent.error) ? resultEvent.error : void 0;
-        const message = asString(errObj?.message) ?? asString(resultEvent.error) ?? `status ${String(resultEvent.status)}`;
-        const code = asString(errObj?.code) ?? asString(errObj?.type);
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: classifyHarnessErrorText(message, code),
-          detail: message,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
+    if (outcome === void 0) {
+      if (run6.result !== void 0) {
+        return fail9("malformed-result", "antigravity result event contained neither response text nor structured_output");
       }
-      const rawText = asString(resultEvent.response);
-      const nativeStructured = resultEvent.structured_output;
-      if (rawText === void 0 && nativeStructured === void 0) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "malformed-result",
-          detail: "antigravity result event contained neither response text nor structured_output",
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
+      const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
+      if (fallbackText !== "") return fail9(classifyHarnessErrorText(fallbackText), fallbackText);
       if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "provider-error",
-          detail: `antigravity reported a result but exited with code ${raw.exitCode}`,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
+        return fail9("provider-error", `antigravity exited with code ${raw.exitCode} and produced no result`);
       }
-      if (invocation.verifyAnsweringModel !== false) {
-        const modelCheck = verifyAnsweringModel(
-          invocation.modelId,
-          evidence,
-          invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
-        );
-        if (!modelCheck.ok) {
-          return {
-            ok: false,
-            harness: "antigravity",
-            errorCode: modelCheck.errorCode,
-            detail: modelCheck.detail,
-            evidence,
-            ...usagePart,
-            limitReport,
-            ...durationPart
-          };
-        }
-      }
-      const outputText = rawText ?? JSON.stringify(nativeStructured);
-      const structured = resolveStructuredOutput(outputText, nativeStructured, invocation.outputSchema !== void 0);
-      if (!structured.ok) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "malformed-result",
-          detail: structured.detail,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart
-        };
-      }
-      return {
-        ok: true,
-        harness: "antigravity",
-        output: outputText,
-        ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
-    }
-    const fallbackText = [raw.error, raw.stderr].filter((s) => s !== void 0 && s.trim() !== "").join(" ");
-    if (fallbackText !== "") {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(fallbackText),
-        detail: fallbackText,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
+      return fail9("malformed-result", "no antigravity result event could be parsed from output");
     }
     if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: "provider-error",
-        detail: `antigravity exited with code ${raw.exitCode} and produced no result`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart
-      };
+      return fail9("provider-error", `antigravity reported a result but exited with code ${raw.exitCode}`);
     }
+    if (invocation.verifyAnsweringModel !== false) {
+      const modelCheck = verifyAnsweringModel(
+        invocation.modelId,
+        common.evidence,
+        invocation.effort !== void 0 ? { expectedEffort: invocation.effort } : void 0
+      );
+      if (!modelCheck.ok) {
+        const reason = run6.modelUnreadReason === void 0 ? "" : ` (${run6.modelUnreadReason})`;
+        return fail9(modelCheck.errorCode, `${modelCheck.detail}${reason}`);
+      }
+    }
+    const structured = resolveStructuredOutput(
+      outcome.text,
+      outcome.structuredOutput,
+      invocation.outputSchema !== void 0
+    );
+    if (!structured.ok) return fail9("malformed-result", structured.detail);
     return {
-      ok: false,
-      harness: "antigravity",
-      errorCode: "malformed-result",
-      detail: "no antigravity result event could be parsed from output",
-      evidence,
-      ...usagePart,
-      limitReport,
-      ...durationPart
+      ok: true,
+      output: outcome.text,
+      ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
+      ...common
     };
   }
 };
@@ -79248,9 +79138,9 @@ var antigravityAdapter = {
 // src/adapters/claude-code.ts
 var CLAUDE_PROBE_ARGS = ["--tools", "", "--strict-mcp-config", "--no-session-persistence"];
 var SYNTHETIC_MODEL = "<synthetic>";
-var asString2 = (value2) => typeof value2 === "string" ? value2 : void 0;
+var asString = (value2) => typeof value2 === "string" ? value2 : void 0;
 var asFiniteNumber2 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
-var unique3 = (values) => [...new Set(values)];
+var unique2 = (values) => [...new Set(values)];
 var buildClaudeProvider = (invocation) => {
   const extraArgs = [];
   if (invocation.mode === "probe") {
@@ -79368,18 +79258,18 @@ var extractClaudeUsage = (events, resultEvent) => {
 var extractClaudeEvidence = (events, resultEvent) => {
   const init = events.find((e) => e.type === "system" && e.subtype === "init");
   const answeredBy = events.flatMap((e) => {
-    const model = e.type === "assistant" && isRecord(e.message) ? asString2(e.message.model) : void 0;
+    const model = e.type === "assistant" && isRecord(e.message) ? asString(e.message.model) : void 0;
     return model !== void 0 && model !== "" && model !== SYNTHETIC_MODEL ? [model] : [];
   });
   const usageFor = resultEvent !== void 0 && isRecord(resultEvent.modelUsage) ? Object.keys(resultEvent.modelUsage) : [];
-  const clientVersion = asString2(init?.claude_code_version);
-  const sessionId = asString2(init?.session_id) ?? asString2(resultEvent?.session_id);
+  const clientVersion = asString(init?.claude_code_version);
+  const sessionId = asString(init?.session_id) ?? asString(resultEvent?.session_id);
   const turns = asFiniteNumber2(resultEvent?.num_turns);
   return {
     ...clientVersion !== void 0 ? { clientVersion } : {},
     ...sessionId !== void 0 ? { sessionId } : {},
-    answeredBy: unique3(answeredBy),
-    usageFor: unique3(usageFor),
+    answeredBy: unique2(answeredBy),
+    usageFor: unique2(usageFor),
     ...turns !== void 0 ? { turns } : {}
   };
 };
@@ -79442,15 +79332,15 @@ var claudeCodeAdapter = {
       };
     }
     if (resultEvent !== void 0) {
-      const subtype = asString2(resultEvent.subtype);
+      const subtype = asString(resultEvent.subtype);
       if (resultEvent.is_error === true || subtype !== "success") {
-        const text2 = asString2(resultEvent.result) ?? subtype ?? "claude-code returned an error result";
-        const apiErrorType = asString2(resultEvent.api_error_type) ?? asString2(resultEvent.api_error) ?? subtype;
-        const detail = asString2(resultEvent.api_error_type) !== void 0 ? `${text2} (${String(resultEvent.api_error_type)})` : text2;
+        const text3 = asString(resultEvent.result) ?? subtype ?? "claude-code returned an error result";
+        const apiErrorType = asString(resultEvent.api_error_type) ?? asString(resultEvent.api_error) ?? subtype;
+        const detail = asString(resultEvent.api_error_type) !== void 0 ? `${text3} (${String(resultEvent.api_error_type)})` : text3;
         return {
           ok: false,
           harness: "claude-code",
-          errorCode: classifyHarnessErrorText(text2, apiErrorType),
+          errorCode: classifyHarnessErrorText(text3, apiErrorType),
           detail,
           evidence,
           ...usagePart,
@@ -79458,7 +79348,7 @@ var claudeCodeAdapter = {
           ...durationPart
         };
       }
-      const rawText = asString2(resultEvent.result);
+      const rawText = asString(resultEvent.result);
       const nativeStructured = resultEvent.structured_output;
       if (rawText === void 0 && nativeStructured === void 0) {
         return {
@@ -79567,9 +79457,9 @@ var claudeCodeAdapter = {
 };
 
 // src/adapters/codex.ts
-var asString3 = (value2) => typeof value2 === "string" ? value2 : void 0;
+var asString2 = (value2) => typeof value2 === "string" ? value2 : void 0;
 var asFiniteNumber3 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
-var unique4 = (values) => [...new Set(values)];
+var unique3 = (values) => [...new Set(values)];
 var isReadOnlyMode = (mode) => mode === "review" || mode === "probe" || mode === "pr-writer";
 var buildCodexCommand = (invocation) => {
   const extraArgs = ["--ephemeral"];
@@ -79620,15 +79510,15 @@ var buildCodexCommand = (invocation) => {
 };
 var extractCodexErrorDetails = (event) => {
   if (event.type === "error") {
-    const message = asString3(event.message) ?? (isRecord(event.error) ? asString3(event.error.message) : void 0) ?? "codex error";
-    const code = asString3(event.code) ?? (isRecord(event.error) ? asString3(event.error.code) ?? asString3(event.error.type) : void 0);
+    const message = asString2(event.message) ?? (isRecord(event.error) ? asString2(event.error.message) : void 0) ?? "codex error";
+    const code = asString2(event.code) ?? (isRecord(event.error) ? asString2(event.error.code) ?? asString2(event.error.type) : void 0);
     return { message, ...code !== void 0 ? { code } : {} };
   }
   const err = event.error;
   if (typeof err === "string") return { message: err };
   if (isRecord(err)) {
-    const message = asString3(err.message) ?? asString3(err.type) ?? JSON.stringify(err);
-    const code = asString3(err.code) ?? asString3(err.type);
+    const message = asString2(err.message) ?? asString2(err.type) ?? JSON.stringify(err);
+    const code = asString2(err.code) ?? asString2(err.type);
     return { message, ...code !== void 0 ? { code } : {} };
   }
   return { message: "codex turn failed" };
@@ -79686,18 +79576,18 @@ var extractCodexUsage = (events) => {
 };
 var extractCodexEvidence = (events) => {
   const threadStart = events.find((e) => e.type === "thread.started");
-  const sessionId = asString3(threadStart?.thread_id);
-  const clientVersion = asString3(threadStart?.cli_version) ?? asString3(threadStart?.codex_version);
+  const sessionId = asString2(threadStart?.thread_id);
+  const clientVersion = asString2(threadStart?.cli_version) ?? asString2(threadStart?.codex_version);
   const answeredBy = [];
   const usageFor = [];
   let turns = 0;
   for (const event of events) {
     if (event.type === "item.completed" && isRecord(event.item) && event.item.type === "agent_message") {
-      const model = asString3(event.item.model) ?? asString3(event.model);
+      const model = asString2(event.item.model) ?? asString2(event.model);
       if (model !== void 0 && model !== "") answeredBy.push(model);
     } else if (event.type === "turn.completed") {
       turns += 1;
-      const model = asString3(event.model) ?? (isRecord(event.response) ? asString3(event.response.model) : void 0);
+      const model = asString2(event.model) ?? (isRecord(event.response) ? asString2(event.response.model) : void 0);
       if (model !== void 0 && model !== "") {
         answeredBy.push(model);
         usageFor.push(model);
@@ -79707,7 +79597,7 @@ var extractCodexEvidence = (events) => {
         for (const key of Object.keys(usageMap)) usageFor.push(key);
       }
     } else if (event.type === "response.completed" && isRecord(event.response)) {
-      const model = asString3(event.response.model);
+      const model = asString2(event.response.model);
       if (model !== void 0 && model !== "") {
         answeredBy.push(model);
         usageFor.push(model);
@@ -79717,8 +79607,8 @@ var extractCodexEvidence = (events) => {
   return {
     ...clientVersion !== void 0 ? { clientVersion } : {},
     ...sessionId !== void 0 ? { sessionId } : {},
-    answeredBy: unique4(answeredBy),
-    usageFor: unique4(usageFor),
+    answeredBy: unique3(answeredBy),
+    usageFor: unique3(usageFor),
     ...turns > 0 ? { turns } : {}
   };
 };
@@ -79792,8 +79682,8 @@ var codexAdapter = {
     const lastMessage = events.findLast(
       (e) => e.type === "item.completed" && isRecord(e.item) && e.item.type === "agent_message"
     );
-    const text2 = lastMessage !== void 0 && isRecord(lastMessage.item) ? asString3(lastMessage.item.text) : void 0;
-    if (completed && text2 !== void 0) {
+    const text3 = lastMessage !== void 0 && isRecord(lastMessage.item) ? asString2(lastMessage.item.text) : void 0;
+    if (completed && text3 !== void 0) {
       if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
         return {
           ok: false,
@@ -79825,7 +79715,7 @@ var codexAdapter = {
           };
         }
       }
-      const structured = resolveStructuredOutput(text2, void 0, invocation.outputSchema !== void 0);
+      const structured = resolveStructuredOutput(text3, void 0, invocation.outputSchema !== void 0);
       if (!structured.ok) {
         return {
           ok: false,
@@ -79841,7 +79731,7 @@ var codexAdapter = {
       return {
         ok: true,
         harness: "codex",
-        output: text2,
+        output: text3,
         ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
         evidence,
         ...usagePart,
@@ -79920,10 +79810,10 @@ var OPENCODE_TOOL_ARG_FIELDS = {
   task: "description"
 };
 var OPENROUTER_UNAVAILABLE_PATTERN = /no endpoints found|zero data retention|not a valid model|providermodelnotfound|modelnotfound/i;
-var asString4 = (value2) => typeof value2 === "string" ? value2 : void 0;
+var asString3 = (value2) => typeof value2 === "string" ? value2 : void 0;
 var asNonEmptyString2 = (value2) => typeof value2 === "string" && value2.trim() !== "" ? value2.trim() : void 0;
 var asFiniteNumber4 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
-var unique5 = (values) => [...new Set(values)];
+var unique4 = (values) => [...new Set(values)];
 var sumUsd = (value2) => Number(value2.toPrecision(12));
 var stripOpenRouterPrefix = (modelId) => {
   const trimmed2 = modelId.trim();
@@ -80003,7 +79893,7 @@ var extractOpenCodeError = (event) => {
   }
   const errObj = isRecord(rawErr) ? rawErr : void 0;
   const dataObj = errObj !== void 0 && isRecord(errObj.data) ? errObj.data : void 0;
-  const bodyDetails = parseNestedResponseBody(asString4(dataObj?.responseBody) ?? asString4(errObj?.responseBody));
+  const bodyDetails = parseNestedResponseBody(asString3(dataObj?.responseBody) ?? asString3(errObj?.responseBody));
   const name = asNonEmptyString2(errObj?.name);
   const primaryMessage = asNonEmptyString2(dataObj?.message) ?? asNonEmptyString2(errObj?.message) ?? asNonEmptyString2(event.message);
   const bodyMessage = bodyDetails.message;
@@ -80209,8 +80099,8 @@ var extractOpenCodeEvidence = (events) => {
   return {
     ...clientVersion !== void 0 ? { clientVersion } : {},
     ...sessionId !== void 0 ? { sessionId } : {},
-    answeredBy: unique5(answeredBy),
-    usageFor: unique5(usageFor),
+    answeredBy: unique4(answeredBy),
+    usageFor: unique4(usageFor),
     ...turns > 0 ? { turns } : {}
   };
 };
@@ -80224,9 +80114,9 @@ var extractFinalStepText = (events) => {
     }
     if (event.type === "text") {
       const part = isRecord(event.part) ? event.part : void 0;
-      const text2 = part !== void 0 ? asString4(part.text) : asString4(event.text);
-      if (text2 !== void 0) {
-        currentStepChunks.push(text2);
+      const text3 = part !== void 0 ? asString3(part.text) : asString3(event.text);
+      if (text3 !== void 0) {
+        currentStepChunks.push(text3);
         const joined = currentStepChunks.join("");
         if (joined !== "") {
           lastNonEmptyText = joined;
@@ -80358,8 +80248,8 @@ var opencodeAdapter = {
           ...durationPart
         };
       }
-      const text2 = extractFinalStepText(events);
-      if (text2 !== void 0) {
+      const text3 = extractFinalStepText(events);
+      if (text3 !== void 0) {
         if (raw.exitCode !== void 0 && raw.exitCode !== 0) {
           return {
             ok: false,
@@ -80391,7 +80281,7 @@ var opencodeAdapter = {
             };
           }
         }
-        const structured = resolveStructuredOutput(text2, void 0, invocation.outputSchema !== void 0);
+        const structured = resolveStructuredOutput(text3, void 0, invocation.outputSchema !== void 0);
         if (!structured.ok) {
           return {
             ok: false,
@@ -80407,7 +80297,7 @@ var opencodeAdapter = {
         return {
           ok: true,
           harness: "opencode",
-          output: text2,
+          output: text3,
           ...structured.structuredOutput !== void 0 ? { structuredOutput: structured.structuredOutput } : {},
           evidence,
           ...usagePart,
@@ -81011,22 +80901,22 @@ var parseSkillPin = (raw) => {
   }
   return { source, commit, skills: parsed, localSkills: parsedLocal };
 };
-var sha256Hex = (text2) => createHash("sha256").update(text2, "utf8").digest("hex");
+var sha256Hex = (text3) => createHash("sha256").update(text3, "utf8").digest("hex");
 var verifySkillEntries = (entries, read2, problems) => entries.map((skill) => ({
   name: skill.name,
   files: skill.files.map((file) => {
-    let text2 = "";
+    let text3 = "";
     try {
-      text2 = read2(file.path);
+      text3 = read2(file.path);
     } catch {
       problems.push(`${file.path} could not be read.`);
-      return { path: file.path, text: text2 };
+      return { path: file.path, text: text3 };
     }
-    const actual = sha256Hex(text2);
+    const actual = sha256Hex(text3);
     if (actual !== file.sha256) {
       problems.push(`${file.path} does not match its pinned checksum.`);
     }
-    return { path: file.path, text: text2 };
+    return { path: file.path, text: text3 };
   })
 }));
 var loadPinnedSkills = (pin, read2) => {
@@ -81046,7 +80936,7 @@ var loadPinnedSkills = (pin, read2) => {
 var getPrWriterRules = (skills) => {
   const entry = skills.localSkills?.find((skill) => skill.name === "make-a-pr");
   if (entry === void 0 || entry.files.length === 0) return void 0;
-  return entry.files.map((file) => file.text.trim()).filter((text2) => text2 !== "").join("\n\n");
+  return entry.files.map((file) => file.text.trim()).filter((text3) => text3 !== "").join("\n\n");
 };
 var repoName = (source) => source.replace("https://github.com/", "");
 var renderPinnedSkills = (skills) => skills.skills.map(
@@ -81590,7 +81480,7 @@ var describePublished = (result2) => {
   }
 };
 var renderReasons = (reasons, secrets, heading) => reasons.flatMap((reason) => [heading(reason.code), "", "```text", fenceSafe(reason.detail, secrets), "```", ""]);
-var withoutMentions = (text2) => text2.replace(/@(?=[A-Za-z0-9])/g, "@\u200B");
+var withoutMentions = (text3) => text3.replace(/@(?=[A-Za-z0-9])/g, "@\u200B");
 var renderRemainingFindings = (findings, secrets) => {
   if (findings.length === 0) return [];
   const items = findings.flatMap((finding) => {
@@ -81656,15 +81546,15 @@ var MAX_REASON_CHARS = 1e3;
 var MAX_LISTED_FILES = 10;
 var blockedSignal = (reason) => `${BLOCKED_OPEN}${reason}${BLOCKED_CLOSE}`;
 var BUDGET_ERROR = /error_max_turns|error_max_budget|max[ _-]turns|budget/i;
-var readBlocked = (text2) => {
-  const start3 = text2.indexOf(BLOCKED_OPEN);
+var readBlocked = (text3) => {
+  const start3 = text3.indexOf(BLOCKED_OPEN);
   if (start3 >= 0) {
-    const end5 = text2.indexOf(BLOCKED_CLOSE, start3);
-    const raw = text2.slice(start3 + BLOCKED_OPEN.length, end5 < 0 ? void 0 : end5);
+    const end5 = text3.indexOf(BLOCKED_CLOSE, start3);
+    const raw = text3.slice(start3 + BLOCKED_OPEN.length, end5 < 0 ? void 0 : end5);
     const reason = raw.replace(/\s+/g, " ").trim().slice(0, MAX_REASON_CHARS);
     return reason === "" ? "the agent gave no reason" : reason;
   }
-  if (text2.includes(BLOCKED_PROMISE_SIGNAL)) {
+  if (text3.includes(BLOCKED_PROMISE_SIGNAL)) {
     return "the agent signalled BLOCKED";
   }
   return null;
@@ -81866,10 +81756,10 @@ var PLACEHOLDERS = [
   "SKILLS"
 ];
 var TITLE_BLOCK = "<ticket-title>{{TITLE}}</ticket-title>";
-var asData = (text2) => text2.replace(/<(?=\/?(?:ticket-|comment\b|parent-|repo-instructions|factory-blocked|promise))/gi, "&lt;");
-var oneLine = (text2) => text2.replace(/\s+/g, " ").trim();
-var cutComment = (text2, maxChars) => text2.length <= maxChars ? text2 : `${text2.slice(0, maxChars)}
-[cut here: ${String(text2.length - maxChars)} more characters in issue tracker]`;
+var asData = (text3) => text3.replace(/<(?=\/?(?:ticket-|comment\b|parent-|repo-instructions|factory-blocked|promise))/gi, "&lt;");
+var oneLine = (text3) => text3.replace(/\s+/g, " ").trim();
+var cutComment = (text3, maxChars) => text3.length <= maxChars ? text3 : `${text3.slice(0, maxChars)}
+[cut here: ${String(text3.length - maxChars)} more characters in issue tracker]`;
 var renderComments = (comments) => {
   const trusted = filterTrustedComments(comments);
   if (trusted.length === 0) return "No comments from maintainers.";
@@ -82165,10 +82055,10 @@ var MIN_COLLAPSED_RECORD_BUDGET = 512;
 var MAX_LISTED_CHANGED_FILES = 60;
 var TRUNCATION_NOTE = "\u2026 (truncated)";
 var CLOSING_KEYWORD_RE = /(?:[*_`]{1,3})?\b(close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?:[*_`]{1,3})?(?:\s*:\s*|\s+)((?:[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?#\d+|https?:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/issues\/\d+)\b/gi;
-var findClosingKeywords = (text2) => {
+var findClosingKeywords = (text3) => {
   const matches = [];
   CLOSING_KEYWORD_RE.lastIndex = 0;
-  for (const found of text2.matchAll(CLOSING_KEYWORD_RE)) {
+  for (const found of text3.matchAll(CLOSING_KEYWORD_RE)) {
     const match6 = found[0];
     const keyword = found[1] ?? "";
     const reference = found[2] ?? "";
@@ -82176,9 +82066,9 @@ var findClosingKeywords = (text2) => {
   }
   return matches;
 };
-var neutraliseClosingKeywords = (text2) => {
+var neutraliseClosingKeywords = (text3) => {
   const neutralised = [];
-  let current = text2;
+  let current = text3;
   for (let pass = 0; pass < 3; pass += 1) {
     const before = current;
     current = current.replace(CLOSING_KEYWORD_RE, (full, _keyword, reference) => {
@@ -82189,19 +82079,19 @@ var neutraliseClosingKeywords = (text2) => {
   }
   return { text: current, neutralised };
 };
-var defuseMentions = (text2) => text2.replace(/(^|[^A-Za-z0-9_])@(?=[A-Za-z0-9])/g, "$1@\u200B");
-var escapeDetailsTags = (text2) => text2.replace(/<(\/?\s*(?:details|summary)\b[^>]*?)>/gi, "&lt;$1&gt;");
-var truncateCleanly = (text2, maxChars) => {
-  if (text2.length <= maxChars) return text2;
+var defuseMentions = (text3) => text3.replace(/(^|[^A-Za-z0-9_])@(?=[A-Za-z0-9])/g, "$1@\u200B");
+var escapeDetailsTags = (text3) => text3.replace(/<(\/?\s*(?:details|summary)\b[^>]*?)>/gi, "&lt;$1&gt;");
+var truncateCleanly = (text3, maxChars) => {
+  if (text3.length <= maxChars) return text3;
   if (maxChars <= TRUNCATION_NOTE.length + 1) {
-    return text2.slice(0, Math.max(0, maxChars));
+    return text3.slice(0, Math.max(0, maxChars));
   }
   const budget = maxChars - TRUNCATION_NOTE.length - 1;
-  return `${text2.slice(0, budget).trimEnd()} ${TRUNCATION_NOTE}`;
+  return `${text3.slice(0, budget).trimEnd()} ${TRUNCATION_NOTE}`;
 };
-var redactThenTruncate = (text2, secrets, maxChars) => truncateCleanly(redactSecrets(text2, secrets), maxChars);
-var sanitiseUntrustedInline = (text2, secrets, maxChars) => escapeDetailsTags(defuseMentions(redactThenTruncate(text2, secrets, maxChars)));
-var fenceSafeText = (text2, secrets, maxChars) => escapeDetailsTags(defuseMentions(redactThenTruncate(text2, secrets, maxChars))).trimEnd().replaceAll("```", "'''");
+var redactThenTruncate = (text3, secrets, maxChars) => truncateCleanly(redactSecrets(text3, secrets), maxChars);
+var sanitiseUntrustedInline = (text3, secrets, maxChars) => escapeDetailsTags(defuseMentions(redactThenTruncate(text3, secrets, maxChars)));
+var fenceSafeText = (text3, secrets, maxChars) => escapeDetailsTags(defuseMentions(redactThenTruncate(text3, secrets, maxChars))).trimEnd().replaceAll("```", "'''");
 var isFenceDelimiter = (line) => /^\s*(?:`{3,}|~{3,})/.test(line);
 var validateMakeAPrBody = (body) => {
   const lines = body.replace(/\r\n/g, "\n").split("\n");
@@ -82691,7 +82581,7 @@ var PR_COPY_JSON_SCHEMA = {
     body: { type: "string", minLength: 1 }
   }
 };
-var defusePrWriterData = (text2) => text2.replace(
+var defusePrWriterData = (text3) => text3.replace(
   /<(\/?(?:ticket-|pr-title|pr-body|diff-stat|diff\b|commit-messages|review-outcome|verdict|promise|factory-blocked))/gi,
   "&lt;$1"
 );
@@ -82838,12 +82728,12 @@ var parsePrWriterOutput = (input) => {
     }
     return { ok: true, title, body };
   }
-  const text2 = (input.text ?? "").trim();
-  if (text2 === "") {
+  const text3 = (input.text ?? "").trim();
+  if (text3 === "") {
     return { ok: false, reason: "pr-writer produced empty output" };
   }
-  const titleMatches = [...text2.matchAll(/<pr-title>([\s\S]*?)<\/pr-title>/gi)];
-  const bodyMatches = [...text2.matchAll(/<pr-body>([\s\S]*?)<\/pr-body>/gi)];
+  const titleMatches = [...text3.matchAll(/<pr-title>([\s\S]*?)<\/pr-title>/gi)];
+  const bodyMatches = [...text3.matchAll(/<pr-body>([\s\S]*?)<\/pr-body>/gi)];
   const lastTitle = titleMatches.at(-1)?.[1]?.trim();
   const lastBody = bodyMatches.at(-1)?.[1]?.trim();
   if (lastTitle !== void 0 && lastBody !== void 0) {
@@ -82852,16 +82742,16 @@ var parsePrWriterOutput = (input) => {
     }
     return { ok: true, title: lastTitle, body: lastBody };
   }
-  if (text2.startsWith("{")) {
+  if (text3.startsWith("{")) {
     try {
-      const parsed = JSON.parse(text2);
+      const parsed = JSON.parse(text3);
       return parsePrWriterOutput({ structuredOutput: parsed });
     } catch (error3) {
       const msg = error3 instanceof Error ? error3.message : String(error3);
       return { ok: false, reason: `pr-writer emitted invalid JSON: ${msg}` };
     }
   }
-  const fencedMatches = [...text2.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
+  const fencedMatches = [...text3.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)];
   const lastFenced = fencedMatches.at(-1)?.[1]?.trim();
   if (lastFenced !== void 0 && lastFenced.startsWith("{")) {
     try {
@@ -82982,8 +82872,8 @@ var normaliseSeverity = (value2) => {
   const lowered = value2.trim().toLowerCase();
   return isFindingSeverity(lowered) ? lowered : void 0;
 };
-var extractJsonCandidate = (text2) => {
-  const trimmed2 = text2.trim();
+var extractJsonCandidate = (text3) => {
+  const trimmed2 = text3.trim();
   if (trimmed2 === "") {
     return { ok: false, reason: "reviewer produced empty output" };
   }
@@ -83664,13 +83554,13 @@ var MAX_DIFF_CHARS = 8e4;
 var MAX_FIX_RESPONSE_CHARS = 12e3;
 var MAX_COMMENT_CHARS2 = 4e3;
 var MAX_COMMENTS2 = 20;
-var asData2 = (text2) => text2.replace(
+var asData2 = (text3) => text3.replace(
   /<(?=\/?(?:ticket-|comment\b|parent-|repo-instructions|factory-blocked|promise|verdict|diff|previous-findings|fix-response))/gi,
   "&lt;"
 );
-var oneLine2 = (text2) => text2.replace(/\s+/g, " ").trim();
-var cutText = (text2, maxChars, note2) => text2.length <= maxChars ? text2 : `${text2.slice(0, maxChars)}
-[${note2}: ${String(text2.length - maxChars)} more characters omitted]`;
+var oneLine2 = (text3) => text3.replace(/\s+/g, " ").trim();
+var cutText = (text3, maxChars, note2) => text3.length <= maxChars ? text3 : `${text3.slice(0, maxChars)}
+[${note2}: ${String(text3.length - maxChars)} more characters omitted]`;
 var renderComments2 = (comments) => {
   const trusted = filterTrustedComments(comments);
   if (trusted.length === 0) return "No comments from maintainers.";
@@ -86635,28 +86525,28 @@ var makeSimulatedMakeAPrBody = (displayId, extraClosingKeyword = false) => [
 ].join("\n");
 var simulatedPrWriterCommand = (options) => {
   const { harness, modelId, behaviour, displayId, title, structuredOutputMode } = options;
-  let text2;
+  let text3;
   let mutate6 = false;
   if (behaviour === "malformed") {
-    text2 = "unparseable pr-writer output without json or tags";
+    text3 = "unparseable pr-writer output without json or tags";
   } else if (behaviour === "wrong-shape") {
-    text2 = structuredOutputMode === "tagged-json" ? `<pr-title>${title} (${displayId})</pr-title>
+    text3 = structuredOutputMode === "tagged-json" ? `<pr-title>${title} (${displayId})</pr-title>
 <pr-body>## Summary
 
 Missing required make-a-pr sections.</pr-body>` : JSON.stringify({ title: `${title} (${displayId})`, body: "## Summary\n\nMissing required make-a-pr sections." });
   } else if (behaviour === "mutate-branch") {
     mutate6 = true;
-    text2 = JSON.stringify({ title: `${title} (${displayId})`, body: makeSimulatedMakeAPrBody(displayId) });
+    text3 = JSON.stringify({ title: `${title} (${displayId})`, body: makeSimulatedMakeAPrBody(displayId) });
   } else if (behaviour === "closing-keyword") {
     const body = makeSimulatedMakeAPrBody(displayId, true);
-    text2 = structuredOutputMode === "tagged-json" ? `<pr-title>Closes ${displayId}: ${title}</pr-title>
+    text3 = structuredOutputMode === "tagged-json" ? `<pr-title>Closes ${displayId}: ${title}</pr-title>
 <pr-body>${body}</pr-body>` : JSON.stringify({ title: `Closes ${displayId}: ${title}`, body });
   } else if (behaviour === "valid-tags" || structuredOutputMode === "tagged-json") {
     const body = makeSimulatedMakeAPrBody(displayId);
-    text2 = `<pr-title>${title} (${displayId})</pr-title>
+    text3 = `<pr-title>${title} (${displayId})</pr-title>
 <pr-body>${body}</pr-body>`;
   } else {
-    text2 = JSON.stringify({
+    text3 = JSON.stringify({
       title: `${title} (${displayId})`,
       body: makeSimulatedMakeAPrBody(displayId)
     });
@@ -86664,7 +86554,7 @@ Missing required make-a-pr sections.</pr-body>` : JSON.stringify({ title: `${tit
   const promptChecks = ["## Why", "<diff>"].map(
     (fragment) => `case "$prompt" in *${shellQuote(fragment)}*) ;; *) echo ${shellQuote(`simulated pr-writer: prompt missing required text: ${fragment}`)}; exit 2 ;; esac`
   );
-  const output = simulatedOutput(harness, "ok", modelId, text2);
+  const output = simulatedOutput(harness, "ok", modelId, text3);
   const command = [
     ...simulationReportSteps(harness, "pr-writer"),
     ...promptChecks,
@@ -87479,7 +87369,7 @@ var FETCH_FROM_AGENT = [
   "--no-recurse-submodules",
   "--no-write-fetch-head"
 ];
-var oneLine3 = (text2) => text2.replace(/\s+/g, " ").trim();
+var oneLine3 = (text3) => text3.replace(/\s+/g, " ").trim();
 var parseCommitLog = (stdout2) => stdout2.split("\0").slice(0, -1).map((entry) => {
   const cleaned = entry.replace(/^\n+/, "");
   const firstSep = cleaned.indexOf("");
@@ -89901,15 +89791,15 @@ var validateWebhookUrl = (raw) => {
   }
   return { ok: true, url: raw };
 };
-var oneLine4 = (text2) => text2.replace(/\s+/g, " ").trim();
-var clip = (text2, maxChars) => text2.length <= maxChars ? text2 : `${text2.slice(0, maxChars - 1)}\u2026`;
+var oneLine4 = (text3) => text3.replace(/\s+/g, " ").trim();
+var clip = (text3, maxChars) => text3.length <= maxChars ? text3 : `${text3.slice(0, maxChars - 1)}\u2026`;
 var titleFor = (event) => event.type === "pr-published" ? `${event.displayId}: PR #${String(event.prNumber)} ${event.action}` : `${event.displayId} is blocked and needs a person`;
 var messageFor = (event, secrets) => redactSecrets(
   event.type === "pr-published" ? `Ready for human review: ${event.prUrl} (${event.branch} at ${shortSha(event.headSha)})` : event.reasons.map(({ code, detail }) => `${code}: ${oneLine4(sanitise(detail, secrets, ALERT_EXCERPT_CHARS))}`).join("; "),
   secrets
 );
 var buildWebhookPayload = (event, secrets) => {
-  const safe = (text2) => redactSecrets(text2, secrets);
+  const safe = (text3) => redactSecrets(text3, secrets);
   return {
     schemaVersion: WEBHOOK_PAYLOAD_VERSION,
     event: event.type,
@@ -89948,7 +89838,7 @@ var renderDesktopAlert = (event, secrets) => ({
   message: clip(oneLine4(messageFor(event, secrets)), DESKTOP_ALERT_MAX_CHARS)
 });
 var renderStepSummaryAlert = (event, secrets) => {
-  const safe = (text2) => redactSecrets(text2, secrets);
+  const safe = (text3) => redactSecrets(text3, secrets);
   const facts = event.type === "pr-published" ? [
     `- **Pull request:** [PR #${String(event.prNumber)}](${safe(event.prUrl)}) (${event.action})`,
     `- **Branch:** \`${safe(event.branch)}\` into \`${safe(event.baseBranch)}\``
@@ -92087,8 +91977,8 @@ var evaluateBranchProtection = (snapshot) => {
 // src/core/native-stacks.ts
 var openRunnerPulls = (snapshot) => {
   if (snapshot.pulls.status === "missing") return [];
-  const unique6 = new Map(snapshot.pulls.value.map((pr) => [pr.number, pr]));
-  return [...unique6.values()].filter(
+  const unique5 = new Map(snapshot.pulls.value.map((pr) => [pr.number, pr]));
+  return [...unique5.values()].filter(
     (pr) => pr.state === "open" && pr.headRepo?.toLowerCase() === snapshot.scope.toLowerCase() && ticketIdOfBranch(pr.headRef, snapshot.policy.branchPrefix) !== null
   );
 };
