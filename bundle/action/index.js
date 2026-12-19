@@ -82317,6 +82317,7 @@ var ACTION_STAGES = [
   "engineer",
   "publish",
   "report",
+  "settle",
   "preflight",
   "simulate",
   "stack"
@@ -82539,6 +82540,21 @@ var validateReportContext = (input) => {
   }
   return problems;
 };
+var validateSettleContext = (input) => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems = [];
+  for (const name of allProviderCredentialNames(registry)) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Settle Ticket job must hold zero model provider credentials.`);
+    }
+  }
+  for (const name of [...REVIEW_APP_KEYS, "GITHUB_REPORT_TOKEN"]) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Settle Ticket job must never hold checks-only review App credentials.`);
+    }
+  }
+  return problems;
+};
 var isNonEmptyString = (value2) => typeof value2 === "string" && value2.trim() !== "";
 var parseDeliveryPlan = (raw) => {
   if (!isRecord(raw)) return { ok: false, reason: "delivery plan must be a JSON object" };
@@ -82702,8 +82718,9 @@ var parseTicketContext = (raw) => {
     }
   };
 };
-var errorCommand = (message) => `::error::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}
+var annotationCommand = (level, message) => `::${level}::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}
 `;
+var errorCommand = (message) => annotationCommand("error", message);
 var formatGitHubOutputs = (outputs, delimiter2 = "SANDCASTLE_EOF") => {
   const lines = [];
   for (const [key, value2] of Object.entries(outputs)) {
@@ -83365,22 +83382,22 @@ var renderRemainingFindings = (findings, secrets) => {
   });
   return ["### Remaining review findings", "", ...items, ""];
 };
+var renderBlockedNotice = (labels, secrets, labelError) => labelError === void 0 ? [`The runner stopped and labelled this ticket \`${labels.blocked}\`. It overwrote nothing.`] : [
+  `The runner stopped. It overwrote nothing. It could **not** label this ticket \`${labels.blocked}\`:`,
+  "",
+  "```text",
+  fenceSafe(labelError, secrets),
+  "```",
+  "",
+  `Add \`${labels.blocked}\` by hand and remove \`${labels.implementing}\` if the ticket still carries it. Until then the queue may treat this ticket as running.`
+];
 var renderHandover = (result2, options) => {
   const labels = options.labels ?? resolveLabelVocabulary();
   const { secrets, runUrl, labelError } = options;
-  const labelled = labelError === void 0 ? [`The runner stopped and labelled this ticket \`${labels.blocked}\`. It overwrote nothing.`] : [
-    `The runner stopped. It overwrote nothing. It could **not** label this ticket \`${labels.blocked}\`:`,
-    "",
-    "```text",
-    fenceSafe(labelError, secrets),
-    "```",
-    "",
-    `Add \`${labels.blocked}\` by hand and remove \`${labels.implementing}\` if the ticket still carries it. Until then the queue may treat this ticket as running.`
-  ];
   const lines = [
     `## Delivery handover: implementation of ${result2.displayId} is blocked`,
     "",
-    ...labelled,
+    ...renderBlockedNotice(labels, secrets, labelError),
     "",
     "### Why it stopped",
     "",
@@ -92628,6 +92645,105 @@ var syncNativeStacks = async (input) => {
   return results;
 };
 
+// src/core/settle-ticket.ts
+var JOB_RESULTS = ["success", "failure", "cancelled", "skipped"];
+var parseSettleJobs = (text3) => {
+  let raw;
+  try {
+    raw = JSON.parse(text3);
+  } catch {
+    return { ok: false, reason: "the job results are not valid JSON" };
+  }
+  if (!isRecord(raw)) return { ok: false, reason: "the job results must be a JSON object" };
+  const jobs = /* @__PURE__ */ new Map();
+  for (const [id3, job] of Object.entries(raw)) {
+    const result2 = isRecord(job) ? JOB_RESULTS.find((known) => known === job.result) : void 0;
+    if (!isRecord(job) || result2 === void 0) return { ok: false, reason: `job "${id3}" has no recognised result` };
+    jobs.set(id3, { result: result2, outputs: isRecord(job.outputs) ? job.outputs : {} });
+  }
+  const planClaim = jobs.get("plan-claim");
+  const publish = jobs.get("publish");
+  const report = jobs.get("report");
+  if (planClaim === void 0 || publish === void 0 || report === void 0) {
+    return { ok: false, reason: "the job results must include plan-claim, publish, and report" };
+  }
+  const engineers = new Map([...jobs].filter(([id3]) => id3.startsWith("engineer-")));
+  return { ok: true, jobs: { planClaim, engineers, publish, report } };
+};
+var PULL_REQUEST_URL = /^https:\/\/[A-Za-z0-9./_-]+\/pull\/\d+$/;
+var decideSettlement = (jobs) => {
+  const { planClaim, engineers, publish, report } = jobs;
+  const url3 = publish.outputs.pr_url;
+  const pr = typeof url3 === "string" && PULL_REQUEST_URL.test(url3) ? { prUrl: url3 } : {};
+  const published = publish.result === "success" && publish.outputs.published === "true";
+  if (published && report.result === "success") return { stage: "awaiting-human", ...pr };
+  const stoppedBy = (stoppedAt, job, result2) => ({
+    stage: "blocked",
+    stoppedAt,
+    reason: result2 === "cancelled" ? "cancelled" : "failed",
+    jobs: [job],
+    ...pr
+  });
+  if (published) return stoppedBy("Report", "report", report.result);
+  if (planClaim.result !== "success") return stoppedBy("Plan & Claim", "plan-claim", planClaim.result);
+  for (const result2 of ["failure", "cancelled"]) {
+    const stopped = [...engineers].filter(([, job]) => job.result === result2).map(([id3]) => id3);
+    if (stopped.length > 0) {
+      return { stage: "blocked", stoppedAt: "Engineer", reason: result2 === "failure" ? "failed" : "cancelled", jobs: stopped };
+    }
+  }
+  if (publish.result === "skipped") return { stage: "blocked", stoppedAt: "Engineer", reason: "not-approved", jobs: [] };
+  return stoppedBy("Publish", "publish", publish.result);
+};
+var whyItStopped = ({ stoppedAt, reason, jobs, prUrl }) => {
+  if (reason === "not-approved") {
+    return "The **Engineer** stage finished, but the independent review did not approve the change. Nothing was published.";
+  }
+  const how = reason === "cancelled" ? "was cancelled" : "failed";
+  const names = jobs.map((job) => `\`${job}\``).join(", ");
+  const stopped = `The **${stoppedAt}** stage ${how} (${names}).`;
+  if (stoppedAt === "Report") {
+    return `${stopped} The pull request${prUrl === void 0 ? "" : ` ${prUrl}`} is published, but it has no independent review check yet.`;
+  }
+  if (prUrl !== void 0) return `${stopped} The pull request ${prUrl} was already open by then.`;
+  if (stoppedAt === "Publish") return `${stopped} The change was approved, but its pull request may not exist yet.`;
+  return `${stopped} Nothing was published.`;
+};
+var whatToDoNext = ({ stoppedAt, reason }, labels, branch) => {
+  const handBack = `remove \`${labels.blocked}\` from this ticket. The next delivery then starts it again`;
+  if (reason === "not-approved" || stoppedAt === "Plan & Claim") {
+    const look = reason === "not-approved" ? "Read the review in the run below and clarify the ticket if it needs it." : "Open the run below and correct the cause.";
+    return [`${look} To hand the ticket back, ${handBack}.`];
+  }
+  const rerun = "Open the run below, correct the cause, and choose **Re-run failed jobs**. Do it within a day, because the run's files are deleted after that.";
+  const onSuccess = `If the re-run succeeds, this ticket moves to \`${labels.awaitingHuman}\` by itself.`;
+  if (stoppedAt === "Report") return [`${rerun} ${onSuccess}`];
+  if (stoppedAt === "Publish") {
+    const pushed = branch === void 0 ? "the ticket's branch" : `\`${branch}\``;
+    return [`${rerun} ${onSuccess}`, "", `To start over instead, delete ${pushed} and its pull request if they exist, then ${handBack}.`];
+  }
+  return [`${rerun} ${onSuccess}`, "", `To start over instead, ${handBack}.`];
+};
+var renderSettleHandover = (settlement, options) => {
+  const { displayId, labels, secrets, branch, runUrl, labelError } = options;
+  const lines = [
+    `## Delivery handover: ${displayId} is blocked`,
+    "",
+    ...renderBlockedNotice(labels, secrets, labelError),
+    "",
+    "### Why it stopped",
+    "",
+    whyItStopped(settlement),
+    "",
+    "### What to do next",
+    "",
+    ...whatToDoNext(settlement, labels, branch),
+    ...runUrl === void 0 ? [] : ["", `Run: ${runUrl}`]
+  ];
+  return `${lines.join("\n")}
+`;
+};
+
 // src/action/live-engineer.ts
 import { randomBytes as randomBytes9 } from "node:crypto";
 import { existsSync as existsSync13, mkdirSync as mkdirSync8, mkdtempSync as mkdtempSync6, readFileSync as readFileSync11, renameSync as renameSync5, rmSync as rmSync8, writeFileSync as writeFileSync6 } from "node:fs";
@@ -93084,7 +93200,7 @@ var parseRoleScope = (raw) => {
   }
   throw new Error(`Invalid role-scope "${value2}". Use one of: ${ENGINEER_ROLE_SCOPES.join(", ")}.`);
 };
-var planOutputs = (plan, planPath) => ({
+var planOutputs = (plan, config2, planPath) => ({
   should_run: plan.shouldRun ? "true" : "false",
   ticket_id: plan.ticketId ?? "",
   branch: plan.branch ?? "",
@@ -93097,6 +93213,8 @@ var planOutputs = (plan, planPath) => ({
   fix_provider: plan.providerTopology.roleProviders.fix,
   pr_writer_provider: plan.providerTopology.roleProviders.prWriter ?? "",
   stack_mode: plan.stackMode,
+  // Settle Ticket reads this instead of the plan artifact, so it still works if that upload failed.
+  tracker_config: JSON.stringify(config2.tracker),
   ...planPath === void 0 ? {} : { plan_path: planPath }
 });
 var readHeadSha = async (cwd) => {
@@ -93209,7 +93327,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       writeJsonFile(planPath2, plan2);
       writeConfigSnapshot(resolve11(planPath2, ".."), loadedConfig.sourcePath);
     }
-    writeOutputs(env, planOutputs(plan2, planPath2));
+    writeOutputs(env, planOutputs(plan2, config2, planPath2));
     return { exitCode: 0, stdout: `${JSON.stringify(plan2, null, 2)}
 `, stderr: "" };
   }
@@ -93273,7 +93391,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       writeJsonFile(planPath2, plan2);
       writeConfigSnapshot(resolve11(planPath2, ".."), loadedConfig.sourcePath);
     }
-    writeOutputs(env, planOutputs(plan2, planPath2));
+    writeOutputs(env, planOutputs(plan2, config2, planPath2));
     return { exitCode: 0, stdout: `${JSON.stringify(plan2, null, 2)}
 `, stderr: "" };
   }
@@ -93293,7 +93411,6 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     loadedParent = parent;
   }
   const comments = await tracker.readComments(selected.id);
-  await tracker.setStage(selected.id, "implementing");
   const numericId = parseNumericIssueId(selected.id);
   if (selected.action.kind !== "repair" && numericId === null) {
     return {
@@ -93355,7 +93472,8 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       return { exitCode: 1, stdout: errorCommand(bundled.reason), stderr: "" };
     }
   }
-  writeOutputs(env, planOutputs(plan, planPath));
+  await tracker.setStage(selected.id, "implementing");
+  writeOutputs(env, planOutputs(plan, config2, planPath));
   return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}
 `, stderr: "" };
 };
@@ -93681,6 +93799,108 @@ var runReportStage = async ({ cwd, env, fetchFn }) => {
   writeOutputs(env, { outcome: "reported" });
   return result2;
 };
+var actionsRunUrl = (env, repo) => {
+  const runId = env.GITHUB_RUN_ID;
+  if (repo === void 0 || runId === void 0 || runId === "") return void 0;
+  const serverUrl = (env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "");
+  const attempt4 = env.GITHUB_RUN_ATTEMPT;
+  return `${serverUrl}/${repo}/actions/runs/${runId}${attempt4 === void 0 || attempt4 === "" ? "" : `/attempts/${attempt4}`}`;
+};
+var runSettleStage = async ({ cwd, env, fetchFn }) => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const ticketId = actionInput(env, "ticket");
+  const repo = actionInput(env, "repo") ?? env.GITHUB_REPOSITORY;
+  if (ticketId === void 0) {
+    return { exitCode: 1, stdout: errorCommand("Missing ticket: Settle Ticket needs the ticket ID from Plan & Claim."), stderr: "" };
+  }
+  const displayId = /^\d+$/.test(ticketId) ? `#${ticketId}` : ticketId;
+  const secrets = secretValuesFrom(env);
+  let labels = resolveLabelVocabulary();
+  let stage = "blocked";
+  const unsettled = (reason) => {
+    const label2 = stageLabelFor(stage, labels);
+    return errorCommand(
+      `Ticket ${displayId} could not be labelled "${label2}". Add "${label2}" by hand and remove any other stage label, such as "${labels.implementing}". Until then the queue may refuse every other ticket. Cause: ${reason}`
+    );
+  };
+  const refuse = (reason) => ({ exitCode: 1, stdout: unsettled(reason), stderr: "" });
+  const parsedJobs = parseSettleJobs(actionInput(env, "job-results") ?? "");
+  if (!parsedJobs.ok) return refuse(`${parsedJobs.reason}.`);
+  const settlement = decideSettlement(parsedJobs.jobs);
+  stage = settlement.stage;
+  let trackerConfig;
+  try {
+    trackerConfig = JSON.parse(actionInput(env, "tracker-config") ?? "");
+  } catch {
+    return refuse("the tracker settings from Plan & Claim are missing or are not valid JSON.");
+  }
+  const parsedConfig = parseRunnerConfig({ schemaVersion: CONFIG_SCHEMA_VERSION, tracker: trackerConfig });
+  if (!parsedConfig.ok) return refuse(parsedConfig.issues.map((issue) => issue.message).join(" "));
+  const { config: config2 } = parsedConfig;
+  labels = resolveLabelVocabulary(config2.tracker);
+  const label = stageLabelFor(stage, labels);
+  const problems = validateSettleContext({ env, registry: config2.registry });
+  if (problems.length > 0) return refuse(problems.join(" "));
+  const branch = parsedJobs.jobs.planClaim.outputs.branch;
+  const runUrl = actionsRunUrl(env, repo);
+  const handover = (labelError2) => settlement.stage === "blocked" ? renderSettleHandover(settlement, {
+    displayId,
+    labels,
+    secrets,
+    ...typeof branch === "string" && branch !== "" ? { branch } : {},
+    ...runUrl === void 0 ? {} : { runUrl },
+    ...labelError2 === void 0 ? {} : { labelError: labelError2 }
+  }) : void 0;
+  if (mode === "simulated") {
+    writeOutputs(env, { outcome: `simulated-${settlement.stage}` });
+    const comment2 = handover();
+    const plan = `Simulated: would label ticket ${displayId} "${label}"${comment2 === void 0 ? " and post no comment" : " and post this comment"}.
+`;
+    return { exitCode: 0, stdout: comment2 === void 0 ? plan : `${plan}
+${comment2}`, stderr: "" };
+  }
+  if (config2.tracker.type === "local-markdown") {
+    writeOutputs(env, { outcome: "skipped" });
+    const notice = `Ticket ${displayId} was not updated: local-markdown tickets are files in your checkout, which this job does not have. Set its label to "${label}" in the ticket file.`;
+    return { exitCode: 0, stdout: annotationCommand("notice", notice), stderr: "" };
+  }
+  let tracker;
+  try {
+    tracker = createTrackerFromConfig({
+      config: config2,
+      cwd,
+      env,
+      ...repo === void 0 ? {} : { repo },
+      defaultBranch: () => Promise.resolve(missing("not used to settle a ticket")),
+      ...fetchFn !== void 0 ? { fetchFn } : {}
+    });
+  } catch (error3) {
+    return refuse(errorMessage(error3));
+  }
+  let labelError;
+  try {
+    await tracker.setStage(ticketId, stage);
+  } catch (error3) {
+    labelError = errorMessage(error3);
+  }
+  let stdout2 = labelError === void 0 ? `Labelled ticket ${displayId} "${label}".
+` : unsettled(labelError);
+  const comment = handover(labelError);
+  if (comment !== void 0) {
+    try {
+      await tracker.postHandover(ticketId, comment);
+      stdout2 += `Posted a handover comment on ticket ${displayId}.
+`;
+    } catch (error3) {
+      stdout2 += annotationCommand(
+        "warning",
+        `Ticket ${displayId} has no comment explaining why it is blocked, because posting it failed: ${errorMessage(error3)}`
+      );
+    }
+  }
+  writeOutputs(env, { outcome: labelError === void 0 ? settlement.stage : "label-failed" });
+  return { exitCode: labelError === void 0 ? 0 : 1, stdout: stdout2, stderr: "" };
+};
 var RUNNER_INJECTED_ACTION_TOKENS = ["ACTIONS_RUNTIME_TOKEN"];
 var runPreflightStage = async ({ cwd, env }) => {
   for (const name of RUNNER_INJECTED_ACTION_TOKENS) {
@@ -93835,6 +94055,7 @@ var STAGES = {
   engineer: runEngineerStage,
   publish: runPublishStage,
   report: runReportStage,
+  settle: runSettleStage,
   preflight: runPreflightStage,
   simulate: runSimulateStage,
   stack: runStackStage

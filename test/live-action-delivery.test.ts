@@ -1,7 +1,8 @@
 /**
- * End-to-end tests for live GitHub Actions delivery across the 4-job boundary:
+ * End-to-end tests for live GitHub Actions delivery across the 5-job boundary:
  *   Plan & Claim -> Engineer (single-provider `all` and provider-separated
  *   `implement -> review -> fix -> rereview -> pr-writer`) -> Publish -> Report
+ *   -> Settle Ticket
  *
  * Uses real temporary git repositories, real git bundles, a scripted container
  * runtime (`FakeContainerRuntime`), and a stubbed GitHub REST API.
@@ -21,6 +22,7 @@ const CODEX_KEY = "dummy-live-codex-key";
 const PLAN_TOKEN = "dummy-plan-app-token";
 const PUBLISH_TOKEN = "dummy-publish-app-token";
 const REPORT_TOKEN = "dummy-report-app-token";
+const SETTLE_TOKEN = "dummy-settle-app-token";
 
 const cleanups: (() => void)[] = [];
 const makeTempDir = (prefix: string): string => {
@@ -74,7 +76,16 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
   const requests: GitHubRequest[] = [];
   const pulls: Record<string, unknown>[] = [];
   const checkRuns: Record<string, unknown>[] = [];
-  const issueLabels = new Set<string>(["ready-for-agent", "factory:run"]);
+  const comments: string[] = [];
+  /** Set to make GitHub refuse these issue writes, as it would for a token without issues:write. */
+  const refuse = { labels: false, comments: false };
+  const tickets = new Map(
+    [
+      { number: 7, title: "Add a greeting script", body: "Add `greeting.sh` that prints `hello` and a test in `tests/greeting.sh`." },
+      { number: 8, title: "Add a farewell script", body: "Add `farewell.sh` that prints `bye`." },
+    ].map((ticket) => [ticket.number, { ...ticket, labels: new Set<string>(["ready-for-agent", "factory:run"]) }]),
+  );
+  const labelsOf = (issue: number): string[] => [...(tickets.get(issue)?.labels ?? [])].sort();
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
@@ -99,51 +110,58 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     }
     if (method === "GET" && path === "/rules/branches/main") return json(200, []);
 
-    const issuePayload = {
-      number: 7,
-      title: "Add a greeting script",
-      body: "Add `greeting.sh` that prints `hello` and a test in `tests/greeting.sh`.",
+    const issuePayload = (ticket: { number: number; title: string; body: string; labels: ReadonlySet<string> }) => ({
+      number: ticket.number,
+      title: ticket.title,
+      body: ticket.body,
       state: "open",
-      html_url: `https://github.com/${REPO}/issues/7`,
+      html_url: `https://github.com/${REPO}/issues/${ticket.number}`,
       repository_url: `https://api.github.com/repos/${REPO}`,
       parent_issue_url: null,
       sub_issues_summary: { total: 0, completed: 0, percent_completed: 0 },
       issue_dependencies_summary: { blocked_by: 0, total_blocked_by: 0, blocking: 0, total_blocking: 0 },
-      labels: [...issueLabels].map((name) => ({ name })),
-    };
+      labels: [...ticket.labels].map((name) => ({ name })),
+    });
 
     // Issues tracker endpoints
     if (method === "GET" && path === "/issues") {
-      return json(200, [issuePayload]);
+      return json(200, [...tickets.values()].map(issuePayload));
     }
-    if (method === "GET" && path === "/issues/7") {
-      return json(200, issuePayload);
-    }
-    if (method === "GET" && (path === "/issues/7/dependencies/blocked_by" || path === "/issues/7/dependencies/blocking" || path === "/issues/7/sub_issues")) {
-      return json(200, []);
-    }
-    if (method === "GET" && path === "/issues/7/parent") {
-      return json(404, { message: "Not Found" });
-    }
-    if (method === "GET" && path === "/issues/7/comments") {
-      return json(200, [
-        {
-          id: 101,
-          body: "Make sure tests/greeting.sh checks exact stdout.",
-          created_at: "2026-12-18T00:00:00Z",
-          author_association: "OWNER",
-          user: { login: "maintainer", type: "User" },
-        },
-      ]);
-    }
-    if (method === "POST" && path === "/issues/7/labels") {
-      const payload = body as { labels?: string[] };
-      for (const label of payload.labels ?? []) issueLabels.add(label);
-      return json(200, [...issueLabels].map((name) => ({ name })));
-    }
-    if (method === "DELETE" && path.startsWith("/issues/7/labels/")) {
-      issueLabels.delete(decodeURIComponent(path.slice("/issues/7/labels/".length)));
-      return json(200, [...issueLabels].map((name) => ({ name })));
+    const issueMatch = /^\/issues\/(\d+)(\/.*)?$/.exec(path);
+    const ticket = tickets.get(Number(issueMatch?.[1]));
+    if (ticket !== undefined) {
+      const rest = issueMatch?.[2] ?? "";
+      if (method === "GET" && rest === "") return json(200, issuePayload(ticket));
+      if (method === "GET" && ["/dependencies/blocked_by", "/dependencies/blocking", "/sub_issues"].includes(rest)) {
+        return json(200, []);
+      }
+      if (method === "GET" && rest === "/parent") return json(404, { message: "Not Found" });
+      if (method === "GET" && rest === "/comments") {
+        return json(200, [
+          {
+            id: 101,
+            body: "Make sure tests/greeting.sh checks exact stdout.",
+            created_at: "2026-12-18T00:00:00Z",
+            author_association: "OWNER",
+            user: { login: "maintainer", type: "User" },
+          },
+        ]);
+      }
+      if (method === "POST" && rest === "/comments") {
+        if (refuse.comments) return json(403, { message: "Resource not accessible by integration" });
+        comments.push((body as { body: string }).body);
+        return json(201, { id: 200 + comments.length, html_url: `https://github.com/${REPO}/issues/${ticket.number}#issuecomment` });
+      }
+      if (method === "POST" && rest === "/labels") {
+        if (refuse.labels) return json(403, { message: "Resource not accessible by integration" });
+        for (const label of (body as { labels?: string[] }).labels ?? []) ticket.labels.add(label);
+        return json(200, [...ticket.labels].map((name) => ({ name })));
+      }
+      if (method === "DELETE" && rest.startsWith("/labels/")) {
+        if (refuse.labels) return json(403, { message: "Resource not accessible by integration" });
+        ticket.labels.delete(decodeURIComponent(rest.slice("/labels/".length)));
+        return json(200, [...ticket.labels].map((name) => ({ name })));
+      }
     }
 
     // Pull requests & branches & compare
@@ -196,8 +214,68 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     return json(404, { message: `Unhandled ${method} ${path}` });
   }) as typeof fetch;
 
-  return { requests, pulls, checkRuns, fetchFn };
+  return { requests, pulls, checkRuns, comments, refuse, labelsOf, fetchFn };
 };
+
+type FakeGitHub = ReturnType<typeof createFakeGitHub>;
+
+const PLAN_ENV = {
+  INPUT_STAGE: "plan-claim",
+  INPUT_MODE: "live",
+  "INPUT_DEFAULT-BRANCH": "main",
+  GITHUB_ACTIONS: "true",
+  GITHUB_EVENT_NAME: "workflow_dispatch",
+  GITHUB_REPOSITORY: REPO,
+  GITHUB_ACTOR: "maintainer",
+  GITHUB_REF: "refs/heads/main",
+  GITHUB_REF_PROTECTED: "true",
+  GITHUB_RUN_ID: "1001",
+  GITHUB_TOKEN: PLAN_TOKEN,
+};
+
+/** Runs Plan & Claim and returns the job outputs the later jobs would see. */
+const planAndClaim = async (project: TempProject, github: FakeGitHub, artifactDir: string) => {
+  const outFile = join(makeTempDir("sandcastle-plan-out-"), "out.txt");
+  writeFileSync(outFile, "");
+  const result = await runActionStage({
+    cwd: project.repoDir,
+    fetchFn: github.fetchFn,
+    env: { ...PLAN_ENV, "INPUT_ARTIFACT-DIR": artifactDir, GITHUB_OUTPUT: outFile },
+  });
+  return { result, outputs: parseGitHubOutputs(readFileSync(outFile, "utf8")) };
+};
+
+const SKIPPED = { result: "skipped", outputs: {} };
+const FAILED = { result: "failure", outputs: {} };
+const PUBLISHED = {
+  result: "success",
+  outputs: { published: "true", pr_number: "41", pr_url: `https://github.com/${REPO}/pull/41` },
+};
+
+/** Runs Settle Ticket in an empty workspace with only what the workflow's `settle` job passes. */
+const settleTicket = (
+  github: FakeGitHub,
+  planOutputs: Record<string, string>,
+  jobResults: Record<string, unknown>,
+  env: Record<string, string> = {},
+) =>
+  runActionStage({
+    cwd: makeTempDir("sandcastle-empty-settle-"),
+    fetchFn: github.fetchFn,
+    env: {
+      INPUT_STAGE: "settle",
+      INPUT_MODE: "live",
+      INPUT_TICKET: planOutputs.ticket_id ?? "",
+      "INPUT_TRACKER-CONFIG": planOutputs.tracker_config ?? "",
+      "INPUT_JOB-RESULTS": JSON.stringify({ "plan-claim": { result: "success", outputs: planOutputs }, ...jobResults }, null, 2),
+      GITHUB_ACTIONS: "true",
+      GITHUB_REPOSITORY: REPO,
+      GITHUB_RUN_ID: "1001",
+      GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_TOKEN: SETTLE_TOKEN,
+      ...env,
+    },
+  });
 
 /** Installs a scripted `codex` CLI and fix-aware `claude` CLI for provider-separated live tests. */
 const installFakeSplitHarnesses = (runtimeRoot: string): void => {
@@ -301,7 +379,7 @@ if (prompt.includes("SANDCASTLE-PREFLIGHT-OK")) {
   chmodSync(target, 0o755);
 };
 
-describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> Report)", () => {
+describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> Report -> Settle Ticket)", () => {
   it("runs single-provider live delivery end-to-end with strict container secret isolation and bundle push", async () => {
     const project = await createTempProject();
     cleanups.push(project.cleanup);
@@ -492,6 +570,27 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     expect(reported.exitCode, reported.stdout + reported.stderr).toBe(0);
     expect(github.checkRuns).toHaveLength(1);
     expect(github.checkRuns[0]?.external_id).toBe(`pr-41:${baseSha}`);
+
+    // Until the ticket is settled, the queue still treats it as running and refuses every other ticket.
+    expect(github.labelsOf(7)).toContain("factory:implementing");
+    const refused = await planAndClaim(project, github, join(scratch, "refused"));
+    expect(refused.outputs.should_run).toBe("false");
+    expect(refused.result.stdout).toContain("One ticket runs at a time");
+
+    // Job 5: Settle Ticket (live, issues:write token only)
+    const settled = await settleTicket(github, planOutputs, {
+      "engineer-claude": { result: "success", outputs: engOutputs },
+      publish: { result: "success", outputs: pubOutputs },
+      report: { result: "success", outputs: {} },
+    });
+    expect(settled.exitCode, settled.stdout + settled.stderr).toBe(0);
+    expect(github.labelsOf(7)).toEqual(["factory:awaiting-human", "factory:run", "ready-for-agent"]);
+    expect(github.comments).toEqual([]);
+
+    // The queue moves on to the second ticket.
+    const next = await planAndClaim(project, github, join(scratch, "next"));
+    expect(next.result.exitCode, next.result.stdout).toBe(0);
+    expect(next.outputs).toMatchObject({ should_run: "true", ticket_id: "8" });
   }, 60_000);
 
   it("chains provider-separated live Engineer jobs (implement -> review -> fix -> rereview -> pr-writer) -> Publish", async () => {
@@ -736,6 +835,17 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     expect(await remoteTipOrNull(project.remoteDir, "factory/issue-7")).toBeNull();
     expect(github.pulls).toHaveLength(0);
 
+    // Settle Ticket: the refused Publish blocks the ticket and says so once, and the next ticket can run.
+    const settled = await settleTicket(
+      github,
+      { ticket_id: "7", tracker_config: JSON.stringify({ type: "github-issues" }) },
+      { "engineer-claude": { result: "success", outputs: { approved: "true" } }, publish: FAILED, report: SKIPPED },
+    );
+    expect(settled.exitCode, settled.stdout + settled.stderr).toBe(0);
+    expect(github.labelsOf(7)).toEqual(["factory:blocked", "factory:run", "ready-for-agent"]);
+    expect(github.comments).toHaveLength(1);
+    expect(github.comments[0]).toContain("**Publish** stage failed");
+
     // Also verify Publish fails closed when delivery-plan.json is missing (never trusts checkpoint.baseSha alone)
     rmSync(join(artifactDir, "delivery-plan.json"));
     const missingPlan = await runActionStage({
@@ -825,5 +935,115 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     expect(engineered.exitCode).toBe(1);
     expect(engineered.stdout).toContain("GITHUB_TOKEN");
     expect(runtime.containers()).toEqual([]);
+  }, 60_000);
+});
+
+describe("live Settle Ticket", () => {
+  const claimed = async () => {
+    const project = await createTempProject();
+    cleanups.push(project.cleanup);
+    const github = createFakeGitHub(project, await sh(["rev-parse", "HEAD"], project.repoDir));
+    const artifactDir = makeTempDir("sandcastle-settle-plan-");
+    const { result, outputs } = await planAndClaim(project, github, artifactDir);
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(github.labelsOf(7)).toContain("factory:implementing");
+    return { project, github, outputs };
+  };
+  const ENGINEER_FAILED = { "engineer-claude": FAILED, publish: SKIPPED, report: SKIPPED };
+
+  it("blocks a failed delivery with one comment, then lets the queue pick the next ticket", async () => {
+    const { project, github, outputs } = await claimed();
+    const settled = await settleTicket(github, outputs, ENGINEER_FAILED);
+    expect(settled.exitCode, settled.stdout).toBe(0);
+    expect(github.labelsOf(7)).toEqual(["factory:blocked", "factory:run", "ready-for-agent"]);
+    expect(github.comments).toHaveLength(1);
+    expect(github.comments[0]).toContain("**Engineer** stage failed");
+    expect(github.comments[0]).toContain(`https://github.com/${REPO}/actions/runs/1001/attempts/1`);
+
+    const next = await planAndClaim(project, github, makeTempDir("sandcastle-settle-next-"));
+    expect(next.outputs).toMatchObject({ should_run: "true", ticket_id: "8" });
+  }, 60_000);
+
+  it("moves blocked to awaiting-human when failed jobs are re-run and succeed", async () => {
+    const { github, outputs } = await claimed();
+    const first = await settleTicket(github, outputs, { publish: PUBLISHED, report: FAILED });
+    expect(first.exitCode).toBe(0);
+    expect(github.labelsOf(7)).toContain("factory:blocked");
+    expect(github.comments[0]).toContain(`https://github.com/${REPO}/pull/41`);
+
+    // A repeated failure leaves the same label.
+    expect((await settleTicket(github, outputs, { publish: PUBLISHED, report: FAILED })).exitCode).toBe(0);
+    expect(github.labelsOf(7)).toEqual(["factory:blocked", "factory:run", "ready-for-agent"]);
+
+    const retried = await settleTicket(github, outputs, { publish: PUBLISHED, report: { result: "success", outputs: {} } });
+    expect(retried.exitCode).toBe(0);
+    expect(github.labelsOf(7)).toEqual(["factory:awaiting-human", "factory:run", "ready-for-agent"]);
+  }, 60_000);
+
+  it("fails and names the ticket and label when GitHub refuses the label write", async () => {
+    const { github, outputs } = await claimed();
+    github.refuse.labels = true;
+    const blocked = await settleTicket(github, outputs, ENGINEER_FAILED);
+    expect(blocked.exitCode).toBe(1);
+    expect(blocked.stdout).toMatch(/::error::.*#7.*factory:blocked.*HTTP 403/);
+    // The ticket still gets the explanation, which asks for the label by hand.
+    expect(github.comments).toHaveLength(1);
+    expect(github.comments[0]).toContain("could **not** label");
+
+    const success = await settleTicket(github, outputs, { publish: PUBLISHED, report: { result: "success", outputs: {} } });
+    expect(success.exitCode).toBe(1);
+    expect(success.stdout).toMatch(/::error::.*#7.*factory:awaiting-human/);
+  }, 60_000);
+
+  it("warns, but does not fail, when the label changed and only the comment was refused", async () => {
+    const { github, outputs } = await claimed();
+    github.refuse.comments = true;
+    const settled = await settleTicket(github, outputs, ENGINEER_FAILED);
+    expect(settled.exitCode).toBe(0);
+    expect(settled.stdout).toMatch(/::warning::.*#7.*comment.*HTTP 403/);
+    expect(github.labelsOf(7)).toContain("factory:blocked");
+  }, 60_000);
+
+  it("uses the consumer's own label names from the Plan & Claim outputs", async () => {
+    const { github, outputs } = await claimed();
+    const tracker = JSON.stringify({ ...(JSON.parse(outputs.tracker_config ?? "") as object), labels: { blocked: "stuck" } });
+    expect((await settleTicket(github, { ...outputs, tracker_config: tracker }, ENGINEER_FAILED)).exitCode).toBe(0);
+    expect(github.labelsOf(7)).toContain("stuck");
+  }, 60_000);
+
+  it("names the ticket when the token or the job outputs it needs are missing", async () => {
+    const { github, outputs } = await claimed();
+    for (const env of [{ GITHUB_TOKEN: "" }, { "INPUT_TRACKER-CONFIG": "" }, { "INPUT_JOB-RESULTS": "{" }]) {
+      const settled = await settleTicket(github, outputs, ENGINEER_FAILED, env);
+      expect(settled.exitCode).toBe(1);
+      expect(settled.stdout).toMatch(/::error::.*#7.*factory:blocked/);
+    }
+  }, 60_000);
+
+  it("writes nothing in simulated mode or for a local-markdown tracker", async () => {
+    const { github, outputs } = await claimed();
+    const before = github.requests.length;
+    const simulated = await settleTicket(github, outputs, ENGINEER_FAILED, { INPUT_MODE: "simulated" });
+    expect(simulated.exitCode).toBe(0);
+    expect(simulated.stdout).toContain("factory:blocked");
+    expect(simulated.stdout).toContain("**Engineer** stage failed");
+
+    const local = await settleTicket(github, { ...outputs, tracker_config: '{"type":"local-markdown"}' }, ENGINEER_FAILED);
+    expect(local.exitCode).toBe(0);
+    expect(local.stdout).toMatch(/::notice::.*local-markdown/);
+    expect(github.requests).toHaveLength(before);
+  }, 60_000);
+
+  it("does not claim the ticket when Plan & Claim cannot prepare the plan for Engineer", async () => {
+    const project = await createTempProject();
+    cleanups.push(project.cleanup);
+    const github = createFakeGitHub(project, await sh(["rev-parse", "HEAD"], project.repoDir));
+    // The checkout is ahead of the base GitHub reports, so the base bundle is refused.
+    writeFileSync(join(project.repoDir, "unpushed.txt"), "x\n");
+    await sh(["add", "unpushed.txt"], project.repoDir);
+    await sh(["commit", "--quiet", "-m", "Unpushed"], project.repoDir);
+    const { result } = await planAndClaim(project, github, makeTempDir("sandcastle-settle-unclaimed-"));
+    expect(result.exitCode).toBe(1);
+    expect(github.labelsOf(7)).toEqual(["factory:run", "ready-for-agent"]);
   }, 60_000);
 });

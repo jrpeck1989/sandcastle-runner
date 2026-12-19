@@ -2,7 +2,7 @@
  * Trusted stage dispatcher for the bundled Node 24 GitHub Action.
  *
  * Every stage executes strictly from the released bundle (`bundle/action/index.js`
- * + `bundle/skills`) and enforces the 4-job security boundary:
+ * + `bundle/skills`) and enforces the 5-job security boundary:
  * - `plan-claim`: read + issue-labelling token only; never runs candidate code.
  * - `engineer`: zero GitHub tokens; single provider credential per job/container;
  *   verification runs in a fresh secret-free container; exports sanitised artifacts.
@@ -10,6 +10,8 @@
  *   candidate code; saves verified branch and idempotently opens/updates PR.
  * - `report`: Checks-write-only token; revalidates review record against remote
  *   PR number, base SHA, and head SHA; posts independent review check.
+ * - `settle`: Issues-write-only token; moves the ticket to `awaiting-human`, or to
+ *   `blocked` with a comment; never runs candidate code or reads its artifacts.
  * - `preflight`: simulated or single-provider protected live preflight.
  * - `simulate`: full zero-secret simulation suite or single scenario.
  * - `stack`: opt-in `github-native` stack automation / queue drain entrypoint.
@@ -31,6 +33,7 @@ import { runDeliveryCommand, runPublishCommand, runReportCommand } from "../cli/
 import { runSimulateCommand } from "../cli/simulate.ts";
 import {
   ACTION_STAGES,
+  annotationCommand,
   DELIVERY_PLAN_SCHEMA_VERSION,
   ENGINEER_ROLE_SCOPES,
   errorCommand,
@@ -41,6 +44,7 @@ import {
   validatePlanClaimContext,
   validatePublishContext,
   validateReportContext,
+  validateSettleContext,
   type DeliveryPlanRecord,
   type EngineerRoleScope,
   type TicketContextRecord,
@@ -52,18 +56,31 @@ import {
   type CheckpointRecord,
 } from "../core/checkpoint.ts";
 import { validateParentSpecification, type RunMode } from "../core/claim-gate.ts";
-import { CONFIG_SCHEMA_VERSION, type ConfigIssue, type ResolvedRunnerConfig } from "../core/config-schema.ts";
+import {
+  CONFIG_SCHEMA_VERSION,
+  parseRunnerConfig,
+  type ConfigIssue,
+  type ResolvedRunnerConfig,
+} from "../core/config-schema.ts";
 import { parseNumericIssueId } from "../core/delivery-engine.ts";
 import { evaluateBranchProtection } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
 import { factoryBranch } from "../core/issue-branch.ts";
-import { queuePolicyFromConfig, type ParentSpec, type QueueSnapshot } from "../core/issue-tracker.ts";
+import {
+  queuePolicyFromConfig,
+  resolveLabelVocabulary,
+  stageLabelFor,
+  type ParentSpec,
+  type QueueSnapshot,
+  type TicketStage,
+} from "../core/issue-tracker.ts";
 import { syncNativeStacks, type GitHubStackRegistrar } from "../core/native-stacks.ts";
 import { parseRepositorySlug, previewQueue } from "../core/queue-preview.ts";
 import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts";
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
 import { validateReviewApproval } from "../core/review-verdict.ts";
+import { decideSettlement, parseSettleJobs, renderSettleHandover } from "../core/settle-ticket.ts";
 import { runLiveEngineer } from "./live-engineer.ts";
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
@@ -173,7 +190,11 @@ const parseRoleScope = (raw: string | undefined): EngineerRoleScope => {
   throw new Error(`Invalid role-scope "${value}". Use one of: ${ENGINEER_ROLE_SCOPES.join(", ")}.`);
 };
 
-const planOutputs = (plan: DeliveryPlanRecord, planPath?: string): Record<string, string> => ({
+const planOutputs = (
+  plan: DeliveryPlanRecord,
+  config: ResolvedRunnerConfig,
+  planPath?: string,
+): Record<string, string> => ({
   should_run: plan.shouldRun ? "true" : "false",
   ticket_id: plan.ticketId ?? "",
   branch: plan.branch ?? "",
@@ -186,6 +207,8 @@ const planOutputs = (plan: DeliveryPlanRecord, planPath?: string): Record<string
   fix_provider: plan.providerTopology.roleProviders.fix,
   pr_writer_provider: plan.providerTopology.roleProviders.prWriter ?? "",
   stack_mode: plan.stackMode,
+  // Settle Ticket reads this instead of the plan artifact, so it still works if that upload failed.
+  tracker_config: JSON.stringify(config.tracker),
   ...(planPath === undefined ? {} : { plan_path: planPath }),
 });
 
@@ -318,7 +341,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       writeJsonFile(planPath, plan);
       writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
     }
-    writeOutputs(env, planOutputs(plan, planPath));
+    writeOutputs(env, planOutputs(plan, config, planPath));
     return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
 
@@ -386,7 +409,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       writeJsonFile(planPath, plan);
       writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
     }
-    writeOutputs(env, planOutputs(plan, planPath));
+    writeOutputs(env, planOutputs(plan, config, planPath));
     return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
 
@@ -406,8 +429,6 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     loadedParent = parent;
   }
   const comments = await tracker.readComments(selected.id);
-
-  await tracker.setStage(selected.id, "implementing");
 
   const numericId = parseNumericIssueId(selected.id);
   if (selected.action.kind !== "repair" && numericId === null) {
@@ -481,7 +502,9 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     }
   }
 
-  writeOutputs(env, planOutputs(plan, planPath));
+  // Claim last: if anything above fails, the ticket stays unclaimed and the queue stays free.
+  await tracker.setStage(selected.id, "implementing");
+  writeOutputs(env, planOutputs(plan, config, planPath));
   return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
 };
 
@@ -858,6 +881,123 @@ const runReportStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<Cli
   return result;
 };
 
+const actionsRunUrl = (env: HostEnv, repo: string | undefined): string | undefined => {
+  const runId = env.GITHUB_RUN_ID;
+  if (repo === undefined || runId === undefined || runId === "") return undefined;
+  const serverUrl = (env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "");
+  const attempt = env.GITHUB_RUN_ATTEMPT;
+  return `${serverUrl}/${repo}/actions/runs/${runId}${attempt === undefined || attempt === "" ? "" : `/attempts/${attempt}`}`;
+};
+
+/**
+ * Moves the claimed ticket off its active stage once a delivery has ended, so
+ * the queue can pick the next one. It reads only Plan & Claim's outputs and
+ * GitHub's own job results, never an artifact an Engineer job wrote.
+ */
+const runSettleStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const ticketId = actionInput(env, "ticket");
+  const repo = actionInput(env, "repo") ?? env.GITHUB_REPOSITORY;
+  if (ticketId === undefined) {
+    return { exitCode: 1, stdout: errorCommand("Missing ticket: Settle Ticket needs the ticket ID from Plan & Claim."), stderr: "" };
+  }
+  const displayId = /^\d+$/.test(ticketId) ? `#${ticketId}` : ticketId;
+  const secrets = secretValuesFrom(env);
+  // Until the real values are known, errors name the default labels and the cautious stage.
+  let labels = resolveLabelVocabulary();
+  let stage: TicketStage = "blocked";
+  // A failure here leaves the ticket looking active, which stops the whole queue, so say how to free it.
+  const unsettled = (reason: string): string => {
+    const label = stageLabelFor(stage, labels);
+    return errorCommand(
+      `Ticket ${displayId} could not be labelled "${label}". Add "${label}" by hand and remove any other stage label, such as "${labels.implementing}". Until then the queue may refuse every other ticket. Cause: ${reason}`,
+    );
+  };
+  const refuse = (reason: string): CliResult => ({ exitCode: 1, stdout: unsettled(reason), stderr: "" });
+
+  const parsedJobs = parseSettleJobs(actionInput(env, "job-results") ?? "");
+  if (!parsedJobs.ok) return refuse(`${parsedJobs.reason}.`);
+  const settlement = decideSettlement(parsedJobs.jobs);
+  stage = settlement.stage;
+
+  let trackerConfig: unknown;
+  try {
+    trackerConfig = JSON.parse(actionInput(env, "tracker-config") ?? "");
+  } catch {
+    return refuse("the tracker settings from Plan & Claim are missing or are not valid JSON.");
+  }
+  const parsedConfig = parseRunnerConfig({ schemaVersion: CONFIG_SCHEMA_VERSION, tracker: trackerConfig });
+  if (!parsedConfig.ok) return refuse(parsedConfig.issues.map((issue) => issue.message).join(" "));
+  const { config } = parsedConfig;
+  labels = resolveLabelVocabulary(config.tracker);
+  const label = stageLabelFor(stage, labels);
+
+  const problems = validateSettleContext({ env, registry: config.registry });
+  if (problems.length > 0) return refuse(problems.join(" "));
+
+  const branch = parsedJobs.jobs.planClaim.outputs.branch;
+  const runUrl = actionsRunUrl(env, repo);
+  const handover = (labelError?: string): string | undefined =>
+    settlement.stage === "blocked"
+      ? renderSettleHandover(settlement, {
+          displayId,
+          labels,
+          secrets,
+          ...(typeof branch === "string" && branch !== "" ? { branch } : {}),
+          ...(runUrl === undefined ? {} : { runUrl }),
+          ...(labelError === undefined ? {} : { labelError }),
+        })
+      : undefined;
+
+  if (mode === "simulated") {
+    writeOutputs(env, { outcome: `simulated-${settlement.stage}` });
+    const comment = handover();
+    const plan = `Simulated: would label ticket ${displayId} "${label}"${comment === undefined ? " and post no comment" : " and post this comment"}.\n`;
+    return { exitCode: 0, stdout: comment === undefined ? plan : `${plan}\n${comment}`, stderr: "" };
+  }
+  if (config.tracker.type === "local-markdown") {
+    writeOutputs(env, { outcome: "skipped" });
+    const notice = `Ticket ${displayId} was not updated: local-markdown tickets are files in your checkout, which this job does not have. Set its label to "${label}" in the ticket file.`;
+    return { exitCode: 0, stdout: annotationCommand("notice", notice), stderr: "" };
+  }
+
+  let tracker: ReturnType<typeof createTrackerFromConfig>;
+  try {
+    tracker = createTrackerFromConfig({
+      config,
+      cwd,
+      env,
+      ...(repo === undefined ? {} : { repo }),
+      defaultBranch: () => Promise.resolve(missing("not used to settle a ticket")),
+      ...(fetchFn !== undefined ? { fetchFn } : {}),
+    });
+  } catch (error) {
+    return refuse(errorMessage(error));
+  }
+  let labelError: string | undefined;
+  try {
+    await tracker.setStage(ticketId, stage);
+  } catch (error) {
+    labelError = errorMessage(error);
+  }
+
+  let stdout = labelError === undefined ? `Labelled ticket ${displayId} "${label}".\n` : unsettled(labelError);
+  const comment = handover(labelError);
+  if (comment !== undefined) {
+    try {
+      await tracker.postHandover(ticketId, comment);
+      stdout += `Posted a handover comment on ticket ${displayId}.\n`;
+    } catch (error) {
+      stdout += annotationCommand(
+        "warning",
+        `Ticket ${displayId} has no comment explaining why it is blocked, because posting it failed: ${errorMessage(error)}`,
+      );
+    }
+  }
+  writeOutputs(env, { outcome: labelError === undefined ? settlement.stage : "label-failed" });
+  return { exitCode: labelError === undefined ? 0 : 1, stdout, stderr: "" };
+};
+
 /**
  * GitHub gives every JavaScript action step (`uses: ./`) an
  * `ACTIONS_RUNTIME_TOKEN` for artifact and cache uploads. The preflight uses
@@ -1028,6 +1168,7 @@ const STAGES: Readonly<Record<string, StageHandler>> = {
   engineer: runEngineerStage,
   publish: runPublishStage,
   report: runReportStage,
+  settle: runSettleStage,
   preflight: runPreflightStage,
   simulate: runSimulateStage,
   stack: runStackStage,

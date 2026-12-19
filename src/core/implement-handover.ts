@@ -82,28 +82,29 @@ export interface HandoverOptions {
   readonly labelError?: string;
 }
 
+/** Says the ticket is labelled blocked or, when labelling failed, what a human must change by hand. */
+export const renderBlockedNotice = (labels: LabelVocabulary, secrets: readonly string[], labelError?: string): string[] =>
+  labelError === undefined
+    ? [`The runner stopped and labelled this ticket \`${labels.blocked}\`. It overwrote nothing.`]
+    : [
+        `The runner stopped. It overwrote nothing. It could **not** label this ticket \`${labels.blocked}\`:`,
+        "",
+        "```text",
+        fenceSafe(labelError, secrets),
+        "```",
+        "",
+        `Add \`${labels.blocked}\` by hand and remove \`${labels.implementing}\` if the ticket still carries it. Until then the queue may treat this ticket as running.`,
+      ];
+
 /** Renders the redacted Markdown handover comment for a blocked implementation run. */
 export const renderHandover = (result: BlockedRun, options: HandoverOptions): string => {
   const labels = options.labels ?? resolveLabelVocabulary();
   const { secrets, runUrl, labelError } = options;
 
-  const labelled =
-    labelError === undefined
-      ? [`The runner stopped and labelled this ticket \`${labels.blocked}\`. It overwrote nothing.`]
-      : [
-          `The runner stopped. It overwrote nothing. It could **not** label this ticket \`${labels.blocked}\`:`,
-          "",
-          "```text",
-          fenceSafe(labelError, secrets),
-          "```",
-          "",
-          `Add \`${labels.blocked}\` by hand and remove \`${labels.implementing}\` if the ticket still carries it. Until then the queue may treat this ticket as running.`,
-        ];
-
   const lines = [
     `## Delivery handover: implementation of ${result.displayId} is blocked`,
     "",
-    ...labelled,
+    ...renderBlockedNotice(labels, secrets, labelError),
     "",
     "### Why it stopped",
     "",

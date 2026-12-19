@@ -1,8 +1,8 @@
 /**
  * Pure core planning, provider-separation topology, security-boundary guards,
  * and artifact contract schemas for the bundled GitHub Action stages and
- * 4-job reusable delivery workflow (`Plan & Claim`, `Engineer`, `Publish`,
- * `Report`).
+ * 5-job reusable delivery workflow (`Plan & Claim`, `Engineer`, `Publish`,
+ * `Report`, `Settle Ticket`).
  *
  * Pure core module: zero I/O and zero `@ai-hero/sandcastle` imports.
  */
@@ -26,6 +26,7 @@ export const ACTION_STAGES = [
   "engineer",
   "publish",
   "report",
+  "settle",
   "preflight",
   "simulate",
   "stack",
@@ -420,6 +421,32 @@ export const validateReportContext = (input: ReportGuardInput): string[] => {
   return problems;
 };
 
+export interface SettleGuardInput {
+  readonly env: HostEnv;
+  readonly registry?: HarnessRegistry;
+}
+
+/**
+ * Verifies Job 5 (`Settle Ticket`) isolation: it only updates the ticket, so it
+ * holds zero model provider credentials and zero checks-only review App
+ * credentials.
+ */
+export const validateSettleContext = (input: SettleGuardInput): string[] => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems: string[] = [];
+  for (const name of allProviderCredentialNames(registry)) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Settle Ticket job must hold zero model provider credentials.`);
+    }
+  }
+  for (const name of [...REVIEW_APP_KEYS, "GITHUB_REPORT_TOKEN"]) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Settle Ticket job must never hold checks-only review App credentials.`);
+    }
+  }
+  return problems;
+};
+
 export type DeliveryPlanParseResult =
   | { readonly ok: true; readonly plan: DeliveryPlanRecord }
   | { readonly ok: false; readonly reason: string };
@@ -621,9 +648,12 @@ export const parseTicketContext = (raw: unknown): TicketContextParseResult => {
   };
 };
 
+/** Escapes a message for a single GitHub Actions annotation command line. */
+export const annotationCommand = (level: "notice" | "warning" | "error", message: string): string =>
+  `::${level}::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}\n`;
+
 /** Escapes a message for a single GitHub Actions `::error::` workflow command line. */
-export const errorCommand = (message: string): string =>
-  `::error::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}\n`;
+export const errorCommand = (message: string): string => annotationCommand("error", message);
 
 /** Formats key/value pairs for `$GITHUB_OUTPUT` using collision-safe heredoc delimiters. */
 export const formatGitHubOutputs = (
