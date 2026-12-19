@@ -2,7 +2,7 @@ name: Sandcastle Runner
 description: Executes one trusted stage of sandcastle-runner strictly from this release bundle without loading code from the consumer checkout.
 inputs:
   stage:
-    description: "Trusted stage to run: plan-claim, engineer, publish, report, preflight, simulate, or stack."
+    description: "Trusted stage to run: plan-claim, engineer, publish, report, settle, preflight, simulate, or stack."
     required: true
   mode:
     description: "Execution mode: simulated or live."
@@ -56,6 +56,12 @@ inputs:
   check-name:
     description: "Optional independent review check name override for the report stage."
     required: false
+  tracker-config:
+    description: "Tracker settings as JSON for the settle stage (Plan & Claim's tracker_config output)."
+    required: false
+  job-results:
+    description: "GitHub's toJSON(needs) for the settle stage: the result and outputs of every earlier job."
+    required: false
 outputs:
   should_run:
     description: "Whether downstream delivery stages should run ('true' or 'false')."
@@ -81,6 +87,8 @@ outputs:
     description: "Harness ID for the optional LLM PR writer role (empty when deterministic)."
   stack_mode:
     description: "Configured stack mode (none, branch, github-native)."
+  tracker_config:
+    description: "Validated tracker settings as JSON, for the settle stage."
   outcome:
     description: "Stage outcome classification."
   approved:

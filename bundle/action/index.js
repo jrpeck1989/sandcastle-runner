@@ -7367,12 +7367,718 @@ var require_dist = __commonJS({
 });
 
 // src/action/stages.ts
-import { appendFileSync as appendFileSync5, existsSync as existsSync12, mkdirSync as mkdirSync7, readFileSync as readFileSync11, writeFileSync as writeFileSync6 } from "node:fs";
-import { join as join21, resolve as resolve10 } from "node:path";
+import { appendFileSync as appendFileSync5, existsSync as existsSync14, mkdirSync as mkdirSync9, readFileSync as readFileSync12, writeFileSync as writeFileSync7 } from "node:fs";
+import { dirname as dirname9, join as join23, resolve as resolve11 } from "node:path";
 
-// src/adapters/config-loader.ts
-import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { resolve } from "node:path";
+// src/adapters/candidate-bundle.ts
+import { randomBytes as randomBytes3 } from "node:crypto";
+import { existsSync as existsSync2, mkdirSync as mkdirSync2, mkdtempSync as mkdtempSync3, renameSync, rmSync as rmSync4 } from "node:fs";
+import { tmpdir as tmpdir2 } from "node:os";
+import { dirname, join as join4 } from "node:path";
+
+// src/core/primitives.ts
+var isRecord = (value2) => typeof value2 === "object" && value2 !== null && !Array.isArray(value2);
+var shortSha = (sha) => sha.slice(0, 7);
+var isPositiveNumber = (value2) => typeof value2 === "number" && Number.isFinite(value2) && value2 > 0;
+var isNonNegativeInteger = (value2) => typeof value2 === "number" && Number.isInteger(value2) && value2 >= 0;
+var isPositiveInteger = (value2) => typeof value2 === "number" && Number.isInteger(value2) && value2 > 0;
+var describeValue = (value2) => {
+  if (typeof value2 === "string") return value2;
+  if (typeof value2 === "number" || typeof value2 === "boolean" || value2 === null || value2 === void 0) {
+    return String(value2);
+  }
+  return JSON.stringify(value2);
+};
+
+// src/adapters/git.ts
+import { spawn } from "node:child_process";
+
+// src/core/git-env.ts
+var GIT_HOST_VARIABLES = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "LANG",
+  "LC_ALL",
+  "LC_CTYPE",
+  "LC_MESSAGES",
+  "TZ",
+  "XDG_CONFIG_HOME",
+  "SSH_AUTH_SOCK",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "all_proxy",
+  "SSL_CERT_FILE",
+  "SSL_CERT_DIR"
+];
+var gitEnvironment = (host, extra = {}) => {
+  const env = {};
+  for (const name of GIT_HOST_VARIABLES) {
+    const value2 = host[name];
+    if (value2 !== void 0) env[name] = value2;
+  }
+  return { ...env, GIT_TERMINAL_PROMPT: "0", ...extra };
+};
+
+// src/adapters/git.ts
+var gitTry = (args2, { cwd, env, stdin: stdin4 }) => new Promise((resolve12, reject) => {
+  const child = spawn("git", [...args2], {
+    cwd,
+    env: gitEnvironment(process.env, env),
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  let stdout2 = "";
+  let stderr = "";
+  child.stdout.on("data", (chunk) => stdout2 += chunk.toString("utf8"));
+  child.stderr.on("data", (chunk) => stderr += chunk.toString("utf8"));
+  child.on("error", reject);
+  child.on("close", (code) => {
+    resolve12({ code: code ?? 1, stdout: stdout2, stderr });
+  });
+  child.stdin.on("error", () => void 0);
+  child.stdin.end(stdin4 ?? "");
+});
+var git = async (args2, options) => {
+  const result2 = await gitTry(args2, options);
+  if (result2.code !== 0) {
+    const subcommand = args2.find((arg) => !arg.startsWith("-") && !arg.includes("=")) ?? "";
+    throw new Error(`git ${subcommand} failed: ${result2.stderr.trim() || `exit code ${String(result2.code)}`}`);
+  }
+  return result2.stdout.trimEnd();
+};
+
+// src/adapters/git-workspace.ts
+import { randomBytes as randomBytes2 } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync as mkdtempSync2, readdirSync as readdirSync2, realpathSync, rmSync as rmSync3 } from "node:fs";
+import { join as join3 } from "node:path";
+
+// src/core/check-outcome.ts
+var TAIL_LINES = 20;
+var MAX_LISTED_FILES = 10;
+var checkOutcome = (command, run6, changed = []) => {
+  if (run6.timedOut) return { status: "timed-out" };
+  if (run6.error !== void 0) return { status: "not-run", reason: run6.error };
+  if (changed.length > 0) {
+    const more = changed.length - MAX_LISTED_FILES;
+    const listed = `${changed.slice(0, MAX_LISTED_FILES).join(", ")}${more > 0 ? ` and ${String(more)} more` : ""}`;
+    return {
+      status: "tampered",
+      changedFiles: [...changed],
+      exitCode: run6.exitCode,
+      detail: `files from the commit were changed or deleted in the check's copy while \`${command}\` ran, so its result (exit code ${String(run6.exitCode ?? "unknown")}) does not describe the commit: ${listed}`
+    };
+  }
+  if (run6.exitCode === 0) return { status: "passed" };
+  const tail = run6.lines.slice(-TAIL_LINES).join("\n");
+  return {
+    status: "failed",
+    detail: `\`${command}\` exited with code ${String(run6.exitCode ?? "unknown")}${tail === "" ? "" : `:
+${tail}`}`
+  };
+};
+
+// src/core/pull-evidence.ts
+var loaded = (value2) => ({ status: "loaded", value: value2 });
+var missing = (reason) => ({ status: "missing", reason });
+var DEFAULT_BRANCH_PREFIX = "factory/issue-";
+var VALID_TICKET_SUFFIX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+var branchForTicket = (ticketId, branchPrefix = DEFAULT_BRANCH_PREFIX) => `${branchPrefix}${ticketId}`;
+var ticketIdOfBranch = (ref, branchPrefix = DEFAULT_BRANCH_PREFIX) => {
+  if (!ref.startsWith(branchPrefix)) return null;
+  const suffix = ref.slice(branchPrefix.length);
+  return VALID_TICKET_SUFFIX.test(suffix) ? suffix : null;
+};
+var PASSING_CONCLUSIONS = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
+var TRUSTED_ASSOCIATIONS = /* @__PURE__ */ new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
+var latestHumanDecisions = (reviews, prAuthor) => {
+  const latest = /* @__PURE__ */ new Map();
+  for (const review of [...reviews].sort((a2, b) => a2.id - b.id)) {
+    if (review.author === null || review.authorIsBot || review.author === prAuthor) continue;
+    if (!TRUSTED_ASSOCIATIONS.has(review.association)) continue;
+    if (!["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state)) continue;
+    latest.set(review.author, review);
+  }
+  return [...latest.values()];
+};
+var changeRequests = (pr) => {
+  if (pr.reviews?.status !== "loaded") return null;
+  const standing = latestHumanDecisions(pr.reviews.value, pr.author).filter((r2) => r2.state === "CHANGES_REQUESTED");
+  return {
+    current: standing.filter((r2) => r2.commitId === pr.headSha),
+    earlier: standing.filter((r2) => r2.commitId !== pr.headSha)
+  };
+};
+var approvalOf = (pr, runs, config2) => {
+  if (config2.required === false) return null;
+  if (config2.appSlug === null) {
+    return {
+      kind: "unknown",
+      detail: "independent approval cannot be verified because no review App is configured (--review-app / SANDCASTLE_REVIEW_APP)"
+    };
+  }
+  const named2 = runs.filter((run6) => run6.name === config2.checkName && run6.headSha === pr.headSha);
+  const trusted = named2.filter((run6) => run6.appSlug === config2.appSlug).sort((a2, b) => b.id - a2.id);
+  const latest = trusted[0];
+  if (latest === void 0) {
+    const foreign = named2.length > 0 ? `; ignored "${config2.checkName}" from another App` : "";
+    return { kind: "pending", detail: `no current independent approval on head ${shortSha(pr.headSha)}${foreign}` };
+  }
+  if (!pr.baseSha || !pr.headSha || latest.externalId !== `pr-${pr.number}:${pr.baseSha}`) {
+    return {
+      kind: "pending",
+      detail: `no independent approval for PR #${pr.number} against its current base ${shortSha(pr.baseSha)}`
+    };
+  }
+  if (latest.status !== "completed") {
+    return { kind: "pending", detail: `independent review of ${shortSha(pr.headSha)} is still running` };
+  }
+  if (latest.conclusion !== "success") {
+    return {
+      kind: "pending",
+      detail: `independent review of ${shortSha(pr.headSha)} concluded ${latest.conclusion ?? "without a result"}`
+    };
+  }
+  return null;
+};
+var assessPullReadiness = (pr, config2) => {
+  if (pr.draft) return { kind: "pending", detail: `PR #${pr.number} is a draft` };
+  if (pr.reviews === null || pr.checkRuns === null || pr.statuses === null) {
+    return { kind: "unknown", detail: `evidence for PR #${pr.number} was not read` };
+  }
+  if (pr.reviews.status === "missing") {
+    return { kind: "unknown", detail: `reviews for PR #${pr.number} could not be read: ${pr.reviews.reason}` };
+  }
+  const requests = changeRequests(pr);
+  if (requests !== null && requests.current.length > 0) {
+    const who = requests.current.map((r2) => r2.author ?? "unknown").sort().join(", ");
+    return { kind: "change-request", detail: `${who} requested changes on PR #${pr.number} at ${shortSha(pr.headSha)}` };
+  }
+  if (pr.checkRuns.status === "missing") {
+    return { kind: "unknown", detail: `checks for PR #${pr.number} could not be read: ${pr.checkRuns.reason}` };
+  }
+  if (pr.statuses.status === "missing") {
+    return { kind: "unknown", detail: `commit statuses for PR #${pr.number} could not be read: ${pr.statuses.reason}` };
+  }
+  const runs = pr.checkRuns.value.filter((run6) => run6.headSha === pr.headSha && run6.name !== config2.checkName);
+  const failed2 = runs.filter((run6) => run6.status === "completed" && !PASSING_CONCLUSIONS.has(run6.conclusion ?? ""));
+  const status3 = pr.statuses.value;
+  if (failed2.length > 0 || status3.total > 0 && (status3.state === "failure" || status3.state === "error")) {
+    const names = failed2.map((run6) => run6.name).sort();
+    if (status3.total > 0 && status3.state !== "success" && status3.state !== "pending") {
+      names.push(`commit status ${status3.state}`);
+    }
+    return { kind: "failing-checks", detail: `PR #${pr.number} has failing checks: ${names.join(", ")}` };
+  }
+  if (config2.required !== false && runs.length === 0 && status3.total === 0) {
+    return { kind: "pending", detail: `PR #${pr.number} has no checks on ${shortSha(pr.headSha)}` };
+  }
+  const running3 = runs.filter((run6) => run6.status !== "completed");
+  if (running3.length > 0 || status3.total > 0 && status3.state === "pending") {
+    return { kind: "pending", detail: `checks are still running on PR #${pr.number}` };
+  }
+  return approvalOf(pr, pr.checkRuns.value, config2) ?? { kind: "ready" };
+};
+var chainProblem = (layers, base, defaultBranch) => {
+  const problems = [];
+  if (defaultBranch !== null && base !== defaultBranch) problems.push(`targets ${base}, not ${defaultBranch}`);
+  layers.forEach((pr, index) => {
+    const previous = index === 0 ? void 0 : layers[index - 1];
+    const expected = previous === void 0 ? base : previous.headRef;
+    if (pr.baseRef !== expected) problems.push(`PR #${pr.number} targets ${pr.baseRef}, expected ${expected}`);
+  });
+  return problems.length === 0 ? null : problems.join("; ");
+};
+var buildBranchStacks = (open3, defaultBranch) => {
+  const stacks = [];
+  const notes = [];
+  const byHeadRef = /* @__PURE__ */ new Map();
+  for (const pr of open3) byHeadRef.set(pr.headRef, pr);
+  const childrenOf = /* @__PURE__ */ new Map();
+  const roots3 = [];
+  for (const pr of [...open3].sort((a2, b) => a2.createdAt.localeCompare(b.createdAt) || a2.number - b.number)) {
+    const parent = byHeadRef.get(pr.baseRef);
+    if (parent !== void 0 && parent.number !== pr.number) {
+      const list = childrenOf.get(parent.number) ?? [];
+      list.push(pr);
+      childrenOf.set(parent.number, list);
+    } else {
+      roots3.push(pr);
+    }
+  }
+  const visited = /* @__PURE__ */ new Set();
+  const collectLinear = (root) => {
+    const layers = [];
+    const problems = [];
+    let current = root;
+    while (current !== void 0) {
+      if (visited.has(current.number)) {
+        problems.push(`PR #${current.number} forms a branch cycle`);
+        break;
+      }
+      visited.add(current.number);
+      const below = layers.at(-1);
+      if (below !== void 0 && current.baseRef === below.headRef && current.baseSha !== below.headSha) {
+        problems.push(`PR #${current.number}'s base changed while the preview read it`);
+      }
+      layers.push(current);
+      const kids = childrenOf.get(current.number) ?? [];
+      if (kids.length === 0) break;
+      if (kids.length > 1) {
+        problems.push(`PR #${current.number} has branching children (${kids.map((k) => `PR #${k.number}`).join(", ")})`);
+        break;
+      }
+      current = kids[0];
+    }
+    const chain = chainProblem(layers, root.baseRef, defaultBranch);
+    const unverified = problems.filter((p) => p.includes("changed while"));
+    const broken = [...problems.filter((p) => !unverified.includes(p)), ...chain === null ? [] : [chain]];
+    return {
+      label: `PR #${root.number}`,
+      native: null,
+      createdAt: root.createdAt,
+      layers: layers.map((pr) => pr.number),
+      broken: broken.length === 0 ? null : broken.join("; "),
+      unverified: unverified.length === 0 ? null : unverified.join("; ")
+    };
+  };
+  for (const root of roots3) {
+    if (!visited.has(root.number)) stacks.push(collectLinear(root));
+  }
+  for (const pr of [...open3].sort((a2, b) => a2.number - b.number)) {
+    if (!visited.has(pr.number)) {
+      stacks.push(collectLinear(pr));
+    }
+  }
+  stacks.sort((a2, b) => a2.createdAt.localeCompare(b.createdAt) || (a2.layers[0] ?? 0) - (b.layers[0] ?? 0));
+  for (const view of stacks) {
+    if (view.broken !== null) notes.push(`${view.label} is not a valid linear stack: ${view.broken}.`);
+    if (view.unverified !== null) notes.push(`${view.label} could not be verified: ${view.unverified}.`);
+  }
+  const stackOf = /* @__PURE__ */ new Map();
+  for (const view of stacks) {
+    for (const layer10 of view.layers) stackOf.set(layer10, view);
+  }
+  return { stacks, stackOf, notes };
+};
+var buildStacks = (factoryPulls, nativeStacks, defaultBranch, allPulls, stackMode = "github-native") => {
+  const open3 = factoryPulls.filter((pr) => pr.state === "open");
+  if (stackMode === "branch") {
+    return buildBranchStacks(open3, defaultBranch);
+  }
+  if (stackMode === "none") {
+    const stacks2 = open3.map((pr) => ({
+      label: `PR #${pr.number}`,
+      native: null,
+      createdAt: pr.createdAt,
+      layers: [pr.number],
+      broken: chainProblem([pr], pr.baseRef, defaultBranch),
+      unverified: null
+    })).sort((a2, b) => a2.createdAt.localeCompare(b.createdAt) || (a2.layers[0] ?? 0) - (b.layers[0] ?? 0));
+    const notes2 = [];
+    const stackOf2 = /* @__PURE__ */ new Map();
+    for (const view of stacks2) {
+      if (view.broken !== null) notes2.push(`${view.label} is not a valid linear stack: ${view.broken}.`);
+      for (const layer10 of view.layers) stackOf2.set(layer10, view);
+    }
+    return { stacks: stacks2, stackOf: stackOf2, notes: notes2 };
+  }
+  const openNumbers = new Set(open3.map((pr) => pr.number));
+  const stacks = [];
+  const notes = [];
+  const placed = /* @__PURE__ */ new Set();
+  if (nativeStacks.status === "loaded") {
+    for (const stack of [...nativeStacks.value].sort((a2, b) => a2.number - b.number)) {
+      const openMembers = stack.pulls.filter((member) => member.state === "open");
+      if (!openMembers.some((member) => openNumbers.has(member.number))) continue;
+      const problems = [];
+      const layers = [];
+      for (const member of openMembers) {
+        const pr = allPulls.get(member.number);
+        if (pr === void 0) {
+          problems.push(`PR #${member.number} is in the stack but missing from the PR listing`);
+          continue;
+        }
+        if (!openNumbers.has(pr.number)) problems.push(`PR #${pr.number} is not a factory PR`);
+        if (pr.headSha !== member.headSha) problems.push(`PR #${pr.number} changed while the preview read it`);
+        if (pr.stack !== null && pr.stack.number !== stack.number) {
+          problems.push(`PR #${pr.number} reports stack #${pr.stack.number}`);
+        }
+        const below = layers.at(-1);
+        if (below !== void 0 && pr.baseRef === below.headRef && pr.baseSha !== below.headSha) {
+          problems.push(`PR #${pr.number}'s base changed while the preview read it`);
+        }
+        layers.push(pr);
+      }
+      const chain = chainProblem(layers, stack.baseRef, defaultBranch);
+      const unverified = problems.filter(
+        (problem) => problem.includes("changed while") || problem.includes("missing from") || problem.includes("reports stack")
+      );
+      const broken = [...problems.filter((problem) => !unverified.includes(problem)), ...chain === null ? [] : [chain]];
+      const view = {
+        label: `stack #${stack.number}`,
+        native: stack.number,
+        createdAt: stack.createdAt,
+        layers: layers.map((pr) => pr.number),
+        broken: broken.length === 0 ? null : broken.join("; "),
+        unverified: unverified.length === 0 ? null : unverified.join("; ")
+      };
+      stacks.push(view);
+      for (const pr of layers) placed.add(pr.number);
+    }
+  }
+  const unplacedStacked = /* @__PURE__ */ new Map();
+  for (const pr of open3) {
+    if (placed.has(pr.number)) continue;
+    if (pr.stack === null) {
+      stacks.push({
+        label: `PR #${pr.number}`,
+        native: null,
+        createdAt: pr.createdAt,
+        layers: [pr.number],
+        broken: chainProblem([pr], defaultBranch ?? pr.baseRef, defaultBranch),
+        unverified: null
+      });
+      continue;
+    }
+    const group3 = unplacedStacked.get(pr.stack.number) ?? [];
+    group3.push(pr);
+    unplacedStacked.set(pr.stack.number, group3);
+  }
+  for (const [number6, group3] of [...unplacedStacked].sort((a2, b) => a2[0] - b[0])) {
+    const firstPr = group3[0];
+    const reason = nativeStacks.status === "missing" ? `native stacks could not be read: ${nativeStacks.reason}` : `GitHub lists PR #${firstPr?.number ?? 0} in stack #${number6}, but the Stacks API did not return it`;
+    const ordered = [...group3].sort((a2, b) => (a2.stack?.position ?? 0) - (b.stack?.position ?? 0));
+    stacks.push({
+      label: `stack #${number6}`,
+      native: number6,
+      createdAt: ordered.map((pr) => pr.createdAt).sort()[0] ?? "",
+      layers: ordered.map((pr) => pr.number),
+      broken: null,
+      unverified: reason
+    });
+  }
+  stacks.sort((a2, b) => a2.createdAt.localeCompare(b.createdAt) || (a2.layers[0] ?? 0) - (b.layers[0] ?? 0));
+  for (const view of stacks) {
+    if (view.broken !== null) notes.push(`${view.label} is not a valid linear stack: ${view.broken}.`);
+    if (view.unverified !== null) notes.push(`${view.label} could not be verified: ${view.unverified}.`);
+  }
+  const stackOf = /* @__PURE__ */ new Map();
+  for (const view of stacks) {
+    for (const layer10 of view.layers) stackOf.set(layer10, view);
+  }
+  return { stacks, stackOf, notes };
+};
+
+// src/core/issue-branch.ts
+var factoryBranch = (issue, prefix = DEFAULT_BRANCH_PREFIX) => `${prefix}${String(issue)}`;
+var TRAILER = { issue: "Factory-Issue", branch: "Factory-Base-Branch", sha: "Factory-Base-Commit" };
+var subjectFor = (issue) => `Start factory work on #${String(issue)}`;
+var baseRecordMessage = (record) => [
+  subjectFor(record.issue),
+  "",
+  "The factory branched from the base below. It stops, and overwrites",
+  "nothing, if a later run would choose a different base.",
+  "",
+  `${TRAILER.issue}: ${String(record.issue)}`,
+  `${TRAILER.branch}: ${record.branch}`,
+  `${TRAILER.sha}: ${record.sha}`,
+  ""
+].join("\n");
+var TRAILER_LINE = /^[A-Za-z][A-Za-z0-9-]*: \S/;
+var parseBaseRecord = (message) => {
+  const lines = message.trimEnd().split("\n").map((line) => line.trimEnd());
+  const lastBlank = lines.lastIndexOf("");
+  if (lastBlank < 1) return null;
+  const trailers = lines.slice(lastBlank + 1);
+  if (!trailers.every((line) => TRAILER_LINE.test(line))) return null;
+  const field = (name) => {
+    const values = trailers.filter((line) => line.startsWith(`${name}: `)).map((line) => line.slice(name.length + 2).trim());
+    return values.length === 1 ? values[0] ?? null : null;
+  };
+  const issue = field(TRAILER.issue);
+  const branch = field(TRAILER.branch);
+  const sha = field(TRAILER.sha);
+  if (issue === null || branch === null || sha === null) return null;
+  if (!/^[1-9]\d{0,8}$/.test(issue) || !/^[0-9a-f]{40}$/.test(sha) || /\s/.test(branch)) return null;
+  if (lines[0] !== subjectFor(issue)) return null;
+  return { issue: Number(issue), branch, sha };
+};
+var sameBaseRecord = (a2, b) => a2 !== null && a2.issue === b.issue && a2.branch === b.branch && a2.sha === b.sha;
+var assessBaseRecord = ({
+  base,
+  firstParentCommits,
+  allCommitsAfterBase,
+  tipContainsSelectedBase
+}) => {
+  const [first] = firstParentCommits;
+  if (first === void 0) return { status: "missing" };
+  const record = parseBaseRecord(first.message);
+  if (record === null) return { status: "missing" };
+  if (first.parents.length > 1) {
+    return {
+      status: "forged",
+      reason: `base record commit ${shortSha(first.sha)} is a merge commit with ${first.parents.length} parents, which is forged`
+    };
+  }
+  if (first.parents.length !== 1) {
+    return {
+      status: "forged",
+      reason: `base record commit ${shortSha(first.sha)} does not have a single parent matching its recorded base`
+    };
+  }
+  const [directParent] = first.parents;
+  if (directParent === void 0 || directParent !== record.sha) {
+    return {
+      status: "forged",
+      reason: `base record commit ${shortSha(first.sha)} claims base ${shortSha(record.sha)}, but its direct parent is ${directParent === void 0 ? "missing" : shortSha(directParent)}`
+    };
+  }
+  for (const candidate of allCommitsAfterBase) {
+    if (candidate.sha === first.sha) continue;
+    const candidateRecord = parseBaseRecord(candidate.message);
+    if (candidateRecord !== null && candidate.parents.length === 1 && candidate.parents[0] === candidateRecord.sha && candidate.parents[0] === base.sha) {
+      return {
+        status: "forged",
+        reason: `branch contains a competing base record (${shortSha(candidate.sha)}) on a merged side parent, indicating a forged first-parent base record`
+      };
+    }
+  }
+  if (tipContainsSelectedBase && directParent !== base.sha) {
+    return {
+      status: "forged",
+      reason: `selected base ${shortSha(base.sha)} is only reachable via a merge commit's non-first parent while the first-parent record sits on ${shortSha(directParent)}`
+    };
+  }
+  return { status: "valid", record };
+};
+var planBranch = (facts) => {
+  const { base, baseTip, existing } = facts;
+  const branch = factoryBranch(facts.issue, facts.branchPrefix);
+  if (baseTip === null) {
+    return { kind: "refuse", reason: `the base branch ${base.branch} no longer exists on the remote` };
+  }
+  if (baseTip !== base.sha) {
+    return {
+      kind: "refuse",
+      reason: `the base branch ${base.branch} moved from ${shortSha(base.sha)} to ${shortSha(baseTip)} after it was selected; run again to pick up the new base`
+    };
+  }
+  if (existing === null) return { kind: "create", issue: facts.issue, branch, base };
+  const block2 = (code, reason) => ({ kind: "block", branch, code, reason });
+  if (existing.assessment.status === "forged") {
+    return block2(
+      "base-record-forged",
+      `${branch} has a forged or merge-tampered base record: ${existing.assessment.reason}; inspect the branch before reusing it`
+    );
+  }
+  if (existing.assessment.status === "missing") {
+    return block2(
+      "missing-base-record",
+      `${branch} already exists but its first commit after ${base.branch} is not a base record, so the factory did not start it or its history was rewritten; check the branch before any run reuses the name`
+    );
+  }
+  const { record } = existing.assessment;
+  if (record.issue !== facts.issue) {
+    return block2(
+      "wrong-issue-record",
+      `${branch} carries a base record for #${String(record.issue)}, not #${String(facts.issue)}`
+    );
+  }
+  if (record.branch !== base.branch || record.sha !== base.sha) {
+    return block2(
+      "base-drift",
+      `${branch} has the recorded base ${record.branch} at ${shortSha(record.sha)}, but the base selected now is ${base.branch} at ${shortSha(base.sha)}; restack the branch onto the new base before resuming`
+    );
+  }
+  if (!existing.containsBase) {
+    return block2(
+      "history-rewritten",
+      `${branch} does not contain its recorded base commit ${shortSha(record.sha)}; its history was rewritten`
+    );
+  }
+  return { kind: "resume", issue: facts.issue, branch, base, tip: existing.tip };
+};
+var classifyAgentBranch = (facts) => {
+  const { expectedBranch, startTip, expectedBranchTip, headBranch, headTip, keepsStartFirstParent } = facts;
+  if (expectedBranchTip === null) {
+    return {
+      kind: "branch-renamed",
+      actualBranch: headBranch,
+      preserveTip: headTip !== null && headTip !== startTip ? headTip : null
+    };
+  }
+  if (expectedBranchTip === startTip && headTip !== null && headTip !== startTip && headBranch !== expectedBranch) {
+    return {
+      kind: "branch-renamed",
+      actualBranch: headBranch,
+      preserveTip: headTip
+    };
+  }
+  if (!keepsStartFirstParent) {
+    return {
+      kind: "history-rewritten",
+      tip: expectedBranchTip,
+      preserveTip: expectedBranchTip
+    };
+  }
+  return { kind: "ok", tip: expectedBranchTip };
+};
+
+// src/core/kept-commits.ts
+var keptRef = (branch) => `refs/factory/unpublished/${branch}`;
+var sanitizeToken = (token) => token.replace(/[^A-Za-z0-9._-]/g, "-").replace(/\.{2,}/g, "-");
+var quarantineRef = (branch, reason, uniqueToken) => `refs/factory/quarantine/${branch}/${reason}-${sanitizeToken(uniqueToken)}`;
+var planStart = ({
+  branch,
+  kind,
+  remoteStart,
+  kept,
+  allowReviveDeletedBranch = false
+}) => {
+  const lastKnownRemoteTip = kind === "create" ? null : remoteStart;
+  const needsBaseRecordCommit = kind === "create";
+  if (kept === null) {
+    return { kind: "fresh", forgetKept: false, startTip: remoteStart, lastKnownRemoteTip, needsBaseRecordCommit };
+  }
+  if (kept.onRemote) {
+    return { kind: "fresh", forgetKept: true, startTip: remoteStart, lastKnownRemoteTip, needsBaseRecordCommit };
+  }
+  const where = `the orchestrator's clone holds unpublished commits for ${branch} at ${shortSha(kept.tip)} (${keptRef(branch)})`;
+  const recover = `Nothing was discarded. Push those commits by hand, or delete that ref to abandon them, then run again`;
+  if (kind === "create" && !allowReviveDeletedBranch) {
+    return {
+      kind: "stop",
+      reason: `${branch} does not exist on the remote (it may have been deleted by a maintainer), while ${where}. Refusing to silently resurrect the deleted branch. ${recover}`
+    };
+  }
+  if (!kept.extendsRemote) {
+    const remote = kind === "resume" ? `the remote branch at ${shortSha(remoteStart)}` : `the selected base ${shortSha(remoteStart)}`;
+    return { kind: "stop", reason: `${where}, and they do not contain ${remote}. ${recover}` };
+  }
+  if (!kept.recordMatches) {
+    return { kind: "stop", reason: `${where}, and their base record does not match this issue and the base selected now. ${recover}` };
+  }
+  return { kind: "carry-forward", tip: kept.tip, startTip: kept.tip, lastKnownRemoteTip, needsBaseRecordCommit: false };
+};
+var decideKeepAfterAgentRead = (input) => {
+  if (input.kind === "ok") {
+    return input.tip !== input.lastKnownRemoteTip ? { action: "keep", tip: input.tip } : { action: "none" };
+  }
+  if (input.kind === "history-rewritten") {
+    return { action: "quarantine", reason: "history-rewritten", tip: input.preserveTip };
+  }
+  if (input.preserveTip !== null) {
+    return { action: "quarantine", reason: "branch-renamed", tip: input.preserveTip };
+  }
+  return { action: "none" };
+};
+var shouldForgetKeptAfterPublish = (result2) => result2.status === "pushed" || result2.status === "up-to-date";
+var planLeftover = ({ kept, keptInLeftover, leftoverInKept }) => {
+  if (kept === null || keptInLeftover) return "keep-leftover";
+  return leftoverInKept ? "already-kept" : "stop";
+};
+
+// src/core/publish-plan.ts
+var short = (sha) => sha === null ? "no branch" : shortSha(sha);
+var rejected = (code, detail, quarantineRef2) => ({
+  action: "none",
+  result: { status: "rejected", code, detail, ...quarantineRef2 === void 0 ? {} : { quarantineRef: quarantineRef2 } }
+});
+var planPublish = ({ branch, tip, expected, remote, branchOutcome }) => {
+  if (!remote.ok) {
+    return rejected(
+      "remote-unreachable",
+      `the orchestrator could not read ${branch} on the remote, so nothing was pushed: ${remote.error}. The commits are kept in the orchestrator's clone, and the next run there carries them forward`
+    );
+  }
+  if (remote.tip !== expected) {
+    return rejected(
+      "remote-changed",
+      `the remote branch ${branch} changed during the run: expected ${short(expected)}, found ${short(remote.tip)}; nothing was pushed over it`
+    );
+  }
+  if (branchOutcome.kind === "branch-renamed") {
+    const target = branchOutcome.actualBranch === null ? "a detached HEAD" : `branch ${branchOutcome.actualBranch}`;
+    const saved = branchOutcome.quarantineRef === void 0 ? "" : ` Its commits were preserved at ${branchOutcome.quarantineRef}.`;
+    return rejected(
+      "branch-renamed",
+      `the agent renamed or switched off ${branch} to ${target}; nothing was pushed.${saved}`,
+      branchOutcome.quarantineRef
+    );
+  }
+  if (branchOutcome.kind === "history-rewritten") {
+    const saved = branchOutcome.quarantineRef === void 0 ? "" : ` Its commits were preserved at ${branchOutcome.quarantineRef}.`;
+    return rejected(
+      "history-rewritten",
+      `the agent rewrote the history of ${branch}: ${short(tip)} no longer keeps the commit the run started from on its first-parent lineage; nothing was pushed.${saved}`,
+      branchOutcome.quarantineRef
+    );
+  }
+  if (remote.tip === tip) return { action: "none", result: { status: "up-to-date" } };
+  return { action: "push" };
+};
+var REMOTE_CHANGED_PATTERN = /\[rejected\][^\n]*\((?:non-fast-forward|fetch first|stale info|already exists)\)|\b(?:non-fast-forward|fetch first|stale info)\b/i;
+var PUSH_REFUSED_PATTERN = /\[remote rejected\]|pre-receive hook declined|protected branch|hook declined|GH006|GH013|repository rule violations|deny updating|prohibited by|permission to [^\n]+ denied|permission denied|authentication failed|write access to repository not granted|returned error:\s*40[13]|not permitted|could not read username|access denied/i;
+var REMOTE_UNREACHABLE_PATTERN = /could not resolve host|connection refused|connection timed out|network is unreachable|could not read from remote repository|does not appear to be a git repository|failed to connect|operation timed out|temporary failure in name resolution|unable to access/i;
+var pushOutcome = (branch, push, context5) => {
+  if (push.code === 0) return { status: "pushed" };
+  const message = push.stderr.trim() || `exit code ${String(push.code)}`;
+  if (context5?.remoteAfter !== void 0) {
+    if (!context5.remoteAfter.ok) {
+      return {
+        status: "rejected",
+        code: "remote-unreachable",
+        detail: `could not reach the remote while pushing ${branch}: ${message} (re-check failed: ${context5.remoteAfter.error})`
+      };
+    }
+    if (context5.remoteAfter.tip !== context5.expected) {
+      return {
+        status: "rejected",
+        code: "remote-changed",
+        detail: `the remote branch ${branch} changed during the push: expected ${short(context5.expected)}, found ${short(context5.remoteAfter.tip)} (${message})`
+      };
+    }
+  }
+  if (REMOTE_CHANGED_PATTERN.test(push.stderr)) {
+    return {
+      status: "rejected",
+      code: "remote-changed",
+      detail: `the remote branch ${branch} moved before the push completed: ${message}`
+    };
+  }
+  if (PUSH_REFUSED_PATTERN.test(push.stderr)) {
+    return {
+      status: "rejected",
+      code: "push-refused",
+      detail: `the remote refused the push of ${branch} due to permissions, hooks, or branch rules: ${message}`
+    };
+  }
+  if (REMOTE_UNREACHABLE_PATTERN.test(push.stderr)) {
+    return {
+      status: "rejected",
+      code: "remote-unreachable",
+      detail: `the remote could not be reached while pushing ${branch}: ${message}`
+    };
+  }
+  return {
+    status: "rejected",
+    code: "push-refused",
+    detail: `the remote refused the push of ${branch}: ${message}`
+  };
+};
+
+// src/adapters/check-container.ts
+import { spawn as spawn3 } from "node:child_process";
+import { randomBytes } from "node:crypto";
 
 // src/data/default-registry.json
 var default_registry_default = {
@@ -7556,20 +8262,6 @@ var default_registry_default = {
   defaultRoleEffort: {
     review: "high"
   }
-};
-
-// src/core/primitives.ts
-var isRecord = (value2) => typeof value2 === "object" && value2 !== null && !Array.isArray(value2);
-var shortSha = (sha) => sha.slice(0, 7);
-var isPositiveNumber = (value2) => typeof value2 === "number" && Number.isFinite(value2) && value2 > 0;
-var isNonNegativeInteger = (value2) => typeof value2 === "number" && Number.isInteger(value2) && value2 >= 0;
-var isPositiveInteger = (value2) => typeof value2 === "number" && Number.isInteger(value2) && value2 > 0;
-var describeValue = (value2) => {
-  if (typeof value2 === "string") return value2;
-  if (typeof value2 === "number" || typeof value2 === "boolean" || value2 === null || value2 === void 0) {
-    return String(value2);
-  }
-  return JSON.stringify(value2);
 };
 
 // src/core/harness-registry.ts
@@ -9784,9 +10476,1222 @@ var parseRunnerConfig = (raw, baseRegistry = getDefaultRegistry()) => {
   };
 };
 
+// src/core/check-container.ts
+var CONTAINER_CLI_HOST_VARIABLES = [
+  "PATH",
+  "HOME",
+  "USER",
+  "LOGNAME",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+  "XDG_RUNTIME_DIR",
+  "XDG_CONFIG_HOME",
+  "DOCKER_HOST",
+  "DOCKER_CONFIG",
+  "DOCKER_CONTEXT",
+  "CONTAINER_HOST",
+  "CONTAINER_SSHKEY",
+  "PODMAN_USERNS"
+];
+var ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+var CONTAINER_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
+var containerCliEnvironment = (host) => {
+  const env = {};
+  for (const name of CONTAINER_CLI_HOST_VARIABLES) {
+    const value2 = host[name];
+    if (value2 !== void 0) env[name] = value2;
+  }
+  return env;
+};
+var validateCheckContainerEnv = (env = {}) => {
+  const violations = [];
+  for (const key of Object.keys(env)) {
+    if (!ENV_KEY_PATTERN.test(key)) {
+      violations.push(`invalid environment variable name "${key}"`);
+      continue;
+    }
+    if (isSecretEnvKey(key)) {
+      violations.push(`forbidden secret-like environment variable "${key}" cannot enter a secret-free check container`);
+    }
+  }
+  return violations.length === 0 ? { ok: true } : { ok: false, violations };
+};
+var parentPosixDir = (posixPath) => {
+  const trimmed2 = posixPath.replace(/\/+$/, "");
+  const lastSlash = trimmed2.lastIndexOf("/");
+  if (lastSlash <= 0) return "/";
+  return trimmed2.slice(0, lastSlash);
+};
+var buildCheckContainerArgs = (spec) => {
+  const errors = [];
+  const image = spec.image.trim();
+  if (image === "" || /\s/.test(image)) {
+    errors.push(`invalid check container image "${spec.image}"`);
+  }
+  if (spec.command.trim() === "") {
+    errors.push("check command must be non-empty");
+  }
+  if (spec.workspaceHostDir.trim() === "") {
+    errors.push("workspaceHostDir must be non-empty");
+  }
+  if (!isPositiveNumber(spec.timeoutMs)) {
+    errors.push("timeoutMs must be a positive number");
+  }
+  if (!CONTAINER_NAME_PATTERN.test(spec.containerName)) {
+    errors.push(`invalid containerName "${spec.containerName}"`);
+  }
+  const containerWorkdir = spec.containerWorkdir ?? "/workspace";
+  if (!containerWorkdir.startsWith("/") || containerWorkdir.split("/").includes("..")) {
+    errors.push(`invalid containerWorkdir "${containerWorkdir}"`);
+  }
+  const resources = spec.resources ?? DEFAULT_CONTAINER_RESOURCES;
+  if (!isPositiveNumber(resources.cpus) || !isPositiveInteger(resources.pidsLimit) || resources.memory.trim() === "") {
+    errors.push("invalid container resource limits");
+  }
+  const envCheck = validateCheckContainerEnv(spec.env);
+  if (!envCheck.ok) {
+    errors.push(...envCheck.violations);
+  }
+  if (errors.length > 0) return { ok: false, errors };
+  const network = spec.network ?? "none";
+  const mountSuffix = spec.selinuxLabel ? ":z" : "";
+  const args2 = [
+    "run",
+    "--rm",
+    "--name",
+    spec.containerName,
+    "--init",
+    "--cap-drop",
+    "ALL",
+    "--security-opt",
+    "no-new-privileges",
+    "--memory",
+    resources.memory,
+    "--cpus",
+    String(resources.cpus),
+    "--pids-limit",
+    String(resources.pidsLimit)
+  ];
+  if (network === "none") {
+    args2.push("--network", "none");
+  }
+  if (spec.runtime === "podman") {
+    args2.push("--userns=keep-id");
+  }
+  if (spec.user !== void 0 && spec.user.trim() !== "") {
+    args2.push("--user", spec.user.trim());
+  }
+  args2.push(
+    "-v",
+    `${spec.workspaceHostDir}:${containerWorkdir}${mountSuffix}`,
+    "-w",
+    containerWorkdir,
+    "-e",
+    `GIT_CEILING_DIRECTORIES=${parentPosixDir(containerWorkdir)}`,
+    "-e",
+    "HOME=/tmp"
+  );
+  if (spec.env !== void 0) {
+    for (const [key, value2] of Object.entries(spec.env)) {
+      args2.push("-e", `${key}=${value2}`);
+    }
+  }
+  args2.push("--entrypoint", "sh", image, "-c", spec.command);
+  return { ok: true, runtime: spec.runtime, containerName: spec.containerName, args: args2 };
+};
+
+// src/adapters/process-run.ts
+import { spawn as spawn2 } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+var KILL_GRACE_MS = 2e3;
+var runProcess = ({
+  cwd,
+  command,
+  stdin: stdin4,
+  env,
+  timeoutMs,
+  killGraceMs = KILL_GRACE_MS
+}) => new Promise((resolve12) => {
+  const home = mkdtempSync(join(tmpdir(), "sandcastle-process-"));
+  const child = spawn2("sh", ["-c", command], {
+    cwd,
+    detached: process.platform !== "win32",
+    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...env },
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  let out = "";
+  let timedOut = false;
+  let settled = false;
+  let grace;
+  const finish = (exitCode, settlement, error3) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    clearTimeout(grace);
+    rmSync(home, { recursive: true, force: true });
+    const lines = out.split("\n").filter((line) => line.trim() !== "");
+    resolve12({
+      lines,
+      exitCode,
+      timedOut,
+      settlement,
+      settledByGrace: settlement === "grace",
+      ...error3 === void 0 ? {} : { error: error3 }
+    });
+  };
+  const killGroup = () => {
+    if (process.platform === "win32" || child.pid === void 0) {
+      child.kill("SIGKILL");
+      return;
+    }
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch (error3) {
+      if (error3.code !== "ESRCH") child.kill("SIGKILL");
+    }
+  };
+  const settleAfterGrace = (exitCode) => {
+    grace = setTimeout(() => {
+      child.stdout.destroy();
+      child.stderr.destroy();
+      child.stdin.destroy();
+      child.unref();
+      finish(exitCode(), "grace");
+    }, killGraceMs);
+  };
+  const timer = setTimeout(() => {
+    timedOut = true;
+    killGroup();
+    settleAfterGrace(() => child.exitCode ?? void 0);
+  }, timeoutMs);
+  child.stdout.on("data", (chunk) => {
+    out += chunk.toString("utf8");
+  });
+  child.stderr.on("data", (chunk) => {
+    out += chunk.toString("utf8");
+  });
+  child.stdin.on("error", () => void 0);
+  child.stdin.end(stdin4 ?? "");
+  child.on("error", (error3) => {
+    finish(void 0, "error", error3.message);
+  });
+  child.on("exit", (code) => {
+    if (timedOut || settled) return;
+    clearTimeout(timer);
+    killGroup();
+    settleAfterGrace(() => code ?? void 0);
+  });
+  child.on("close", (code) => {
+    finish(code ?? void 0, "close");
+  });
+});
+
+// src/adapters/check-container.ts
+var DEFAULT_CLEANUP_TIMEOUT_MS = 1e4;
+var lineCollector = () => {
+  const lines = [];
+  const push = (line) => {
+    if (line.trim() !== "") lines.push(line);
+  };
+  const flushes = [];
+  return {
+    lines,
+    stream: () => {
+      let rest = "";
+      flushes.push(() => {
+        push(rest);
+        rest = "";
+      });
+      return (chunk) => {
+        const parts2 = (rest + chunk).split("\n");
+        rest = parts2.pop() ?? "";
+        parts2.forEach(push);
+      };
+    },
+    flush: () => {
+      for (const flush of flushes) flush();
+    }
+  };
+};
+var createContainerCliExec = (interrupt8) => ({ command, args: args2, env, timeoutMs, stdin: stdin4, evenIfInterrupted }) => new Promise((resolve12) => {
+  const signal = evenIfInterrupted === true ? void 0 : interrupt8;
+  const interrupted3 = "the run was interrupted";
+  if (signal?.aborted === true) {
+    resolve12({ lines: [], exitCode: void 0, timedOut: false, error: interrupted3 });
+    return;
+  }
+  const child = spawn3(command, [...args2], { env: { ...env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
+  const output = lineCollector();
+  let timedOut = false;
+  let settled = false;
+  const finish = (exitCode, error3) => {
+    if (settled) return;
+    settled = true;
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    output.flush();
+    resolve12({ lines: output.lines, exitCode, timedOut, ...error3 === void 0 ? {} : { error: error3 } });
+  };
+  const onAbort = () => {
+    child.kill("SIGKILL");
+    finish(void 0, interrupted3);
+  };
+  signal?.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill("SIGKILL");
+    finish(void 0);
+  }, timeoutMs);
+  child.stdout.setEncoding("utf8").on("data", output.stream());
+  child.stderr.setEncoding("utf8").on("data", output.stream());
+  child.stdin.on("error", () => void 0);
+  child.stdin.end(stdin4 ?? "");
+  child.on("error", (error3) => {
+    finish(void 0, error3.message);
+  });
+  child.on("close", (code) => {
+    finish(code ?? void 0);
+  });
+});
+var execContainerCli = createContainerCliExec();
+var createContainerCheckRunner = (options) => {
+  const exec3 = options.exec ?? execContainerCli;
+  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS;
+  return async ({ workspaceHostDir, command, timeoutMs }) => {
+    const containerName = `sandcastle-check-${randomBytes(8).toString("hex")}`;
+    const built = buildCheckContainerArgs({
+      runtime: options.runtime,
+      image: options.image,
+      workspaceHostDir,
+      command,
+      timeoutMs,
+      containerName,
+      ...options.resources === void 0 ? {} : { resources: options.resources },
+      ...options.containerWorkdir === void 0 ? {} : { containerWorkdir: options.containerWorkdir },
+      ...options.network === void 0 ? {} : { network: options.network },
+      ...options.env === void 0 ? {} : { env: options.env },
+      ...options.user === void 0 ? {} : { user: options.user },
+      ...options.selinuxLabel === void 0 ? {} : { selinuxLabel: options.selinuxLabel }
+    });
+    if (!built.ok) {
+      return {
+        lines: [],
+        exitCode: void 0,
+        timedOut: false,
+        error: `refused to start check container: ${built.errors.join("; ")}`
+      };
+    }
+    const cliEnv = containerCliEnvironment(options.hostEnv ?? process.env);
+    const result2 = await exec3({
+      command: built.runtime,
+      args: built.args,
+      env: cliEnv,
+      timeoutMs
+    });
+    if (result2.timedOut || result2.exitCode === void 0 && result2.error !== void 0) {
+      await exec3({
+        command: built.runtime,
+        args: ["rm", "-f", built.containerName],
+        env: cliEnv,
+        timeoutMs: cleanupTimeoutMs,
+        evenIfInterrupted: true
+      });
+    }
+    return result2;
+  };
+};
+var localProcessCheckRunner = ({ workspaceHostDir, ceilingDir, command, timeoutMs }) => runProcess({
+  cwd: workspaceHostDir,
+  command,
+  env: { GIT_CEILING_DIRECTORIES: ceilingDir },
+  timeoutMs
+});
+
+// src/adapters/remove-tree.ts
+import { chmodSync, lstatSync, readdirSync, rmSync as rmSync2 } from "node:fs";
+import { join as join2 } from "node:path";
+var OWNER_ALL = 448;
+var restoreOwnerAccess = (path2) => {
+  try {
+    const stat3 = lstatSync(path2);
+    if (!stat3.isDirectory()) return;
+    chmodSync(path2, stat3.mode | OWNER_ALL);
+    for (const name of readdirSync(path2)) restoreOwnerAccess(join2(path2, name));
+  } catch {
+  }
+};
+var remove = (path2) => {
+  rmSync2(path2, { recursive: true, force: true });
+};
+var removeTree = (path2) => {
+  try {
+    remove(path2);
+    return null;
+  } catch {
+    restoreOwnerAccess(path2);
+  }
+  try {
+    remove(path2);
+    return null;
+  } catch (error3) {
+    return error3 instanceof Error ? error3.message : String(error3);
+  }
+};
+
+// src/adapters/git-workspace.ts
+var REMOTE = "origin";
+var ZERO_OID = "0".repeat(40);
+var ORCHESTRATOR_GIT_FLAGS = [
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "commit.gpgsign=false",
+  "-c",
+  "tag.gpgsign=false"
+];
+var ORCHESTRATOR_IDENTITY = [
+  ...ORCHESTRATOR_GIT_FLAGS,
+  "-c",
+  "user.name=Sandcastle Factory",
+  "-c",
+  "user.email=factory@users.noreply.github.com"
+];
+var FETCH_FROM_AGENT = [
+  ...ORCHESTRATOR_GIT_FLAGS,
+  "-c",
+  "fetch.fsckObjects=true",
+  "fetch",
+  "--quiet",
+  "--no-tags",
+  "--no-recurse-submodules",
+  "--no-write-fetch-head"
+];
+var oneLine = (text3) => text3.replace(/\s+/g, " ").trim();
+var parseCommitLog = (stdout2) => stdout2.split("\0").slice(0, -1).map((entry) => {
+  const cleaned = entry.replace(/^\n+/, "");
+  const firstSep = cleaned.indexOf("");
+  const secondSep = cleaned.indexOf("", firstSep + 1);
+  const sha = firstSep >= 0 ? cleaned.slice(0, firstSep).trim() : "";
+  const parentsRaw = firstSep >= 0 && secondSep > firstSep ? cleaned.slice(firstSep + 1, secondSep).trim() : "";
+  const message = secondSep >= 0 ? cleaned.slice(secondSep + 1).trim() : "";
+  const parents = parentsRaw === "" ? [] : parentsRaw.split(/\s+/);
+  return { sha, parents, message };
+});
+var parseHeadSymref = (stdout2) => {
+  let headBranch = null;
+  let hasHead = false;
+  for (const line of stdout2.split("\n")) {
+    const trimmed2 = line.trim();
+    if (trimmed2 === "") continue;
+    const symMatch = /^ref:\s+refs\/heads\/(.+)\tHEAD$/.exec(trimmed2);
+    if (symMatch !== null) {
+      headBranch = symMatch[1] ?? null;
+      continue;
+    }
+    if (/^[0-9a-f]{40}\tHEAD$/.test(trimmed2)) {
+      hasHead = true;
+    }
+  }
+  return { headBranch, hasHead };
+};
+var repository = (options) => {
+  const inRepo = {
+    cwd: options.repoDir,
+    ...options.gitEnv === void 0 ? {} : { env: options.gitEnv }
+  };
+  const agentReadEnv = { ...options.gitEnv, GIT_NO_LAZY_FETCH: "1" };
+  const tipOf2 = async (ref) => {
+    const result2 = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], inRepo);
+    return result2.code === 0 ? result2.stdout.trim() : null;
+  };
+  const isAncestor = async (ancestor, of4) => (await gitTry([...ORCHESTRATOR_GIT_FLAGS, "merge-base", "--is-ancestor", ancestor, of4], inRepo)).code === 0;
+  const isFirstParentAncestor = async (ancestor, tip) => {
+    if (ancestor === tip) return true;
+    const log6 = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "log", "--first-parent", "--format=%P", `${ancestor}..${tip}`],
+      inRepo
+    );
+    if (log6.code !== 0 || log6.stdout === "") return false;
+    const lines = log6.stdout.replace(/\n$/, "").split("\n");
+    const oldestParents = lines.at(-1);
+    if (oldestParents === void 0 || oldestParents.trim() === "") return false;
+    const [firstParent] = oldestParents.trim().split(/\s+/);
+    return firstParent === ancestor;
+  };
+  const readLog = async (range, firstParentOnly) => {
+    const args2 = [
+      ...ORCHESTRATOR_GIT_FLAGS,
+      "log",
+      ...firstParentOnly ? ["--first-parent"] : [],
+      "--reverse",
+      "--format=%H%x1f%P%x1f%B%x00",
+      range
+    ];
+    const log6 = await gitTry(args2, inRepo);
+    if (log6.code !== 0) return null;
+    return parseCommitLog(log6.stdout);
+  };
+  const assessRecord = async (tip, base) => {
+    const range = `${base.sha}..${tip}`;
+    const firstParentCommits = await readLog(range, true);
+    if (firstParentCommits === null) return { status: "missing" };
+    const allCommitsAfterBase = await readLog(range, false) ?? firstParentCommits;
+    const tipContainsSelectedBase = await isAncestor(base.sha, tip);
+    return assessBaseRecord({ base, firstParentCommits, allCommitsAfterBase, tipContainsSelectedBase });
+  };
+  const readRemoteTip = async (remoteBranch) => {
+    const listed = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "ls-remote", REMOTE, remoteBranch], inRepo);
+    if (listed.code !== 0) return { ok: false, error: oneLine(listed.stderr) };
+    const sha = listed.stdout.trim().split(/\s+/)[0] || null;
+    return { ok: true, tip: sha };
+  };
+  const saveQuarantineRef = async (branch, reason, tip) => {
+    const token = `${shortSha(tip)}-${randomBytes2(6).toString("hex")}`;
+    const ref = quarantineRef(branch, reason, token);
+    await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", ref, tip, ZERO_OID], inRepo);
+    return ref;
+  };
+  return {
+    inRepo,
+    tipOf: tipOf2,
+    isAncestor,
+    isFirstParentAncestor,
+    assessRecord,
+    readRemoteTip,
+    saveQuarantineRef,
+    fetchRefFromAgent: (dir3, sourceRef, into) => gitTry([...FETCH_FROM_AGENT, dir3, `+${sourceRef}:${into}`], { ...inRepo, env: agentReadEnv }),
+    readAgentHeadSymref: async (dir3) => {
+      const result2 = await gitTry(
+        [...ORCHESTRATOR_GIT_FLAGS, "-c", "fetch.fsckObjects=true", "ls-remote", "--symref", dir3, "HEAD"],
+        { ...inRepo, env: agentReadEnv }
+      );
+      if (result2.code !== 0) return { headBranch: null, hasHead: false };
+      return parseHeadSymref(result2.stdout);
+    },
+    forget: (ref) => gitTry([...ORCHESTRATOR_GIT_FLAGS, "update-ref", "-d", ref], inRepo)
+  };
+};
+var gitWorkspace = (options) => {
+  const repo = repository(options);
+  const { inRepo, tipOf: tipOf2, isAncestor, assessRecord } = repo;
+  const remoteRef = (branch) => `refs/remotes/${REMOTE}/${branch}`;
+  const clearLeftover = async (paths, branch) => {
+    if (existsSync(paths.dir)) {
+      const leftoverRef = `refs/factory/leftover/${branch}`;
+      const fetched = await repo.fetchRefFromAgent(paths.dir, `refs/heads/${branch}`, leftoverRef);
+      const leftover = fetched.code === 0 ? await tipOf2(leftoverRef) : null;
+      if (leftover !== null) {
+        const kept = await tipOf2(keptRef(branch));
+        const plan = planLeftover({
+          kept,
+          leftover,
+          keptInLeftover: kept !== null && await isAncestor(kept, leftover),
+          leftoverInKept: kept !== null && await isAncestor(leftover, kept)
+        });
+        await repo.forget(leftoverRef);
+        if (plan === "stop") {
+          throw new Error(
+            `an earlier run left commits for ${branch} at ${shortSha(leftover)} in ${paths.dir}, and they have diverged from the unpublished commits at ${keptRef(branch)}. Nothing was discarded. Remove that directory or delete that ref, then run again`
+          );
+        }
+        if (plan === "keep-leftover") {
+          await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", keptRef(branch), leftover], inRepo);
+        }
+      }
+    }
+    const stuck = removePaths(paths);
+    if (stuck.length > 0) {
+      throw new Error(
+        `${stuck.map(({ path: path2, reason }) => `could not remove ${path2}, which an earlier run left behind: ${reason}`).join("; ")}. Remove it by hand, then run again`
+      );
+    }
+  };
+  return {
+    inspect: async (issue, base) => {
+      await git([...ORCHESTRATOR_GIT_FLAGS, "fetch", "--prune", REMOTE], inRepo);
+      const branch = factoryBranch(issue, options.branchPrefix);
+      const tip = await tipOf2(remoteRef(branch));
+      const baseTip = await tipOf2(remoteRef(base.branch));
+      const branchPrefixField = options.branchPrefix === void 0 ? {} : { branchPrefix: options.branchPrefix };
+      if (tip === null) return { issue, ...branchPrefixField, base, baseTip, existing: null };
+      const assessment = await assessRecord(tip, base);
+      const containsBase = assessment.status === "valid" && await isAncestor(assessment.record.sha, tip);
+      return { issue, ...branchPrefixField, base, baseTip, existing: { tip, assessment, containsBase } };
+    },
+    open: async (plan) => {
+      const { branch, base } = plan;
+      mkdirSync(options.worktreeRoot, { recursive: true });
+      const slug = branch.replaceAll("/", "-");
+      const paths = {
+        root: options.worktreeRoot,
+        dir: join3(options.worktreeRoot, slug),
+        checkPrefix: `${slug}.check`,
+        reviewPrefix: `${slug}.review`,
+        indexPrefix: `${slug}.index`
+      };
+      await clearLeftover(paths, branch);
+      const remoteStart = plan.kind === "create" ? base.sha : plan.tip;
+      const kept = await tipOf2(keptRef(branch));
+      let keptAssessment = null;
+      if (kept !== null) {
+        keptAssessment = await assessRecord(kept, base);
+      }
+      const start3 = planStart({
+        branch,
+        kind: plan.kind,
+        remoteStart,
+        ...options.allowReviveDeletedBranch === void 0 ? {} : { allowReviveDeletedBranch: options.allowReviveDeletedBranch },
+        kept: kept === null ? null : {
+          tip: kept,
+          onRemote: await isAncestor(kept, remoteStart),
+          extendsRemote: await isAncestor(remoteStart, kept),
+          recordMatches: keptAssessment !== null && keptAssessment.status === "valid" && sameBaseRecord(keptAssessment.record, { issue: plan.issue, ...base })
+        }
+      });
+      if (start3.kind === "stop") throw new Error(start3.reason);
+      if (start3.kind === "fresh" && start3.forgetKept) await repo.forget(keptRef(branch));
+      let lastKnownRemoteTip = start3.lastKnownRemoteTip;
+      let startTip = start3.startTip;
+      if (plan.kind === "create") {
+        if (start3.needsBaseRecordCommit) {
+          startTip = await git([...ORCHESTRATOR_IDENTITY, "commit-tree", `${base.sha}^{tree}`, "-p", base.sha], {
+            ...inRepo,
+            stdin: baseRecordMessage({ issue: plan.issue, ...base })
+          });
+        }
+        await git([...ORCHESTRATOR_GIT_FLAGS, "push", REMOTE, `${startTip}:refs/heads/${branch}`], inRepo);
+        lastKnownRemoteTip = startTip;
+        await repo.forget(keptRef(branch));
+      }
+      const candidate = `refs/factory/candidate/${branch}`;
+      try {
+        await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", candidate, startTip], inRepo);
+        const inAgentDir = { ...inRepo, cwd: paths.dir };
+        await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, paths.dir], inRepo);
+        await git(
+          [
+            ...ORCHESTRATOR_GIT_FLAGS,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            options.repoDir,
+            `+${candidate}:${remoteRef(branch)}`,
+            `+${remoteRef(base.branch)}:${remoteRef(base.branch)}`
+          ],
+          inAgentDir
+        );
+        await git([...ORCHESTRATOR_GIT_FLAGS, "checkout", "--quiet", "-B", branch, remoteRef(branch)], inAgentDir);
+        const gitDir = await git([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--absolute-git-dir"], inRepo);
+        return session({
+          ...options,
+          checkRunner: options.checkRunner ?? localProcessCheckRunner,
+          repo,
+          paths,
+          gitDir,
+          branch,
+          base,
+          candidate,
+          startTip,
+          lastKnownRemoteTip
+        });
+      } catch (error3) {
+        removePaths(paths);
+        throw error3;
+      }
+    }
+  };
+};
+var matchingEntries = (root, prefixes) => {
+  try {
+    return readdirSync2(root).filter((name) => prefixes.some((prefix) => name === prefix || name.startsWith(`${prefix}-`))).map((name) => join3(root, name));
+  } catch {
+    return [];
+  }
+};
+var removePaths = (paths) => [paths.dir, ...matchingEntries(paths.root, [paths.checkPrefix, paths.reviewPrefix, paths.indexPrefix])].flatMap((path2) => {
+  const reason = removeTree(path2);
+  return reason === null ? [] : [{ path: path2, reason }];
+});
+var session = (ctx) => {
+  const { repo, paths, branch, base } = ctx;
+  const { inRepo } = repo;
+  const remoteBranch = `refs/heads/${branch}`;
+  let fetchedAgentState;
+  let lastKnownRemoteTip = ctx.lastKnownRemoteTip;
+  let currentAnchorTip = ctx.startTip;
+  const warn3 = ctx.warn ?? ((message) => void process.stderr.write(`sandcastle-runner: ${message}
+`));
+  const randomIndexPath = (dir3, prefix) => join3(dir3, `${prefix}-${randomBytes2(8).toString("hex")}`);
+  const readAgentBranch = async () => {
+    const fetchedExpected = await repo.fetchRefFromAgent(paths.dir, `refs/heads/${branch}`, ctx.candidate);
+    const expectedBranchTip = fetchedExpected.code === 0 ? await repo.tipOf(ctx.candidate) : null;
+    const { headBranch, hasHead } = await repo.readAgentHeadSymref(paths.dir);
+    let headTip = null;
+    const needsHeadFetch = hasHead && (expectedBranchTip === null || expectedBranchTip === currentAnchorTip && headBranch !== branch);
+    if (needsHeadFetch) {
+      const tempHeadRef = `refs/factory/agent-head/${branch}-${randomBytes2(6).toString("hex")}`;
+      try {
+        const fetchedHead = await repo.fetchRefFromAgent(paths.dir, "HEAD", tempHeadRef);
+        if (fetchedHead.code === 0) {
+          headTip = await repo.tipOf(tempHeadRef);
+        }
+      } finally {
+        await repo.forget(tempHeadRef);
+      }
+    }
+    const keepsStartFirstParent = expectedBranchTip !== null && await repo.isFirstParentAncestor(currentAnchorTip, expectedBranchTip);
+    const classification = classifyAgentBranch({
+      expectedBranch: branch,
+      startTip: currentAnchorTip,
+      expectedBranchTip,
+      headBranch,
+      headTip,
+      keepsStartFirstParent
+    });
+    const keepDecision = decideKeepAfterAgentRead(
+      classification.kind === "ok" ? { kind: "ok", tip: classification.tip, lastKnownRemoteTip } : classification.kind === "history-rewritten" ? {
+        kind: "history-rewritten",
+        preserveTip: classification.preserveTip,
+        lastKnownRemoteTip
+      } : {
+        kind: "branch-renamed",
+        preserveTip: classification.preserveTip,
+        lastKnownRemoteTip
+      }
+    );
+    let savedQuarantineRef;
+    if (keepDecision.action === "keep") {
+      await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", keptRef(branch), keepDecision.tip], inRepo);
+    } else if (keepDecision.action === "quarantine") {
+      savedQuarantineRef = await repo.saveQuarantineRef(branch, keepDecision.reason, keepDecision.tip);
+    }
+    const resolvedTip = classification.kind === "ok" ? classification.tip : classification.kind === "history-rewritten" ? classification.tip : classification.preserveTip ?? currentAnchorTip;
+    return fetchedAgentState = {
+      tip: resolvedTip,
+      classification,
+      ...savedQuarantineRef === void 0 ? {} : { quarantineRef: savedQuarantineRef }
+    };
+  };
+  const compareWithCommit = async (dir3, tip, index) => {
+    rmSync3(index, { force: true });
+    const viewing = {
+      cwd: dir3,
+      env: { ...ctx.gitEnv, GIT_INDEX_FILE: index, GIT_OPTIONAL_LOCKS: "0" }
+    };
+    const onFiles = [
+      ...ORCHESTRATOR_GIT_FLAGS,
+      `--git-dir=${ctx.gitDir}`,
+      `--work-tree=${dir3}`,
+      "-c",
+      "core.fsmonitor=false",
+      "-c",
+      "core.untrackedCache=false"
+    ];
+    const splitNull = (output) => output.split("\0").filter((entry) => entry !== "");
+    try {
+      await git([...onFiles, "read-tree", tip], viewing);
+      await gitTry([...onFiles, "update-index", "-q", "--refresh", "--ignore-submodules"], viewing);
+      const changed = await git(
+        [...onFiles, "diff-files", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=all"],
+        viewing
+      );
+      const added = await git([...onFiles, "ls-files", "--others", "--exclude-standard", "-z"], viewing);
+      return { changed: splitNull(changed), added: splitNull(added) };
+    } finally {
+      rmSync3(index, { force: true });
+    }
+  };
+  const uncommitted = async (tip) => {
+    const tempIndex = randomIndexPath(paths.root, paths.indexPrefix);
+    const { changed, added } = await compareWithCommit(paths.dir, tip, tempIndex);
+    return [...changed, ...added];
+  };
+  const toPublishBranchOutcome = (state) => {
+    if (state.classification.kind === "ok") return { kind: "ok" };
+    if (state.classification.kind === "history-rewritten") {
+      return {
+        kind: "history-rewritten",
+        ...state.quarantineRef === void 0 ? {} : { quarantineRef: state.quarantineRef }
+      };
+    }
+    return {
+      kind: "branch-renamed",
+      actualBranch: state.classification.actualBranch,
+      ...state.quarantineRef === void 0 ? {} : { quarantineRef: state.quarantineRef }
+    };
+  };
+  return {
+    runAgent: (request2) => ctx.runAgent(paths.dir, request2),
+    state: async () => {
+      const current = await readAgentBranch();
+      const { tip, classification, quarantineRef: qRef } = current;
+      const newCommits = classification.kind === "ok" ? Number(await git([...ORCHESTRATOR_GIT_FLAGS, "rev-list", "--count", `${ctx.startTip}..${tip}`], inRepo)) : 0;
+      const differsFromBase = (await gitTry([...ORCHESTRATOR_GIT_FLAGS, "diff", "--quiet", "--no-ext-diff", "--no-textconv", base.sha, tip], inRepo)).code !== 0;
+      return {
+        head: tip,
+        newCommits,
+        differsFromBase,
+        uncommitted: await uncommitted(tip),
+        branchStatus: classification.kind,
+        ...classification.kind === "branch-renamed" ? { renamedTo: classification.actualBranch } : {},
+        ...qRef === void 0 ? {} : { quarantineRef: qRef }
+      };
+    },
+    runCheck: async () => {
+      const { tip } = fetchedAgentState ?? await readAgentBranch();
+      const home = realpathSync(mkdtempSync2(join3(paths.root, `${paths.checkPrefix}-`)));
+      const tree = join3(home, "tree");
+      const checkoutIndex = randomIndexPath(home, "checkout-index");
+      const verifyIndex = randomIndexPath(home, "verify-index");
+      try {
+        mkdirSync(tree);
+        const writing = { ...inRepo, env: { ...ctx.gitEnv, GIT_INDEX_FILE: checkoutIndex } };
+        const fromRepo = [...ORCHESTRATOR_GIT_FLAGS, `--git-dir=${ctx.gitDir}`, `--work-tree=${tree}`];
+        await git([...fromRepo, "read-tree", tip], writing);
+        await git([...fromRepo, "checkout-index", "--all", `--prefix=${tree}/`], writing);
+        rmSync3(checkoutIndex, { force: true });
+        const run6 = await ctx.checkRunner({
+          workspaceHostDir: tree,
+          ceilingDir: home,
+          command: ctx.checkCommand,
+          timeoutMs: ctx.checkLimitMs
+        });
+        const { changed } = await compareWithCommit(tree, tip, verifyIndex);
+        return checkOutcome(ctx.checkCommand, run6, changed);
+      } finally {
+        const reason = removeTree(home);
+        if (reason !== null) warn3(`could not remove ${home}: ${reason}`);
+      }
+    },
+    publish: async () => {
+      const current = fetchedAgentState ?? await readAgentBranch();
+      const remoteBefore = await repo.readRemoteTip(remoteBranch);
+      const plan = planPublish({
+        branch,
+        tip: current.tip,
+        expected: lastKnownRemoteTip,
+        remote: remoteBefore,
+        branchOutcome: toPublishBranchOutcome(current)
+      });
+      let result2;
+      if (plan.action === "push") {
+        const pushed = await gitTry(
+          [...ORCHESTRATOR_GIT_FLAGS, "push", REMOTE, `${current.tip}:${remoteBranch}`],
+          inRepo
+        );
+        if (pushed.code === 0) {
+          result2 = pushOutcome(branch, pushed);
+        } else {
+          const remoteAfter = await repo.readRemoteTip(remoteBranch);
+          result2 = pushOutcome(branch, pushed, { expected: lastKnownRemoteTip, remoteAfter });
+        }
+      } else {
+        result2 = plan.result;
+      }
+      if (shouldForgetKeptAfterPublish(result2)) {
+        await repo.forget(keptRef(branch));
+        lastKnownRemoteTip = current.tip;
+        currentAnchorTip = current.tip;
+      }
+      return result2;
+    },
+    diffAgainstBase: async () => {
+      const { tip } = fetchedAgentState ?? await readAgentBranch();
+      const range = `${base.sha}..${tip}`;
+      const [diffStat, namesRaw, diff8, logRaw] = await Promise.all([
+        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--stat", "--no-ext-diff", "--no-textconv", range], inRepo),
+        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", range], inRepo),
+        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--no-ext-diff", "--no-textconv", range], inRepo),
+        gitTry([...ORCHESTRATOR_GIT_FLAGS, "log", "--reverse", "--format=%B%x00", range], inRepo)
+      ]);
+      const changedFiles = namesRaw.split("\0").filter((entry) => entry !== "").sort();
+      const commitMessages = logRaw.code === 0 ? logRaw.stdout.split("\0").map((entry) => entry.trim()).filter((entry) => entry !== "" && parseBaseRecord(entry) === null) : [];
+      return {
+        baseBranch: base.branch,
+        baseSha: base.sha,
+        headSha: tip,
+        diffStat,
+        diff: diff8,
+        changedFiles,
+        commitMessages
+      };
+    },
+    runReview: async (request2) => {
+      const { tip } = fetchedAgentState ?? await readAgentBranch();
+      const reviewHome = realpathSync(mkdtempSync2(join3(paths.root, `${paths.reviewPrefix}-`)));
+      const reviewDir = join3(reviewHome, "repo");
+      const verifyIndex = randomIndexPath(reviewHome, "review-verify-index");
+      const reviewRef = `refs/factory/review/${branch}-${randomBytes2(6).toString("hex")}`;
+      const baseTempRef = `refs/factory/review-base/${branch}-${randomBytes2(6).toString("hex")}`;
+      const inReviewDir = { ...inRepo, cwd: reviewDir };
+      const agentReadEnv = { ...ctx.gitEnv, GIT_NO_LAZY_FETCH: "1" };
+      try {
+        await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", reviewRef, tip], inRepo);
+        await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", baseTempRef, base.sha], inRepo);
+        await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, reviewDir], inRepo);
+        await git(
+          [
+            ...ORCHESTRATOR_GIT_FLAGS,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            ctx.repoDir,
+            `+${reviewRef}:refs/remotes/${REMOTE}/${branch}`,
+            `+${baseTempRef}:refs/remotes/${REMOTE}/${base.branch}`
+          ],
+          inReviewDir
+        );
+        await git(
+          [...ORCHESTRATOR_GIT_FLAGS, "checkout", "--quiet", "-B", branch, `refs/remotes/${REMOTE}/${branch}`],
+          inReviewDir
+        );
+        const run6 = await ctx.runAgent(reviewDir, { ...request2, mode: request2.mode ?? "review" });
+        const mutationReasons = [];
+        const { changed, added } = await compareWithCommit(reviewDir, tip, verifyIndex);
+        const mutatedFiles = [...changed, ...added].sort();
+        if (mutatedFiles.length > 0) {
+          mutationReasons.push(`modified or added files: ${mutatedFiles.join(", ")}`);
+        }
+        const sym = await repo.readAgentHeadSymref(reviewDir);
+        if (sym.headBranch !== branch) {
+          mutationReasons.push(
+            `changed HEAD from branch "${branch}" to ${sym.headBranch === null ? "detached HEAD" : `branch "${sym.headBranch}"`}`
+          );
+        }
+        const listedHeads = await gitTry(
+          [...ORCHESTRATOR_GIT_FLAGS, "-c", "fetch.fsckObjects=true", "ls-remote", "--heads", reviewDir],
+          { ...inRepo, env: agentReadEnv }
+        );
+        if (listedHeads.code !== 0) {
+          mutationReasons.push("corrupted review repository refs");
+        } else {
+          const headEntries = listedHeads.stdout.split("\n").map((line) => line.trim()).filter((line) => line !== "").map((line) => {
+            const [sha = "", ref = ""] = line.split(/\s+/);
+            return { sha, ref };
+          });
+          const expectedRef = `refs/heads/${branch}`;
+          const soleEntry = headEntries.length === 1 ? headEntries[0] : void 0;
+          if (soleEntry === void 0 || soleEntry.ref !== expectedRef || soleEntry.sha !== tip) {
+            const summary = headEntries.map((e) => `${e.ref}@${shortSha(e.sha)}`).join(", ") || "(none)";
+            mutationReasons.push(
+              `mutated branch refs (expected ${expectedRef}@${shortSha(tip)}, found ${summary})`
+            );
+          }
+        }
+        const mutated = mutationReasons.length > 0;
+        return {
+          run: run6,
+          mutated,
+          mutatedFiles,
+          ...mutated ? { mutationDetail: `independent reviewer mutated its read-only checkout: ${mutationReasons.join("; ")}` } : {}
+        };
+      } finally {
+        await repo.forget(reviewRef);
+        await repo.forget(baseTempRef);
+        const reason = removeTree(reviewHome);
+        if (reason !== null) warn3(`could not remove ${reviewHome}: ${reason}`);
+      }
+    },
+    checkBaseTip: async () => {
+      const read2 = await repo.readRemoteTip(`refs/heads/${base.branch}`);
+      return read2.ok ? read2.tip : null;
+    },
+    close: () => {
+      try {
+        for (const { path: path2, reason } of removePaths(paths)) warn3(`could not remove ${path2}: ${reason}`);
+      } catch {
+      }
+      return Promise.resolve();
+    }
+  };
+};
+
+// src/adapters/candidate-bundle.ts
+var SHA_40 = /^[0-9a-f]{40}$/;
+var BUNDLE_FETCH_FLAGS = [
+  ...ORCHESTRATOR_GIT_FLAGS,
+  "-c",
+  "fetch.fsckObjects=true",
+  "fetch",
+  "--quiet",
+  "--no-tags",
+  "--no-recurse-submodules",
+  "--no-write-fetch-head"
+];
+var gitHttpAuthEnv = (token, remoteUrl) => {
+  const trimmed2 = token?.trim() ?? "";
+  if (trimmed2 === "") return {};
+  if (remoteUrl !== void 0 && !/^https?:\/\//i.test(remoteUrl)) return {};
+  const auth = Buffer.from(`x-access-token:${trimmed2}`, "utf8").toString("base64");
+  return {
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "http.extraHeader",
+    GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}`
+  };
+};
+var tipOf = async (ref, cwd) => {
+  const res = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], { cwd });
+  const sha = res.code === 0 ? res.stdout.trim() : "";
+  return SHA_40.test(sha) ? sha : null;
+};
+var verifyFirstParentDescendant = async (cwd, baseSha, headSha2) => {
+  if (!SHA_40.test(baseSha) || !SHA_40.test(headSha2)) {
+    return { ok: false, reason: "baseSha and headSha must be full 40-hex commit SHAs" };
+  }
+  const hasBase = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "cat-file", "-e", `${baseSha}^{commit}`], { cwd });
+  if (hasBase.code !== 0) {
+    return { ok: false, reason: `planned base commit ${shortSha(baseSha)} is not present in the bundle object store` };
+  }
+  if (headSha2 === baseSha) {
+    return { ok: false, reason: `candidate head ${shortSha(headSha2)} has no commits beyond planned base ${shortSha(baseSha)}` };
+  }
+  const ancestor = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "merge-base", "--is-ancestor", baseSha, headSha2], { cwd });
+  if (ancestor.code !== 0) {
+    return {
+      ok: false,
+      reason: `candidate head ${shortSha(headSha2)} does not descend from planned base commit ${shortSha(baseSha)}`
+    };
+  }
+  const log6 = await gitTry(
+    [...ORCHESTRATOR_GIT_FLAGS, "log", "--first-parent", "--format=%P", `${baseSha}..${headSha2}`],
+    { cwd }
+  );
+  if (log6.code !== 0 || log6.stdout.trim() === "") {
+    return {
+      ok: false,
+      reason: `candidate head ${shortSha(headSha2)} has no first-parent path back to planned base ${shortSha(baseSha)}`
+    };
+  }
+  const lines = log6.stdout.replace(/\n$/, "").split("\n");
+  const oldestParents = lines.at(-1)?.trim() ?? "";
+  const [firstParent] = oldestParents.split(/\s+/);
+  if (firstParent !== baseSha) {
+    return {
+      ok: false,
+      reason: `candidate head ${shortSha(headSha2)} does not descend along first-parent lineage from planned base ${shortSha(baseSha)}`
+    };
+  }
+  return { ok: true };
+};
+var unpackEngineerOrigin = async (options) => {
+  const { workDir, baseBundlePath, baseBranch, baseSha, candidateBundlePath, branch, expectedHeadSha } = options;
+  if (!existsSync2(baseBundlePath)) {
+    return { ok: false, reason: `Base bundle not found at "${baseBundlePath}".` };
+  }
+  mkdirSync2(workDir, { recursive: true });
+  const originDir = join4(workDir, "origin.git");
+  const repoDir = join4(workDir, "repo");
+  const init = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", "--bare", `--initial-branch=${baseBranch}`, originDir], {
+    cwd: workDir
+  });
+  if (init.code !== 0) {
+    return { ok: false, reason: `Failed to initialise local Engineer origin: ${init.stderr.trim()}` };
+  }
+  const fetchOpts = { cwd: originDir, env: { GIT_NO_LAZY_FETCH: "1" } };
+  const baseRef = `refs/heads/${baseBranch}`;
+  const fetchedBase = await gitTry([...BUNDLE_FETCH_FLAGS, baseBundlePath, `${baseRef}:${baseRef}`], fetchOpts);
+  if (fetchedBase.code !== 0) {
+    return {
+      ok: false,
+      reason: `Failed to unpack base bundle "${baseBundlePath}" for ${baseBranch}: ${fetchedBase.stderr.trim()}`
+    };
+  }
+  const actualBaseSha = await tipOf(baseRef, originDir);
+  if (actualBaseSha !== baseSha) {
+    return {
+      ok: false,
+      reason: `Base bundle ${baseBranch} tip ${actualBaseSha ?? "(missing)"} does not match planned base ${baseSha}.`
+    };
+  }
+  if (candidateBundlePath !== void 0 && existsSync2(candidateBundlePath) && branch !== void 0) {
+    const branchRef = `refs/heads/${branch}`;
+    const fetchedCand = await gitTry([...BUNDLE_FETCH_FLAGS, candidateBundlePath, `${branchRef}:${branchRef}`], fetchOpts);
+    if (fetchedCand.code !== 0) {
+      return {
+        ok: false,
+        reason: `Failed to unpack prior candidate bundle "${candidateBundlePath}": ${fetchedCand.stderr.trim()}`
+      };
+    }
+    const actualHead = await tipOf(branchRef, originDir);
+    if (actualHead === null) {
+      return { ok: false, reason: `Prior candidate bundle does not contain ${branchRef}.` };
+    }
+    if (expectedHeadSha !== void 0 && actualHead !== expectedHeadSha) {
+      return {
+        ok: false,
+        reason: `Prior candidate bundle tip ${shortSha(actualHead)} does not match checkpoint head ${shortSha(expectedHeadSha)}.`
+      };
+    }
+    const ancestry = await verifyFirstParentDescendant(originDir, baseSha, actualHead);
+    if (!ancestry.ok) {
+      return { ok: false, reason: `Prior candidate bundle failed ancestry check: ${ancestry.reason}.` };
+    }
+  }
+  const cloned = await gitTry(
+    [...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--branch", baseBranch, originDir, repoDir],
+    { cwd: workDir }
+  );
+  if (cloned.code !== 0) {
+    return { ok: false, reason: `Failed to clone local Engineer origin: ${cloned.stderr.trim()}` };
+  }
+  return { ok: true, originDir, repoDir };
+};
+var exportCandidateBundle = async (options) => {
+  const { originDir, branch, bundlePath } = options;
+  const branchRef = `refs/heads/${branch}`;
+  const headSha2 = await tipOf(branchRef, originDir);
+  if (headSha2 === null) {
+    return { ok: false, reason: `Branch "${branch}" was not found in local Engineer origin.` };
+  }
+  mkdirSync2(dirname(bundlePath), { recursive: true });
+  const tempPath = `${bundlePath}.${randomBytes3(6).toString("hex")}.tmp`;
+  try {
+    const created = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "bundle", "create", tempPath, branchRef], {
+      cwd: originDir
+    });
+    if (created.code !== 0) {
+      rmSync4(tempPath, { force: true });
+      return { ok: false, reason: `Failed to create candidate.bundle: ${created.stderr.trim()}` };
+    }
+    renameSync(tempPath, bundlePath);
+    return { ok: true, headSha: headSha2 };
+  } catch (error3) {
+    rmSync4(tempPath, { force: true });
+    return { ok: false, reason: error3 instanceof Error ? error3.message : String(error3) };
+  }
+};
+var importAndPushCandidateBundle = async (options) => {
+  const { bundlePath, baseBundlePath, branch, baseBranch, baseSha, defaultBranch, expectedHeadSha, remoteUrl, token } = options;
+  if (branch === baseBranch || defaultBranch !== void 0 && branch === defaultBranch) {
+    return {
+      ok: false,
+      code: "refused-branch",
+      reason: `Refused to push candidate bundle onto protected/base branch "${branch}".`
+    };
+  }
+  if (!existsSync2(bundlePath)) {
+    return {
+      ok: false,
+      code: "bundle-missing",
+      reason: `Candidate bundle not found at "${bundlePath}".`
+    };
+  }
+  if (!SHA_40.test(baseSha) || !SHA_40.test(expectedHeadSha)) {
+    return {
+      ok: false,
+      code: "bundle-invalid",
+      reason: "Planned baseSha and expectedHeadSha must be 40-hex commit SHAs."
+    };
+  }
+  const tempRepo = mkdtempSync3(join4(tmpdir2(), "sandcastle-publish-bundle-"));
+  try {
+    const init = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", "--bare", tempRepo], { cwd: tempRepo });
+    if (init.code !== 0) {
+      return { ok: false, code: "bundle-invalid", reason: `Failed to initialise publish staging repo: ${init.stderr.trim()}` };
+    }
+    const bundleEnv = { cwd: tempRepo, env: { GIT_NO_LAZY_FETCH: "1" } };
+    if (baseBundlePath !== void 0 && existsSync2(baseBundlePath)) {
+      const baseStagingRef = "refs/sandcastle/planned-base";
+      const fetchedBase = await gitTry(
+        [...BUNDLE_FETCH_FLAGS, baseBundlePath, `refs/heads/${baseBranch}:${baseStagingRef}`],
+        bundleEnv
+      );
+      if (fetchedBase.code !== 0) {
+        return {
+          ok: false,
+          code: "bundle-invalid",
+          reason: `Failed to import planned base bundle: ${fetchedBase.stderr.trim()}`
+        };
+      }
+      const stagedBase = await tipOf(baseStagingRef, tempRepo);
+      if (stagedBase !== baseSha) {
+        return {
+          ok: false,
+          code: "base-drift",
+          reason: `Base bundle tip ${stagedBase ?? "(missing)"} does not match planned base ${baseSha}.`
+        };
+      }
+    }
+    const branchRef = `refs/heads/${branch}`;
+    const fetchedCandidate = await gitTry(
+      [...BUNDLE_FETCH_FLAGS, bundlePath, `${branchRef}:${branchRef}`],
+      bundleEnv
+    );
+    if (fetchedCandidate.code !== 0) {
+      return {
+        ok: false,
+        code: "bundle-invalid",
+        reason: `Failed to import candidate.bundle for ${branchRef}: ${fetchedCandidate.stderr.trim()}`
+      };
+    }
+    const importedHead = await tipOf(branchRef, tempRepo);
+    if (importedHead !== expectedHeadSha) {
+      return {
+        ok: false,
+        code: "head-mismatch",
+        reason: `Imported candidate.bundle tip ${importedHead ?? "(missing)"} does not match approved head ${expectedHeadSha}.`
+      };
+    }
+    const ancestry = await verifyFirstParentDescendant(tempRepo, baseSha, importedHead);
+    if (!ancestry.ok) {
+      return { ok: false, code: "ancestry-invalid", reason: ancestry.reason };
+    }
+    const authEnv = gitHttpAuthEnv(token, remoteUrl);
+    const remoteOpts = {
+      cwd: tempRepo,
+      ...Object.keys(authEnv).length === 0 ? {} : { env: authEnv }
+    };
+    const remoteBase = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "ls-remote", remoteUrl, `refs/heads/${baseBranch}`],
+      remoteOpts
+    );
+    if (remoteBase.code !== 0) {
+      return {
+        ok: false,
+        code: "push-rejected",
+        reason: `Failed to inspect remote base branch "${baseBranch}": ${remoteBase.stderr.trim()}`
+      };
+    }
+    const remoteBaseSha = remoteBase.stdout.trim().split(/\s+/)[0] ?? "";
+    if (!SHA_40.test(remoteBaseSha)) {
+      return {
+        ok: false,
+        code: "base-drift",
+        reason: `Remote base branch "${baseBranch}" no longer exists on the remote (planned base ${shortSha(baseSha)}).`
+      };
+    }
+    if (remoteBaseSha !== baseSha) {
+      return {
+        ok: false,
+        code: "base-drift",
+        reason: `Remote base branch "${baseBranch}" moved to ${shortSha(remoteBaseSha)}, away from planned base ${shortSha(baseSha)}.`
+      };
+    }
+    const pushed = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "push", "--quiet", remoteUrl, `${importedHead}:${branchRef}`],
+      remoteOpts
+    );
+    if (pushed.code !== 0) {
+      return {
+        ok: false,
+        code: "push-rejected",
+        reason: `Non-force push of ${branch}@${shortSha(importedHead)} failed: ${pushed.stderr.trim() || `git push exited ${String(pushed.code)}`}`
+      };
+    }
+    return { ok: true, headSha: importedHead };
+  } finally {
+    removeTree(tempRepo);
+  }
+};
+
 // src/adapters/config-loader.ts
+import { existsSync as existsSync3, readFileSync, realpathSync as realpathSync2 } from "node:fs";
+import { resolve } from "node:path";
 var symlinkEscape = (targetPath, rootDir) => {
-  const check2 = validateConfigPath(realpathSync(targetPath), realpathSync(rootDir));
+  const check2 = validateConfigPath(realpathSync2(targetPath), realpathSync2(rootDir));
   return check2.ok ? void 0 : check2.issue;
 };
 var loadRunnerConfig = (options) => {
@@ -9799,7 +11704,7 @@ var loadRunnerConfig = (options) => {
     if (!pathCheck.ok) {
       return { ok: false, issues: [pathCheck.issue], sourcePath: targetPath };
     }
-    if (!existsSync(targetPath)) {
+    if (!existsSync3(targetPath)) {
       return {
         ok: false,
         issues: [{ code: "CONFIG_NOT_FOUND", path: "configPath", message: `Configuration file not found at "${targetPath}".` }],
@@ -9807,7 +11712,7 @@ var loadRunnerConfig = (options) => {
       };
     }
   } else {
-    const found = CONFIG_FILENAMES.map((name) => resolve(rootDir, name)).filter((candidate) => existsSync(candidate));
+    const found = CONFIG_FILENAMES.map((name) => resolve(rootDir, name)).filter((candidate) => existsSync3(candidate));
     if (found.length > 1) {
       return {
         ok: false,
@@ -9859,72 +11764,6 @@ var loadRunnerConfig = (options) => {
     return { ok: false, issues: parsed.issues, sourcePath: targetPath };
   }
   return { ok: true, config: parsed.config, sourcePath: targetPath };
-};
-
-// src/adapters/git.ts
-import { spawn } from "node:child_process";
-
-// src/core/git-env.ts
-var GIT_HOST_VARIABLES = [
-  "PATH",
-  "HOME",
-  "USER",
-  "LOGNAME",
-  "TMPDIR",
-  "TMP",
-  "TEMP",
-  "LANG",
-  "LC_ALL",
-  "LC_CTYPE",
-  "LC_MESSAGES",
-  "TZ",
-  "XDG_CONFIG_HOME",
-  "SSH_AUTH_SOCK",
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "NO_PROXY",
-  "ALL_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "no_proxy",
-  "all_proxy",
-  "SSL_CERT_FILE",
-  "SSL_CERT_DIR"
-];
-var gitEnvironment = (host, extra = {}) => {
-  const env = {};
-  for (const name of GIT_HOST_VARIABLES) {
-    const value2 = host[name];
-    if (value2 !== void 0) env[name] = value2;
-  }
-  return { ...env, GIT_TERMINAL_PROMPT: "0", ...extra };
-};
-
-// src/adapters/git.ts
-var gitTry = (args2, { cwd, env, stdin: stdin4 }) => new Promise((resolve11, reject) => {
-  const child = spawn("git", [...args2], {
-    cwd,
-    env: gitEnvironment(process.env, env),
-    stdio: ["pipe", "pipe", "pipe"]
-  });
-  let stdout2 = "";
-  let stderr = "";
-  child.stdout.on("data", (chunk) => stdout2 += chunk.toString("utf8"));
-  child.stderr.on("data", (chunk) => stderr += chunk.toString("utf8"));
-  child.on("error", reject);
-  child.on("close", (code) => {
-    resolve11({ code: code ?? 1, stdout: stdout2, stderr });
-  });
-  child.stdin.on("error", () => void 0);
-  child.stdin.end(stdin4 ?? "");
-});
-var git = async (args2, options) => {
-  const result2 = await gitTry(args2, options);
-  if (result2.code !== 0) {
-    const subcommand = args2.find((arg) => !arg.startsWith("-") && !arg.includes("=")) ?? "";
-    throw new Error(`git ${subcommand} failed: ${result2.stderr.trim() || `exit code ${String(result2.code)}`}`);
-  }
-  return result2.stdout.trimEnd();
 };
 
 // src/adapters/github-http.ts
@@ -10261,298 +12100,6 @@ var topologicalSortTickets = (graph) => {
   }
   const placed = new Set(order);
   return [...order, ...[...graph.keys()].filter((id3) => !placed.has(id3)).sort(compareTicketIds)];
-};
-
-// src/core/pull-evidence.ts
-var loaded = (value2) => ({ status: "loaded", value: value2 });
-var missing = (reason) => ({ status: "missing", reason });
-var DEFAULT_BRANCH_PREFIX = "factory/issue-";
-var VALID_TICKET_SUFFIX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-var branchForTicket = (ticketId, branchPrefix = DEFAULT_BRANCH_PREFIX) => `${branchPrefix}${ticketId}`;
-var ticketIdOfBranch = (ref, branchPrefix = DEFAULT_BRANCH_PREFIX) => {
-  if (!ref.startsWith(branchPrefix)) return null;
-  const suffix = ref.slice(branchPrefix.length);
-  return VALID_TICKET_SUFFIX.test(suffix) ? suffix : null;
-};
-var PASSING_CONCLUSIONS = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
-var TRUSTED_ASSOCIATIONS = /* @__PURE__ */ new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
-var latestHumanDecisions = (reviews, prAuthor) => {
-  const latest = /* @__PURE__ */ new Map();
-  for (const review of [...reviews].sort((a2, b) => a2.id - b.id)) {
-    if (review.author === null || review.authorIsBot || review.author === prAuthor) continue;
-    if (!TRUSTED_ASSOCIATIONS.has(review.association)) continue;
-    if (!["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(review.state)) continue;
-    latest.set(review.author, review);
-  }
-  return [...latest.values()];
-};
-var changeRequests = (pr) => {
-  if (pr.reviews?.status !== "loaded") return null;
-  const standing = latestHumanDecisions(pr.reviews.value, pr.author).filter((r2) => r2.state === "CHANGES_REQUESTED");
-  return {
-    current: standing.filter((r2) => r2.commitId === pr.headSha),
-    earlier: standing.filter((r2) => r2.commitId !== pr.headSha)
-  };
-};
-var approvalOf = (pr, runs, config2) => {
-  if (config2.required === false) return null;
-  if (config2.appSlug === null) {
-    return {
-      kind: "unknown",
-      detail: "independent approval cannot be verified because no review App is configured (--review-app / SANDCASTLE_REVIEW_APP)"
-    };
-  }
-  const named2 = runs.filter((run6) => run6.name === config2.checkName && run6.headSha === pr.headSha);
-  const trusted = named2.filter((run6) => run6.appSlug === config2.appSlug).sort((a2, b) => b.id - a2.id);
-  const latest = trusted[0];
-  if (latest === void 0) {
-    const foreign = named2.length > 0 ? `; ignored "${config2.checkName}" from another App` : "";
-    return { kind: "pending", detail: `no current independent approval on head ${shortSha(pr.headSha)}${foreign}` };
-  }
-  if (!pr.baseSha || !pr.headSha || latest.externalId !== `pr-${pr.number}:${pr.baseSha}`) {
-    return {
-      kind: "pending",
-      detail: `no independent approval for PR #${pr.number} against its current base ${shortSha(pr.baseSha)}`
-    };
-  }
-  if (latest.status !== "completed") {
-    return { kind: "pending", detail: `independent review of ${shortSha(pr.headSha)} is still running` };
-  }
-  if (latest.conclusion !== "success") {
-    return {
-      kind: "pending",
-      detail: `independent review of ${shortSha(pr.headSha)} concluded ${latest.conclusion ?? "without a result"}`
-    };
-  }
-  return null;
-};
-var assessPullReadiness = (pr, config2) => {
-  if (pr.draft) return { kind: "pending", detail: `PR #${pr.number} is a draft` };
-  if (pr.reviews === null || pr.checkRuns === null || pr.statuses === null) {
-    return { kind: "unknown", detail: `evidence for PR #${pr.number} was not read` };
-  }
-  if (pr.reviews.status === "missing") {
-    return { kind: "unknown", detail: `reviews for PR #${pr.number} could not be read: ${pr.reviews.reason}` };
-  }
-  const requests = changeRequests(pr);
-  if (requests !== null && requests.current.length > 0) {
-    const who = requests.current.map((r2) => r2.author ?? "unknown").sort().join(", ");
-    return { kind: "change-request", detail: `${who} requested changes on PR #${pr.number} at ${shortSha(pr.headSha)}` };
-  }
-  if (pr.checkRuns.status === "missing") {
-    return { kind: "unknown", detail: `checks for PR #${pr.number} could not be read: ${pr.checkRuns.reason}` };
-  }
-  if (pr.statuses.status === "missing") {
-    return { kind: "unknown", detail: `commit statuses for PR #${pr.number} could not be read: ${pr.statuses.reason}` };
-  }
-  const runs = pr.checkRuns.value.filter((run6) => run6.headSha === pr.headSha && run6.name !== config2.checkName);
-  const failed2 = runs.filter((run6) => run6.status === "completed" && !PASSING_CONCLUSIONS.has(run6.conclusion ?? ""));
-  const status3 = pr.statuses.value;
-  if (failed2.length > 0 || status3.total > 0 && (status3.state === "failure" || status3.state === "error")) {
-    const names = failed2.map((run6) => run6.name).sort();
-    if (status3.total > 0 && status3.state !== "success" && status3.state !== "pending") {
-      names.push(`commit status ${status3.state}`);
-    }
-    return { kind: "failing-checks", detail: `PR #${pr.number} has failing checks: ${names.join(", ")}` };
-  }
-  if (config2.required !== false && runs.length === 0 && status3.total === 0) {
-    return { kind: "pending", detail: `PR #${pr.number} has no checks on ${shortSha(pr.headSha)}` };
-  }
-  const running3 = runs.filter((run6) => run6.status !== "completed");
-  if (running3.length > 0 || status3.total > 0 && status3.state === "pending") {
-    return { kind: "pending", detail: `checks are still running on PR #${pr.number}` };
-  }
-  return approvalOf(pr, pr.checkRuns.value, config2) ?? { kind: "ready" };
-};
-var chainProblem = (layers, base, defaultBranch) => {
-  const problems = [];
-  if (defaultBranch !== null && base !== defaultBranch) problems.push(`targets ${base}, not ${defaultBranch}`);
-  layers.forEach((pr, index) => {
-    const previous = index === 0 ? void 0 : layers[index - 1];
-    const expected = previous === void 0 ? base : previous.headRef;
-    if (pr.baseRef !== expected) problems.push(`PR #${pr.number} targets ${pr.baseRef}, expected ${expected}`);
-  });
-  return problems.length === 0 ? null : problems.join("; ");
-};
-var buildBranchStacks = (open3, defaultBranch) => {
-  const stacks = [];
-  const notes = [];
-  const byHeadRef = /* @__PURE__ */ new Map();
-  for (const pr of open3) byHeadRef.set(pr.headRef, pr);
-  const childrenOf = /* @__PURE__ */ new Map();
-  const roots3 = [];
-  for (const pr of [...open3].sort((a2, b) => a2.createdAt.localeCompare(b.createdAt) || a2.number - b.number)) {
-    const parent = byHeadRef.get(pr.baseRef);
-    if (parent !== void 0 && parent.number !== pr.number) {
-      const list = childrenOf.get(parent.number) ?? [];
-      list.push(pr);
-      childrenOf.set(parent.number, list);
-    } else {
-      roots3.push(pr);
-    }
-  }
-  const visited = /* @__PURE__ */ new Set();
-  const collectLinear = (root) => {
-    const layers = [];
-    const problems = [];
-    let current = root;
-    while (current !== void 0) {
-      if (visited.has(current.number)) {
-        problems.push(`PR #${current.number} forms a branch cycle`);
-        break;
-      }
-      visited.add(current.number);
-      const below = layers.at(-1);
-      if (below !== void 0 && current.baseRef === below.headRef && current.baseSha !== below.headSha) {
-        problems.push(`PR #${current.number}'s base changed while the preview read it`);
-      }
-      layers.push(current);
-      const kids = childrenOf.get(current.number) ?? [];
-      if (kids.length === 0) break;
-      if (kids.length > 1) {
-        problems.push(`PR #${current.number} has branching children (${kids.map((k) => `PR #${k.number}`).join(", ")})`);
-        break;
-      }
-      current = kids[0];
-    }
-    const chain = chainProblem(layers, root.baseRef, defaultBranch);
-    const unverified = problems.filter((p) => p.includes("changed while"));
-    const broken = [...problems.filter((p) => !unverified.includes(p)), ...chain === null ? [] : [chain]];
-    return {
-      label: `PR #${root.number}`,
-      native: null,
-      createdAt: root.createdAt,
-      layers: layers.map((pr) => pr.number),
-      broken: broken.length === 0 ? null : broken.join("; "),
-      unverified: unverified.length === 0 ? null : unverified.join("; ")
-    };
-  };
-  for (const root of roots3) {
-    if (!visited.has(root.number)) stacks.push(collectLinear(root));
-  }
-  for (const pr of [...open3].sort((a2, b) => a2.number - b.number)) {
-    if (!visited.has(pr.number)) {
-      stacks.push(collectLinear(pr));
-    }
-  }
-  stacks.sort((a2, b) => a2.createdAt.localeCompare(b.createdAt) || (a2.layers[0] ?? 0) - (b.layers[0] ?? 0));
-  for (const view of stacks) {
-    if (view.broken !== null) notes.push(`${view.label} is not a valid linear stack: ${view.broken}.`);
-    if (view.unverified !== null) notes.push(`${view.label} could not be verified: ${view.unverified}.`);
-  }
-  const stackOf = /* @__PURE__ */ new Map();
-  for (const view of stacks) {
-    for (const layer10 of view.layers) stackOf.set(layer10, view);
-  }
-  return { stacks, stackOf, notes };
-};
-var buildStacks = (factoryPulls, nativeStacks, defaultBranch, allPulls, stackMode = "github-native") => {
-  const open3 = factoryPulls.filter((pr) => pr.state === "open");
-  if (stackMode === "branch") {
-    return buildBranchStacks(open3, defaultBranch);
-  }
-  if (stackMode === "none") {
-    const stacks2 = open3.map((pr) => ({
-      label: `PR #${pr.number}`,
-      native: null,
-      createdAt: pr.createdAt,
-      layers: [pr.number],
-      broken: chainProblem([pr], pr.baseRef, defaultBranch),
-      unverified: null
-    })).sort((a2, b) => a2.createdAt.localeCompare(b.createdAt) || (a2.layers[0] ?? 0) - (b.layers[0] ?? 0));
-    const notes2 = [];
-    const stackOf2 = /* @__PURE__ */ new Map();
-    for (const view of stacks2) {
-      if (view.broken !== null) notes2.push(`${view.label} is not a valid linear stack: ${view.broken}.`);
-      for (const layer10 of view.layers) stackOf2.set(layer10, view);
-    }
-    return { stacks: stacks2, stackOf: stackOf2, notes: notes2 };
-  }
-  const openNumbers = new Set(open3.map((pr) => pr.number));
-  const stacks = [];
-  const notes = [];
-  const placed = /* @__PURE__ */ new Set();
-  if (nativeStacks.status === "loaded") {
-    for (const stack of [...nativeStacks.value].sort((a2, b) => a2.number - b.number)) {
-      const openMembers = stack.pulls.filter((member) => member.state === "open");
-      if (!openMembers.some((member) => openNumbers.has(member.number))) continue;
-      const problems = [];
-      const layers = [];
-      for (const member of openMembers) {
-        const pr = allPulls.get(member.number);
-        if (pr === void 0) {
-          problems.push(`PR #${member.number} is in the stack but missing from the PR listing`);
-          continue;
-        }
-        if (!openNumbers.has(pr.number)) problems.push(`PR #${pr.number} is not a factory PR`);
-        if (pr.headSha !== member.headSha) problems.push(`PR #${pr.number} changed while the preview read it`);
-        if (pr.stack !== null && pr.stack.number !== stack.number) {
-          problems.push(`PR #${pr.number} reports stack #${pr.stack.number}`);
-        }
-        const below = layers.at(-1);
-        if (below !== void 0 && pr.baseRef === below.headRef && pr.baseSha !== below.headSha) {
-          problems.push(`PR #${pr.number}'s base changed while the preview read it`);
-        }
-        layers.push(pr);
-      }
-      const chain = chainProblem(layers, stack.baseRef, defaultBranch);
-      const unverified = problems.filter(
-        (problem) => problem.includes("changed while") || problem.includes("missing from") || problem.includes("reports stack")
-      );
-      const broken = [...problems.filter((problem) => !unverified.includes(problem)), ...chain === null ? [] : [chain]];
-      const view = {
-        label: `stack #${stack.number}`,
-        native: stack.number,
-        createdAt: stack.createdAt,
-        layers: layers.map((pr) => pr.number),
-        broken: broken.length === 0 ? null : broken.join("; "),
-        unverified: unverified.length === 0 ? null : unverified.join("; ")
-      };
-      stacks.push(view);
-      for (const pr of layers) placed.add(pr.number);
-    }
-  }
-  const unplacedStacked = /* @__PURE__ */ new Map();
-  for (const pr of open3) {
-    if (placed.has(pr.number)) continue;
-    if (pr.stack === null) {
-      stacks.push({
-        label: `PR #${pr.number}`,
-        native: null,
-        createdAt: pr.createdAt,
-        layers: [pr.number],
-        broken: chainProblem([pr], defaultBranch ?? pr.baseRef, defaultBranch),
-        unverified: null
-      });
-      continue;
-    }
-    const group3 = unplacedStacked.get(pr.stack.number) ?? [];
-    group3.push(pr);
-    unplacedStacked.set(pr.stack.number, group3);
-  }
-  for (const [number6, group3] of [...unplacedStacked].sort((a2, b) => a2[0] - b[0])) {
-    const firstPr = group3[0];
-    const reason = nativeStacks.status === "missing" ? `native stacks could not be read: ${nativeStacks.reason}` : `GitHub lists PR #${firstPr?.number ?? 0} in stack #${number6}, but the Stacks API did not return it`;
-    const ordered = [...group3].sort((a2, b) => (a2.stack?.position ?? 0) - (b.stack?.position ?? 0));
-    stacks.push({
-      label: `stack #${number6}`,
-      native: number6,
-      createdAt: ordered.map((pr) => pr.createdAt).sort()[0] ?? "",
-      layers: ordered.map((pr) => pr.number),
-      broken: null,
-      unverified: reason
-    });
-  }
-  stacks.sort((a2, b) => a2.createdAt.localeCompare(b.createdAt) || (a2.layers[0] ?? 0) - (b.layers[0] ?? 0));
-  for (const view of stacks) {
-    if (view.broken !== null) notes.push(`${view.label} is not a valid linear stack: ${view.broken}.`);
-    if (view.unverified !== null) notes.push(`${view.label} could not be verified: ${view.unverified}.`);
-  }
-  const stackOf = /* @__PURE__ */ new Map();
-  for (const view of stacks) {
-    for (const layer10 of view.layers) stackOf.set(layer10, view);
-  }
-  return { stacks, stackOf, notes };
 };
 
 // src/core/issue-tracker.ts
@@ -11859,8 +13406,8 @@ var createGitHubStackRegistrar = (options) => {
 };
 
 // src/adapters/preflight-runner.ts
-import { existsSync as existsSync4, readFileSync as readFileSync3 } from "node:fs";
-import { join as join11 } from "node:path";
+import { existsSync as existsSync6, readFileSync as readFileSync3 } from "node:fs";
+import { join as join13 } from "node:path";
 
 // src/core/live-preflight.ts
 var LIVE_CHECKS = ["live", "missing-access", "unavailable-model"];
@@ -12930,10 +14477,12 @@ var DEFAULT_PROBE_LIMITS = {
   maxTurns: 1,
   maxBudgetUsd: 0.5
 };
-var activeAssignments = (config2) => {
+var activeAssignments = (config2, roles) => {
   const list = [config2.roles.implement, config2.roles.review, config2.roles.fix];
   if (config2.roles["pr-writer"] !== void 0) list.push(config2.roles["pr-writer"]);
-  return list;
+  if (roles === void 0) return list;
+  const wanted = new Set(roles);
+  return list.filter((assignment) => wanted.has(assignment.role));
 };
 var recordFailure = (failures3, role, failure, detail) => {
   const existing = failures3[role];
@@ -12967,11 +14516,12 @@ var stopAt = (mode, stage, assignments, failures3) => ({
 });
 var runPreflight = async (options) => {
   const { config: config2, mode } = options;
-  const assignments = activeAssignments(config2);
+  const assignments = activeAssignments(config2, options.roles);
   const probeLimits = options.probeLimits ?? DEFAULT_PROBE_LIMITS;
   const promptTemplate = options.promptTemplate ?? DEFAULT_PROBE_PROMPT_TEMPLATE;
   const requireVerifiedModels = options.requireVerifiedModels ?? config2.verifiedCapabilities.requireVerifiedModels;
-  if (config2.prCopyMode === "llm" && config2.roles["pr-writer"] === void 0) {
+  const needsPrWriter = options.roles === void 0 || options.roles.includes("pr-writer");
+  if (needsPrWriter && config2.prCopyMode === "llm" && config2.roles["pr-writer"] === void 0) {
     return {
       ready: false,
       mode,
@@ -13336,7 +14886,7 @@ var evaluatePreflightScenario = (name, report) => {
 };
 
 // src/adapters/preflight-probes.ts
-import { join as join2 } from "node:path";
+import { join as join5 } from "node:path";
 
 // src/core/sandbox-policy.ts
 var CONTAINER_CAP_DROP = ["ALL"];
@@ -13505,94 +15055,6 @@ var buildSandboxSpec = (input) => {
   };
 };
 
-// src/adapters/process-run.ts
-import { spawn as spawn2 } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-var KILL_GRACE_MS = 2e3;
-var runProcess = ({
-  cwd,
-  command,
-  stdin: stdin4,
-  env,
-  timeoutMs,
-  killGraceMs = KILL_GRACE_MS
-}) => new Promise((resolve11) => {
-  const home = mkdtempSync(join(tmpdir(), "sandcastle-process-"));
-  const child = spawn2("sh", ["-c", command], {
-    cwd,
-    detached: process.platform !== "win32",
-    env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, ...env },
-    stdio: ["pipe", "pipe", "pipe"]
-  });
-  let out = "";
-  let timedOut = false;
-  let settled = false;
-  let grace;
-  const finish = (exitCode, settlement, error3) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    clearTimeout(grace);
-    rmSync(home, { recursive: true, force: true });
-    const lines = out.split("\n").filter((line) => line.trim() !== "");
-    resolve11({
-      lines,
-      exitCode,
-      timedOut,
-      settlement,
-      settledByGrace: settlement === "grace",
-      ...error3 === void 0 ? {} : { error: error3 }
-    });
-  };
-  const killGroup = () => {
-    if (process.platform === "win32" || child.pid === void 0) {
-      child.kill("SIGKILL");
-      return;
-    }
-    try {
-      process.kill(-child.pid, "SIGKILL");
-    } catch (error3) {
-      if (error3.code !== "ESRCH") child.kill("SIGKILL");
-    }
-  };
-  const settleAfterGrace = (exitCode) => {
-    grace = setTimeout(() => {
-      child.stdout.destroy();
-      child.stderr.destroy();
-      child.stdin.destroy();
-      child.unref();
-      finish(exitCode(), "grace");
-    }, killGraceMs);
-  };
-  const timer = setTimeout(() => {
-    timedOut = true;
-    killGroup();
-    settleAfterGrace(() => child.exitCode ?? void 0);
-  }, timeoutMs);
-  child.stdout.on("data", (chunk) => {
-    out += chunk.toString("utf8");
-  });
-  child.stderr.on("data", (chunk) => {
-    out += chunk.toString("utf8");
-  });
-  child.stdin.on("error", () => void 0);
-  child.stdin.end(stdin4 ?? "");
-  child.on("error", (error3) => {
-    finish(void 0, "error", error3.message);
-  });
-  child.on("exit", (code) => {
-    if (timedOut || settled) return;
-    clearTimeout(timer);
-    killGroup();
-    settleAfterGrace(() => code ?? void 0);
-  });
-  child.on("close", (code) => {
-    finish(code ?? void 0, "close");
-  });
-});
-
 // src/adapters/preflight-probes.ts
 var SETUP_MS = 5 * 6e4;
 var TEARDOWN_MS = 6e4;
@@ -13662,7 +15124,7 @@ var createSimulatedSandboxProbe = (options) => {
       agent,
       prompt: request2.prompt,
       limits: { setupMs: SETUP_MS, taskMs: request2.limits.timeoutMs, teardownMs: TEARDOWN_MS },
-      ...options.logDir !== void 0 ? { logPath: join2(options.logDir, `preflight-${assignment.role}.log`) } : {},
+      ...options.logDir !== void 0 ? { logPath: join5(options.logDir, `preflight-${assignment.role}.log`) } : {},
       ...options.onLog !== void 0 ? { onLog: options.onLog } : {}
     });
     return {
@@ -13713,7 +15175,7 @@ var createLiveSandboxProbe = (options) => {
       },
       prompt: request2.prompt,
       limits: { setupMs: SETUP_MS, taskMs: request2.limits.timeoutMs, teardownMs: TEARDOWN_MS },
-      ...options.logDir !== void 0 ? { logPath: join2(options.logDir, `live-preflight-${assignment.role}.log`) } : {},
+      ...options.logDir !== void 0 ? { logPath: join5(options.logDir, `live-preflight-${assignment.role}.log`) } : {},
       ...options.onLog !== void 0 ? { onLog: options.onLog } : {}
     });
     const liveProof = !result2.sandboxFailed && !result2.timedOut ? options.authority.mintRoleProof({
@@ -13735,8 +15197,8 @@ var createLiveSandboxProbe = (options) => {
 
 // src/adapters/sandcastle-sandbox.ts
 import { execFile as execFile5 } from "node:child_process";
-import { existsSync as existsSync3, readFileSync as readFileSync2 } from "node:fs";
-import { join as join10 } from "node:path";
+import { existsSync as existsSync5, readFileSync as readFileSync2 } from "node:fs";
+import { join as join12 } from "node:path";
 import { promisify as promisify2 } from "node:util";
 
 // node_modules/@ai-hero/sandcastle/dist/index.js
@@ -15827,7 +17289,7 @@ var dedupeWith = /* @__PURE__ */ dual(2, (self, isEquivalent) => {
   return [];
 });
 var dedupe = (self) => dedupeWith(self, equivalence());
-var join3 = /* @__PURE__ */ dual(2, (self, sep2) => fromIterable2(self).join(sep2));
+var join6 = /* @__PURE__ */ dual(2, (self, sep2) => fromIterable2(self).join(sep2));
 var TypeId4 = /* @__PURE__ */ Symbol.for("effect/Chunk");
 function copy2(src, srcPos, dest, destPos, len) {
   for (let i2 = srcPos; i2 < Math.min(src.length, srcPos + len); i2++) {
@@ -20649,7 +22111,7 @@ var InvalidData = (path2, message, options = {
   Object.defineProperty(error3, "toString", {
     enumerable: false,
     value() {
-      const path22 = pipe(this.path, join3(options.pathDelim));
+      const path22 = pipe(this.path, join6(options.pathDelim));
       return `(Invalid data at ${path22}: "${this.message}")`;
     }
   });
@@ -20665,7 +22127,7 @@ var MissingData = (path2, message, options = {
   Object.defineProperty(error3, "toString", {
     enumerable: false,
     value() {
-      const path22 = pipe(this.path, join3(options.pathDelim));
+      const path22 = pipe(this.path, join6(options.pathDelim));
       return `(Missing data at ${path22}: "${this.message}")`;
     }
   });
@@ -20682,7 +22144,7 @@ var SourceUnavailable = (path2, message, cause3, options = {
   Object.defineProperty(error3, "toString", {
     enumerable: false,
     value() {
-      const path22 = pipe(this.path, join3(options.pathDelim));
+      const path22 = pipe(this.path, join6(options.pathDelim));
       return `(Source unavailable at ${path22}: "${this.message}")`;
     }
   });
@@ -20698,7 +22160,7 @@ var Unsupported = (path2, message, options = {
   Object.defineProperty(error3, "toString", {
     enumerable: false,
     value() {
-      const path22 = pipe(this.path, join3(options.pathDelim));
+      const path22 = pipe(this.path, join6(options.pathDelim));
       return `(Unsupported operation at ${path22}: "${this.message}")`;
     }
   });
@@ -20895,7 +22357,7 @@ var fromEnv = (options) => {
     pathDelim: "_",
     seqDelim: ","
   }, options);
-  const makePathString = (path2) => pipe(path2, join3(pathDelim));
+  const makePathString = (path2) => pipe(path2, join6(pathDelim));
   const unmakePathString = (pathString) => pathString.split(pathDelim);
   const getEnv = () => typeof process !== "undefined" && "env" in process && typeof process.env === "object" ? process.env : {};
   const load = (path2, primitive3, split3 = true) => {
@@ -21019,7 +22481,7 @@ var fromFlatLoop = (flat, prefix, config2, split3) => {
           return fail2(right3.left);
         }
         if (isRight2(left3) && isRight2(right3)) {
-          const path2 = pipe(prefix, join3("."));
+          const path2 = pipe(prefix, join6("."));
           const fail20 = fromFlatLoopFail(prefix, path2);
           const [lefts, rights] = extend(fail20, fail20, pipe(left3.right, map3(right2)), pipe(right3.right, map3(right2)));
           return pipe(lefts, zip(rights), forEachSequential(([left4, right4]) => pipe(zip2(left4, right4), map10(([left5, right5]) => op.zip(left5, right5)))));
@@ -22841,18 +24303,18 @@ var parallelErrors = (self) => matchCauseEffect(self, {
   onSuccess: succeed
 });
 var patchFiberRefs = (patch9) => updateFiberRefs((fiberId3, fiberRefs3) => pipe(patch9, patch6(fiberId3, fiberRefs3)));
-var promise = (evaluate2) => evaluate2.length >= 1 ? async_((resolve11, signal) => {
+var promise = (evaluate2) => evaluate2.length >= 1 ? async_((resolve12, signal) => {
   try {
-    evaluate2(signal).then((a2) => resolve11(succeed(a2)), (e) => resolve11(die2(e)));
+    evaluate2(signal).then((a2) => resolve12(succeed(a2)), (e) => resolve12(die2(e)));
   } catch (e) {
-    resolve11(die2(e));
+    resolve12(die2(e));
   }
-}) : async_((resolve11) => {
+}) : async_((resolve12) => {
   try {
     ;
-    evaluate2().then((a2) => resolve11(succeed(a2)), (e) => resolve11(die2(e)));
+    evaluate2().then((a2) => resolve12(succeed(a2)), (e) => resolve12(die2(e)));
   } catch (e) {
-    resolve11(die2(e));
+    resolve12(die2(e));
   }
 });
 var provideService = /* @__PURE__ */ dual(3, (self, tag3, service3) => contextWithEffect((env) => provideContext(self, add4(env, tag3, service3))));
@@ -22978,19 +24440,19 @@ var tryPromise = (arg) => {
   }
   const fail20 = (e) => catcher ? failSync(() => catcher(e)) : fail2(new UnknownException(e, "An unknown error occurred in Effect.tryPromise"));
   if (evaluate2.length >= 1) {
-    return async_((resolve11, signal) => {
+    return async_((resolve12, signal) => {
       try {
-        evaluate2(signal).then((a2) => resolve11(succeed(a2)), (e) => resolve11(fail20(e)));
+        evaluate2(signal).then((a2) => resolve12(succeed(a2)), (e) => resolve12(fail20(e)));
       } catch (e) {
-        resolve11(fail20(e));
+        resolve12(fail20(e));
       }
     });
   }
-  return async_((resolve11) => {
+  return async_((resolve12) => {
     try {
-      evaluate2().then((a2) => resolve11(succeed(a2)), (e) => resolve11(fail20(e)));
+      evaluate2().then((a2) => resolve12(succeed(a2)), (e) => resolve12(fail20(e)));
     } catch (e) {
-      resolve11(fail20(e));
+      resolve12(fail20(e));
     }
   });
 };
@@ -28212,14 +29674,14 @@ var unsafeRunPromise = /* @__PURE__ */ makeDual((runtime5, effect3, options) => 
     }
   }
 }));
-var unsafeRunPromiseExit = /* @__PURE__ */ makeDual((runtime5, effect3, options) => new Promise((resolve11) => {
+var unsafeRunPromiseExit = /* @__PURE__ */ makeDual((runtime5, effect3, options) => new Promise((resolve12) => {
   const op = fastPath(effect3);
   if (op) {
-    resolve11(op);
+    resolve12(op);
   }
   const fiber = unsafeFork3(runtime5)(effect3);
   fiber.addObserver((exit4) => {
-    resolve11(exit4);
+    resolve12(exit4);
   });
   if (options?.signal !== void 0) {
     if (options.signal.aborted) {
@@ -39451,7 +40913,7 @@ var unsafeAdd = /* @__PURE__ */ dual((args2) => isFiberSet(args2[0]), (self, fib
     }
   });
 });
-var join4 = (self) => _await3(self.deferred);
+var join42 = (self) => _await3(self.deferred);
 var Pointer = class {
   path;
   actual;
@@ -41542,9 +43004,9 @@ var standardSchemaV1 = (schema, overrideOptions) => {
         if (exit4) {
           return makeStandardResult(exit4);
         }
-        return new Promise((resolve11) => {
+        return new Promise((resolve12) => {
           fiber.addObserver((exit5) => {
-            resolve11(makeStandardResult(exit5));
+            resolve12(makeStandardResult(exit5));
           });
         });
       }
@@ -45983,7 +47445,7 @@ var makePlatform = () => (options) => PlatformWorker.of({
           }
           buffer.length = 0;
         }
-        return yield* restore(join4(fiberSet));
+        return yield* restore(join42(fiberSet));
       }).pipe(scoped3));
       const send = (message, transfers) => try_3({
         try: () => {
@@ -46149,9 +47611,9 @@ import { createRequire as createRequire9 } from "node:module";
 
 // node_modules/@ai-hero/sandcastle/dist/chunk-77NVQE5K.js
 import { createRequire as createRequire7 } from "node:module";
-import { statSync, rm, existsSync as existsSync2 } from "fs";
-import { join as join5, dirname, isAbsolute, resolve as resolve3 } from "path";
-import { tmpdir as tmpdir2, homedir } from "os";
+import { statSync, rm, existsSync as existsSync4 } from "fs";
+import { join as join7, dirname as dirname2, isAbsolute, resolve as resolve3 } from "path";
+import { tmpdir as tmpdir3, homedir } from "os";
 import { mkdtemp, writeFile } from "fs/promises";
 createRequire7(import.meta.url);
 var PARENT_GIT_SANDBOX_DIR = "/.sandcastle-parent-git";
@@ -46186,12 +47648,12 @@ var readWorktreeGitdir = (gitEntryPath, fileAccess) => Effect_exports.gen(functi
 });
 var writeGitOverride = (correctedGitdir) => Effect_exports.gen(function* () {
   const tempDir = yield* Effect_exports.tryPromise({
-    try: () => mkdtemp(join5(tmpdir2(), "sandcastle-git-")),
+    try: () => mkdtemp(join7(tmpdir3(), "sandcastle-git-")),
     catch: (e) => new WorktreeError({
       message: `Failed to create temp dir for git override: ${e instanceof Error ? e.message : String(e)}`
     })
   });
-  const tempGitFile = join5(tempDir, "git-override");
+  const tempGitFile = join7(tempDir, "git-override");
   yield* Effect_exports.tryPromise({
     try: () => writeFile(tempGitFile, `gitdir: ${correctedGitdir}
 `),
@@ -46315,7 +47777,7 @@ var defaultImageName = (repoDir) => {
 };
 var resolveUserMounts = (mounts, sandboxHomedir) => mounts.map((m) => {
   const resolvedHostPath = resolveHostPath(m.hostPath);
-  if (!existsSync2(resolvedHostPath)) {
+  if (!existsSync4(resolvedHostPath)) {
     throw new Error(
       `Mount hostPath does not exist: ${m.hostPath}${m.hostPath === resolvedHostPath ? "" : ` (resolved to ${resolvedHostPath})`}`
     );
@@ -46355,7 +47817,7 @@ var patchGitMountsForWindows = (gitMounts, worktreeHostPath, sandboxRepoDir, rea
   if (platform !== "win32") {
     return gitMounts;
   }
-  const gitEntryPath = join5(worktreeHostPath, ".git");
+  const gitEntryPath = join7(worktreeHostPath, ".git");
   const gitdirPath = yield* readWorktreeGitdir(gitEntryPath, {
     readFile: readFile4 ?? defaultReadFile,
     statFile: statFile ?? defaultStatFile
@@ -46406,7 +47868,7 @@ var processFileMountParents = (mounts, sandboxHomedir, statFn = statSync) => {
     if (!isFile2) {
       continue;
     }
-    const parentDir = dirname(mount.sandboxPath);
+    const parentDir = dirname2(mount.sandboxPath);
     if (parentDir === sandboxHomedir) {
       continue;
     }
@@ -46476,7 +47938,7 @@ var registerShutdown = (teardown) => {
 };
 
 // node_modules/@ai-hero/sandcastle/dist/chunk-XQYORRHE.js
-import { join as join6, dirname as dirname2, relative, resolve as resolve4, posix, basename, isAbsolute as isAbsolute2, sep, normalize as normalize2, win32, delimiter } from "path";
+import { join as join8, dirname as dirname3, relative, resolve as resolve4, posix, basename, isAbsolute as isAbsolute2, sep, normalize as normalize2, win32, delimiter } from "path";
 
 // node_modules/@clack/core/dist/index.mjs
 import { stdout, stdin as stdin3 } from "node:process";
@@ -47353,9 +48815,9 @@ ${e.value}` : e.value;
 
 // node_modules/@ai-hero/sandcastle/dist/chunk-XQYORRHE.js
 import { styleText as styleText2 } from "util";
-import { randomBytes, randomUUID } from "crypto";
-import { execFile, spawn as spawn3 } from "child_process";
-import { tmpdir as tmpdir3, devNull } from "os";
+import { randomBytes as randomBytes4, randomUUID } from "crypto";
+import { execFile, spawn as spawn4 } from "child_process";
+import { tmpdir as tmpdir4, devNull } from "os";
 import { readFile, lstat, mkdir as mkdir$1, writeFile as writeFile$1, rename as rename3, unlink, readdir as readdir$1, stat as stat$1, realpath, access as access$1, constants, readlink } from "fs";
 import { stat, mkdir, mkdtemp as mkdtemp2, rm as rm2, access, readdir, writeFile as writeFile2, readFile as readFile$1 } from "fs/promises";
 createRequire9(import.meta.url);
@@ -47552,7 +49014,7 @@ var FileDisplay = {
     Display,
     Effect_exports.gen(function* () {
       const fs = yield* FileSystem_exports.FileSystem;
-      yield* fs.makeDirectory(dirname2(filePath), { recursive: true }).pipe(Effect_exports.orDie);
+      yield* fs.makeDirectory(dirname3(filePath), { recursive: true }).pipe(Effect_exports.orDie);
       const delimiter2 = `
 --- Run started: ${DateTime_exports.formatIso(yield* DateTime_exports.now)} ---
 `;
@@ -47757,22 +49219,22 @@ var statOf = (args2, p) => fsCall(args2, `cannot stat ${p}`, (done10) => {
   lstat(p, done10);
 });
 var isManagedWorktree = (dir3) => {
-  const parent = dirname2(resolve4(dir3));
-  return basename(parent) === "worktrees" && basename(dirname2(parent)) === ".sandcastle";
+  const parent = dirname3(resolve4(dir3));
+  return basename(parent) === "worktrees" && basename(dirname3(parent)) === ".sandcastle";
 };
 var GITDIR_LINE = /^gitdir: (?<path>.+)$/u;
 var readLinkedWorktree = (args2, dir3) => Effect_exports.gen(function* () {
-  const dotGit = join6(dir3, ".git");
+  const dotGit = join8(dir3, ".git");
   const pointer = yield* readText(args2, dotGit);
   const path2 = GITDIR_LINE.exec(pointer.trim())?.groups?.["path"];
   if (path2 === void 0) {
     return yield* refusal(args2, `${dotGit} is not a gitdir pointer`);
   }
   const gitDir = yield* realPath(args2, resolve4(dir3, path2));
-  const commondir = yield* readText(args2, join6(gitDir, "commondir"));
+  const commondir = yield* readText(args2, join8(gitDir, "commondir"));
   const commonDir = yield* realPath(args2, resolve4(gitDir, commondir.trim()));
-  const layoutParent = yield* realPath(args2, dirname2(dirname2(gitDir)));
-  if (basename(dirname2(gitDir)) !== "worktrees" || layoutParent !== commonDir) {
+  const layoutParent = yield* realPath(args2, dirname3(dirname3(gitDir)));
+  if (basename(dirname3(gitDir)) !== "worktrees" || layoutParent !== commonDir) {
     return yield* refusal(
       args2,
       `${dotGit} points at ${gitDir}, which is not a worktree of ${commonDir}`
@@ -47781,7 +49243,7 @@ var readLinkedWorktree = (args2, dir3) => Effect_exports.gen(function* () {
   return { gitDir, commonDir };
 });
 var commonDirOf = (args2, repoDir) => Effect_exports.gen(function* () {
-  const dotGit = join6(repoDir, ".git");
+  const dotGit = join8(repoDir, ".git");
   const stat5 = yield* statOf(args2, dotGit);
   if (stat5.isDirectory()) {
     return yield* realPath(args2, dotGit);
@@ -47790,7 +49252,7 @@ var commonDirOf = (args2, repoDir) => Effect_exports.gen(function* () {
   return linked.commonDir;
 });
 var resolveGitDirPins = (cwd, args2) => Effect_exports.gen(function* () {
-  const dotGit = join6(cwd, ".git");
+  const dotGit = join8(cwd, ".git");
   const managed = isManagedWorktree(cwd);
   const stat5 = yield* statOf(args2, dotGit).pipe(Effect_exports.option);
   if (stat5._tag === "None" || stat5.value.isDirectory()) {
@@ -47805,7 +49267,7 @@ var resolveGitDirPins = (cwd, args2) => Effect_exports.gen(function* () {
   }
   const dirs = yield* readLinkedWorktree(args2, cwd);
   if (managed) {
-    const repoDir = dirname2(dirname2(dirname2(resolve4(cwd))));
+    const repoDir = dirname3(dirname3(dirname3(resolve4(cwd))));
     const expected = yield* commonDirOf(args2, repoDir);
     if (dirs.commonDir !== expected) {
       return yield* refusal(
@@ -47831,12 +49293,12 @@ var includeTarget = (entry, cwd, env) => {
   const including = resolve4(cwd, entry.origin.slice("file:".length));
   if (path2.startsWith("~/")) {
     const home = env["HOME"];
-    return home === void 0 ? void 0 : join6(home, path2.slice(2));
+    return home === void 0 ? void 0 : join8(home, path2.slice(2));
   }
   if (path2.startsWith("~") || path2.startsWith("%(prefix)/")) {
     return void 0;
   }
-  return isAbsolute2(path2) ? path2 : resolve4(dirname2(including), path2);
+  return isAbsolute2(path2) ? path2 : resolve4(dirname3(including), path2);
 };
 var isRegularFile = (path2) => Effect_exports.async((resume2) => {
   stat$1(path2, (error3, stats) => {
@@ -47892,7 +49354,7 @@ var repoRoots = (cwd, commonDir) => {
   if (commonDir === void 0) {
     return [cwd];
   }
-  return basename(commonDir) === ".git" ? [cwd, commonDir, dirname2(commonDir)] : [cwd, commonDir];
+  return basename(commonDir) === ".git" ? [cwd, commonDir, dirname3(commonDir)] : [cwd, commonDir];
 };
 var trustedPath = (pathValue, roots3) => Effect_exports.gen(function* () {
   const rootForms = (yield* Effect_exports.all(roots3.map((r2) => formsOf(r2)))).flat();
@@ -47928,7 +49390,7 @@ var isExecutableFile = (p) => Effect_exports.gen(function* () {
 });
 var findGit = (pathValue, env) => Effect_exports.gen(function* () {
   const extensions = process.platform === "win32" ? (env["PATHEXT"] ?? ".COM;.EXE;.BAT;.CMD").split(";").filter((ext) => ext.length > 0) : [""];
-  const candidates = pathValue.split(delimiter).flatMap((dir3) => extensions.map((ext) => join6(dir3, `git${ext}`)));
+  const candidates = pathValue.split(delimiter).flatMap((dir3) => extensions.map((ext) => join8(dir3, `git${ext}`)));
   for (const candidate of candidates) {
     if (yield* isExecutableFile(candidate)) {
       return Option_exports.some(candidate);
@@ -48026,7 +49488,7 @@ var NO_CONFIG_LOCK_FLAGS = [
 ];
 var pad = (n2) => String(n2).padStart(2, "0");
 var formatTimestamp = (date3) => `${date3.getFullYear()}${pad(date3.getMonth() + 1)}${pad(date3.getDate())}-${pad(date3.getHours())}${pad(date3.getMinutes())}${pad(date3.getSeconds())}`;
-var randomBranchSuffix = () => randomBytes(3).toString("hex");
+var randomBranchSuffix = () => randomBytes4(3).toString("hex");
 var sanitizeName = (name) => name.toLowerCase().replaceAll(/[^a-z0-9]/gu, (char2) => "-".repeat(char2.length));
 var execGit = (args2, cwd) => hostGit(args2, cwd).pipe(
   Effect_exports.mapError((e) => new WorktreeError({ message: e.message }))
@@ -48203,12 +49665,12 @@ var addTempBranchWorktree = (repoDir, worktreePath, branch) => execGit(
 );
 var create = (repoDir, opts) => Effect_exports.gen(function* () {
   const fs = yield* FileSystem_exports.FileSystem;
-  const worktreesDir = join6(repoDir, ".sandcastle", "worktrees");
+  const worktreesDir = join8(repoDir, ".sandcastle", "worktrees");
   yield* fs.makeDirectory(worktreesDir, { recursive: true }).pipe(Effect_exports.mapError((e) => new WorktreeError({ message: e.message })));
   const explicitBranch = opts?.branch;
   const hasExplicitBranch = explicitBranch !== void 0 && explicitBranch !== "";
   const branch = hasExplicitBranch ? explicitBranch : opts?.tempBranch ?? generateTempBranchName(opts?.name);
-  const worktreePath = join6(worktreesDir, branch.replaceAll("/", "-"));
+  const worktreePath = join8(worktreesDir, branch.replaceAll("/", "-"));
   if (hasExplicitBranch) {
     return yield* addOrReuseBranchWorktree(repoDir, worktreePath, {
       branch,
@@ -48235,8 +49697,8 @@ var checkWorktreeChanges = (worktreePath) => hasUncommittedChanges(worktreePath)
     ).pipe(Effect_exports.as("unknown"))
   )
 );
-var remove = (worktreePath) => {
-  const repoDir = join6(worktreePath, "..", "..", "..");
+var remove6 = (worktreePath) => {
+  const repoDir = join8(worktreePath, "..", "..", "..");
   return execGit(["worktree", "remove", "--force", worktreePath], repoDir).pipe(
     Effect_exports.asVoid
   );
@@ -48296,7 +49758,7 @@ var removeDir = (fs, dir3) => fs.remove(dir3, { recursive: true, force: true }).
 var pruneStale = (repoDir) => Effect_exports.gen(function* () {
   const fs = yield* FileSystem_exports.FileSystem;
   yield* execGit(["worktree", "prune"], repoDir);
-  const worktreesDir = join6(repoDir, ".sandcastle", "worktrees");
+  const worktreesDir = join8(repoDir, ".sandcastle", "worktrees");
   const entries = yield* readEntriesIfPresent(fs, worktreesDir);
   if (entries === null) {
     return;
@@ -48304,7 +49766,7 @@ var pruneStale = (repoDir) => Effect_exports.gen(function* () {
   const realWorktreesDir = yield* fs.realPath(worktreesDir).pipe(Effect_exports.catchAll(() => Effect_exports.succeed(worktreesDir)));
   const activeWorktreePaths = yield* listActiveWorktreePaths(repoDir);
   for (const entry of entries) {
-    const entryPath = join6(realWorktreesDir, entry);
+    const entryPath = join8(realWorktreesDir, entry);
     const isDir = yield* fs.stat(entryPath).pipe(
       Effect_exports.map((s) => s.type === "Directory"),
       Effect_exports.catchAll(() => Effect_exports.succeed(false))
@@ -48371,16 +49833,16 @@ var copyToWorktree = (paths, hostRepoDir, worktreePath, timeoutMs) => {
   return Effect_exports.gen(function* () {
     const cowFlags = getCopyOnWriteFlags(process.platform);
     for (const relativePath of paths) {
-      const src = join6(hostRepoDir, relativePath);
+      const src = join8(hostRepoDir, relativePath);
       const srcStats = yield* Effect_exports.promise(
         () => stat(src).catch(() => void 0)
       );
       if (srcStats === void 0) {
         continue;
       }
-      const dest = join6(worktreePath, relativePath);
+      const dest = join8(worktreePath, relativePath);
       const isDirectory = srcStats.isDirectory();
-      const dirToCreate = isDirectory ? dest : dirname2(dest);
+      const dirToCreate = isDirectory ? dest : dirname3(dest);
       const cpSrc = isDirectory ? `${src}${sep}.` : src;
       yield* createDir(dirToCreate, relativePath);
       yield* copyPath({ cowFlags, cpSrc, dest, relativePath });
@@ -48406,7 +49868,7 @@ var execHostShell = (command, options) => new Promise((resolve62, reject) => {
     return;
   }
   const usesProcessGroup = process.platform !== "win32";
-  const child = spawn3(command, {
+  const child = spawn4(command, {
     cwd: options.cwd,
     shell: true,
     detached: usesProcessGroup
@@ -48970,7 +50432,7 @@ var realRootOf = (dir3) => realPathOf(dir3).pipe(
 );
 var deepestExisting = (root, segments) => Effect_exports.gen(function* () {
   for (let depth = segments.length; depth > 0; depth--) {
-    const candidate = join6(root, ...segments.slice(0, depth));
+    const candidate = join8(root, ...segments.slice(0, depth));
     if (Option_exports.isSome(yield* lstatOf(candidate))) {
       return Option_exports.some(candidate);
     }
@@ -48997,7 +50459,7 @@ var resolveHostDestination = (realRoot, relPath) => Effect_exports.gen(function*
   if (Option_exports.isSome(existing)) {
     yield* checkResolvesInside(realRoot, relPath, existing.value);
   }
-  return join6(realRoot, ...segments);
+  return join8(realRoot, ...segments);
 });
 var checkStagedFile = (staged, relPath) => lstatOf(staged).pipe(
   Effect_exports.flatMap(
@@ -49005,7 +50467,7 @@ var checkStagedFile = (staged, relPath) => lstatOf(staged).pipe(
   )
 );
 var hostSymlinkAt = (realRoot) => (relPath) => Effect_exports.gen(function* () {
-  const p = join6(realRoot, ...splitSegments(relPath));
+  const p = join8(realRoot, ...splitSegments(relPath));
   const stat5 = yield* lstatOf(p);
   return Option_exports.isSome(stat5) && stat5.value.isSymbolicLink() ? yield* readLinkOf(p) : Option_exports.none();
 });
@@ -49127,7 +50589,7 @@ var createPatchDir = (hostRepoDir) => DateTime_exports.now.pipe(
     (now3) => Effect_exports.tryPromise({
       try: async () => {
         const base = `${now3.year}${pad2(now3.month)}${pad2(now3.day)}-${pad2(now3.hours)}${pad2(now3.minutes)}${pad2(now3.seconds)}`;
-        const patchesRoot = join6(hostRepoDir, ".sandcastle", "patches");
+        const patchesRoot = join8(hostRepoDir, ".sandcastle", "patches");
         await mkdir(patchesRoot, { recursive: true });
         const taken = new Set(await readdir(patchesRoot));
         let dirName = base;
@@ -49136,7 +50598,7 @@ var createPatchDir = (hostRepoDir) => DateTime_exports.now.pipe(
           counter6++;
           dirName = `${base}-${counter6}`;
         }
-        const patchDir = join6(patchesRoot, dirName);
+        const patchDir = join8(patchesRoot, dirName);
         await mkdir(patchDir, { recursive: true });
         return patchDir;
       },
@@ -49146,8 +50608,8 @@ var createPatchDir = (hostRepoDir) => DateTime_exports.now.pipe(
     })
   )
 );
-var diffPathOf = (run6) => join6(run6.patchDir, "changes.patch");
-var stagedUntrackedPath = (run6, i2) => join6(run6.untrackedDir, ...run6.untrackedSegments[i2] ?? []);
+var diffPathOf = (run6) => join8(run6.patchDir, "changes.patch");
+var stagedUntrackedPath = (run6, i2) => join8(run6.untrackedDir, ...run6.untrackedSegments[i2] ?? []);
 var saveCommitPatches = (run6) => Effect_exports.gen(function* () {
   const { handle } = run6;
   const mkTempResult = yield* execOk2(
@@ -49167,7 +50629,7 @@ var saveCommitPatches = (run6) => Effect_exports.gen(function* () {
     for (const patchName of patchNames) {
       yield* checkPatchName(patchName);
       const sandboxPatchPath = `${sandboxPatchDir}/${patchName}`;
-      const hostPatchPath = join6(run6.patchDir, patchName);
+      const hostPatchPath = join8(run6.patchDir, patchName);
       yield* Effect_exports.tryPromise({
         try: () => handle.copyFileOut(sandboxPatchPath, hostPatchPath),
         catch: (e) => new SyncError({
@@ -49195,7 +50657,7 @@ var saveUntracked = (run6) => Effect_exports.gen(function* () {
     const hostFilePath = stagedUntrackedPath(run6, i2);
     yield* Effect_exports.tryPromise({
       try: async () => {
-        await mkdir(dirname2(hostFilePath), { recursive: true });
+        await mkdir(dirname3(hostFilePath), { recursive: true });
         await run6.handle.copyFileOut(sandboxFilePath, hostFilePath);
       },
       catch: (e) => new SyncError({
@@ -49230,7 +50692,7 @@ var saveAndCheck = (run6) => Effect_exports.gen(function* () {
 var removePatchDir = (hostRepoDir, patchDir) => Effect_exports.tryPromise({
   try: async () => {
     await rm2(patchDir, { recursive: true, force: true });
-    const patchesRoot = join6(hostRepoDir, ".sandcastle", "patches");
+    const patchesRoot = join8(hostRepoDir, ".sandcastle", "patches");
     try {
       const remaining = await readdir(patchesRoot);
       if (remaining.length === 0) {
@@ -49248,7 +50710,7 @@ var copyUntrackedToHost = (run6, destinations) => Effect_exports.tryPromise({
   try: async () => {
     for (const [i2, destPath] of destinations.entries()) {
       const srcPath = stagedUntrackedPath(run6, i2);
-      await mkdir(dirname2(destPath), { recursive: true });
+      await mkdir(dirname3(destPath), { recursive: true });
       const content = await readFile$1(srcPath);
       await writeFile2(destPath, content);
     }
@@ -49290,7 +50752,7 @@ var completeSyncOut = (run6, nonEmptyPatches, failedStep) => Effect_exports.gen(
   }
   if (failedStep) {
     const msg = buildRecoveryMessage({
-      patchDir: join6(".sandcastle", "patches", basename(run6.patchDir)),
+      patchDir: join8(".sandcastle", "patches", basename(run6.patchDir)),
       failedStep,
       hasCommits: nonEmptyPatches.length > 0,
       hasDiff: changes.hasDiff,
@@ -49323,7 +50785,7 @@ var syncOut = (hostRepoDir, handle) => {
       changes,
       untrackedSegments,
       patchDir,
-      untrackedDir: join6(patchDir, "untracked")
+      untrackedDir: join8(patchDir, "untracked")
     };
     const nonEmptyPatches = yield* saveAndCheck(run6);
     const failedStep = yield* applySaved(run6, nonEmptyPatches);
@@ -49635,14 +51097,14 @@ var syncIn = (hostRepoDir, handle) => Effect_exports.gen(function* () {
     hostRepoDir
   )).trim();
   const bundleDir = yield* Effect_exports.tryPromise({
-    try: () => mkdtemp2(join6(tmpdir3(), "sandcastle-bundle-")),
+    try: () => mkdtemp2(join8(tmpdir4(), "sandcastle-bundle-")),
     catch: (e) => new SyncError({
       message: `Failed to create temp dir: ${e instanceof Error ? e.message : String(e)}`
     })
   });
   yield* Effect_exports.ensuring(
     cloneViaBundle(hostRepoDir, handle, {
-      bundleHostPath: join6(bundleDir, "repo.bundle"),
+      bundleHostPath: join8(bundleDir, "repo.bundle"),
       branch
     }),
     // Clean up host-side bundle temp dir (runs regardless of success/failure)
@@ -49723,11 +51185,11 @@ var fileAt = (p) => Effect_exports.gen(function* () {
   return Option_exports.isSome(stat5) && stat5.value.isFile() ? [real.value] : [];
 });
 var worktreeConfigIn = (dir3) => Effect_exports.gen(function* () {
-  yield* ensureFile(join6(dir3, "config.worktree"));
-  return yield* fileAt(join6(dir3, "config.worktree"));
+  yield* ensureFile(join8(dir3, "config.worktree"));
+  return yield* fileAt(join8(dir3, "config.worktree"));
 });
 var ownCommondirIn = (commonDir) => Effect_exports.gen(function* () {
-  const commondir = join6(commonDir, "commondir");
+  const commondir = join8(commonDir, "commondir");
   yield* ensureFile(commondir, "./\n");
   const stat5 = yield* statOf2(commondir);
   if (Option_exports.isSome(stat5) && stat5.value.isFile()) {
@@ -49739,20 +51201,20 @@ var ownCommondirIn = (commonDir) => Effect_exports.gen(function* () {
   return yield* fileAt(commondir);
 });
 var adminDirsOf = (commonDir) => Effect_exports.gen(function* () {
-  const worktrees = join6(commonDir, "worktrees");
+  const worktrees = join8(commonDir, "worktrees");
   const names = yield* listDir(worktrees);
   const dirs = [];
   for (const name of Option_exports.getOrElse(names, () => [])) {
-    const stat5 = yield* statOf2(join6(worktrees, name));
+    const stat5 = yield* statOf2(join8(worktrees, name));
     if (Option_exports.isSome(stat5) && stat5.value.isDirectory()) {
-      dirs.push(join6(worktrees, name));
+      dirs.push(join8(worktrees, name));
     }
   }
   return dirs;
 });
 var commonDirControlPaths = (commonDir) => Effect_exports.gen(function* () {
-  yield* ensureDir(join6(commonDir, "hooks"));
-  yield* ensureDir(join6(commonDir, "info"));
+  yield* ensureDir(join8(commonDir, "hooks"));
+  yield* ensureDir(join8(commonDir, "info"));
   const files = [
     ...yield* ownCommondirIn(commonDir),
     ...yield* worktreeConfigIn(commonDir)
@@ -49760,22 +51222,22 @@ var commonDirControlPaths = (commonDir) => Effect_exports.gen(function* () {
   for (const adminDir of yield* adminDirsOf(commonDir)) {
     files.push(
       ...yield* worktreeConfigIn(adminDir),
-      ...yield* fileAt(join6(adminDir, "commondir")),
-      ...yield* fileAt(join6(adminDir, "gitdir"))
+      ...yield* fileAt(join8(adminDir, "commondir")),
+      ...yield* fileAt(join8(adminDir, "gitdir"))
     );
   }
   return [
-    ...["config", "hooks", "info"].map((name) => join6(commonDir, name)),
+    ...["config", "hooks", "info"].map((name) => join8(commonDir, name)),
     ...files
   ];
 });
 var linkedWorktreeControlPaths = (dir3, gitdir) => Effect_exports.gen(function* () {
-  const dotGit = yield* realPath2(join6(dir3, ".git"));
+  const dotGit = yield* realPath2(join8(dir3, ".git"));
   const adminDir = yield* realPath2(resolve4(dir3, gitdir));
   if (Option_exports.isNone(dotGit) || Option_exports.isNone(adminDir)) {
     return [];
   }
-  const commondirFile = join6(adminDir.value, "commondir");
+  const commondirFile = join8(adminDir.value, "commondir");
   const commondir = yield* readText2(commondirFile);
   if (Option_exports.isNone(commondir)) {
     return [dotGit.value];
@@ -49790,7 +51252,7 @@ var linkedWorktreeControlPaths = (dir3, gitdir) => Effect_exports.gen(function* 
   ];
 });
 var controlPathsOf = (dir3) => Effect_exports.gen(function* () {
-  const dotGit = join6(dir3, ".git");
+  const dotGit = join8(dir3, ".git");
   const stat5 = yield* statOf2(dotGit);
   if (Option_exports.isNone(stat5)) {
     return [];
@@ -49810,7 +51272,7 @@ var controlPathsOf = (dir3) => Effect_exports.gen(function* () {
 var reposOf = (mounts, worktreeOrRepoPath) => [
   .../* @__PURE__ */ new Set([
     worktreeOrRepoPath,
-    ...mounts.filter((m) => posix.basename(toMountPath(m.hostPath)) === ".git").map((m) => dirname2(m.hostPath))
+    ...mounts.filter((m) => posix.basename(toMountPath(m.hostPath)) === ".git").map((m) => dirname3(m.hostPath))
   ])
 ];
 var protectAt = (result2, hostPath, sandboxPath) => result2.some((m) => m.sandboxPath === sandboxPath) ? result2.map(
@@ -49827,7 +51289,7 @@ var anchorsWithin = (mount, realMountPath, rel) => {
   return parts2.slice(1).map((_, i2) => {
     const dir3 = parts2.slice(0, i2 + 1).join(sep);
     return {
-      hostPath: toMountPath(join6(realMountPath, dir3)),
+      hostPath: toMountPath(join8(realMountPath, dir3)),
       sandboxPath: posix.join(mount.sandboxPath, toMountPath(dir3))
     };
   });
@@ -49937,7 +51399,7 @@ var startBindMountSandbox = (options) => {
 };
 var copyPathsIn = (handle, paths, sourceDir) => Effect_exports.gen(function* () {
   for (const relativePath of paths) {
-    const hostPath = join6(sourceDir, relativePath);
+    const hostPath = join8(sourceDir, relativePath);
     const exists5 = yield* Effect_exports.promise(
       () => access(hostPath).then(
         () => true,
@@ -50061,7 +51523,7 @@ var cleanupWorktree = (worktreePath, exit2, options) => {
       const announceRemoval = Exit_exports.isSuccess(exit2) ? Effect_exports.void : Console_exports.error(`
 Worktree removed (no uncommitted changes)`);
       return announceRemoval.pipe(
-        Effect_exports.andThen(remove(worktreePath)),
+        Effect_exports.andThen(remove6(worktreePath)),
         Effect_exports.andThen(
           temp ? cleanupTempBranch(temp.hostRepoDir, temp.branch) : Effect_exports.void
         ),
@@ -50165,7 +51627,7 @@ var WorktreeDockerSandboxFactory = {
           onWorktreeReady.length > 0 ? runHostHooks(onWorktreeReady, worktreePath, signal) : Effect_exports.void
         ),
         Effect_exports.andThen(
-          resolveGitMounts(join6(hostRepoDir, ".git")).pipe(
+          resolveGitMounts(join8(hostRepoDir, ".git")).pipe(
             Effect_exports.provideService(FileSystem_exports.FileSystem, fileSystem),
             Effect_exports.mapError(
               (e) => new WorktreeError({
@@ -50320,7 +51782,7 @@ var WorktreeDockerSandboxFactory = {
             );
           }
           if (isHeadMode) {
-            const gitPath = join6(hostRepoDir, ".git");
+            const gitPath = join8(hostRepoDir, ".git");
             return (onWorktreeReady.length > 0 ? runHostHooks(onWorktreeReady, hostRepoDir, signal) : Effect_exports.void).pipe(
               Effect_exports.andThen(resolveGitMounts(gitPath)),
               Effect_exports.provideService(FileSystem_exports.FileSystem, fileSystem),
@@ -53045,9 +54507,9 @@ var require_dispatcher_base = __commonJS2({
       }
       close(callback) {
         if (callback === void 0) {
-          return new Promise((resolve11, reject) => {
+          return new Promise((resolve12, reject) => {
             this.close((err, data) => {
-              return err ? reject(err) : resolve11(data);
+              return err ? reject(err) : resolve12(data);
             });
           });
         }
@@ -53085,9 +54547,9 @@ var require_dispatcher_base = __commonJS2({
           err = null;
         }
         if (callback === void 0) {
-          return new Promise((resolve11, reject) => {
+          return new Promise((resolve12, reject) => {
             this.destroy(err, (err2, data) => {
-              return err2 ? reject(err2) : resolve11(data);
+              return err2 ? reject(err2) : resolve12(data);
             });
           });
         }
@@ -56515,8 +57977,8 @@ var require_promise = __commonJS2({
     function createDeferredPromise() {
       let res;
       let rej;
-      const promise3 = new Promise((resolve11, reject) => {
-        res = resolve11;
+      const promise3 = new Promise((resolve12, reject) => {
+        res = resolve12;
         rej = reject;
       });
       return { promise: promise3, resolve: res, reject: rej };
@@ -57810,12 +59272,12 @@ upgrade: ${upgrade}\r
           cb();
         }
       }
-      const waitForDrain = () => new Promise((resolve11, reject) => {
+      const waitForDrain = () => new Promise((resolve12, reject) => {
         assert2(callback === null);
         if (socket[kError]) {
           reject(socket[kError]);
         } else {
-          callback = resolve11;
+          callback = resolve12;
         }
       });
       socket.on("close", onDrain).on("drain", onDrain);
@@ -58657,12 +60119,12 @@ var require_client_h2 = __commonJS2({
           cb();
         }
       }
-      const waitForDrain = () => new Promise((resolve11, reject) => {
+      const waitForDrain = () => new Promise((resolve12, reject) => {
         assert2(callback === null);
         if (socket[kError]) {
           reject(socket[kError]);
         } else {
-          callback = resolve11;
+          callback = resolve12;
         }
       });
       h2stream.on("close", onDrain).on("drain", onDrain);
@@ -58970,16 +60432,16 @@ var require_client = __commonJS2({
         return this[kNeedDrain] < 2;
       }
       [kClose]() {
-        return new Promise((resolve11) => {
+        return new Promise((resolve12) => {
           if (this[kSize]) {
-            this[kClosedResolve] = resolve11;
+            this[kClosedResolve] = resolve12;
           } else {
-            resolve11(null);
+            resolve12(null);
           }
         });
       }
       [kDestroy](err) {
-        return new Promise((resolve11) => {
+        return new Promise((resolve12) => {
           const requests = this[kQueue].splice(this[kPendingIdx]);
           for (let i2 = 0; i2 < requests.length; i2++) {
             const request2 = requests[i2];
@@ -58990,7 +60452,7 @@ var require_client = __commonJS2({
               this[kClosedResolve]();
               this[kClosedResolve] = null;
             }
-            resolve11(null);
+            resolve12(null);
           };
           if (this[kHTTPContext]) {
             this[kHTTPContext].destroy(err, callback);
@@ -59384,8 +60846,8 @@ var require_pool_base = __commonJS2({
           }
           return Promise.all(closeAll);
         } else {
-          return new Promise((resolve11) => {
-            this[kClosedResolve] = resolve11;
+          return new Promise((resolve12) => {
+            this[kClosedResolve] = resolve12;
           });
         }
       }
@@ -60456,10 +61918,10 @@ var require_socks5_proxy_agent = __commonJS2({
         const proxyHost = this[kProxyUrl].hostname;
         const proxyPort = parseInt(this[kProxyUrl].port) || 1080;
         debug3("creating SOCKS5 connection to", proxyHost, proxyPort);
-        const socket = await new Promise((resolve11, reject) => {
+        const socket = await new Promise((resolve12, reject) => {
           const onConnect = () => {
             socket2.removeListener("error", onError3);
-            resolve11(socket2);
+            resolve12(socket2);
           };
           const onError3 = (err) => {
             socket2.removeListener("connect", onConnect);
@@ -60478,14 +61940,14 @@ var require_socks5_proxy_agent = __commonJS2({
           socket.destroy();
         });
         await socks5Client.handshake();
-        await new Promise((resolve11, reject) => {
+        await new Promise((resolve12, reject) => {
           const timeout22 = setTimeout(() => {
             reject(new Error("SOCKS5 authentication timeout"));
           }, 5e3);
           const onAuthenticated = () => {
             clearTimeout(timeout22);
             socks5Client.removeListener("error", onError3);
-            resolve11();
+            resolve12();
           };
           const onError3 = (err) => {
             clearTimeout(timeout22);
@@ -60494,14 +61956,14 @@ var require_socks5_proxy_agent = __commonJS2({
           };
           if (socks5Client.state === "authenticated") {
             clearTimeout(timeout22);
-            resolve11();
+            resolve12();
           } else {
             socks5Client.once("authenticated", onAuthenticated);
             socks5Client.once("error", onError3);
           }
         });
         await socks5Client.connect(targetHost, targetPort);
-        await new Promise((resolve11, reject) => {
+        await new Promise((resolve12, reject) => {
           const timeout22 = setTimeout(() => {
             reject(new Error("SOCKS5 connection timeout"));
           }, 5e3);
@@ -60509,7 +61971,7 @@ var require_socks5_proxy_agent = __commonJS2({
             debug3("SOCKS5 tunnel established to", targetHost, targetPort, "via", info3);
             clearTimeout(timeout22);
             socks5Client.removeListener("error", onError3);
-            resolve11();
+            resolve12();
           };
           const onError3 = (err) => {
             clearTimeout(timeout22);
@@ -60550,8 +62012,8 @@ var require_socks5_proxy_agent = __commonJS2({
                       servername: targetHost,
                       ...connectOpts.tls || {}
                     });
-                    await new Promise((resolve11, reject) => {
-                      finalSocket.once("secureConnect", resolve11);
+                    await new Promise((resolve12, reject) => {
+                      finalSocket.once("secureConnect", resolve12);
                       finalSocket.once("error", reject);
                     });
                   }
@@ -61558,7 +63020,7 @@ var require_readable = __commonJS2({
         if (this._readableState.closeEmitted) {
           return Promise.resolve(null);
         }
-        return new Promise((resolve11, reject) => {
+        return new Promise((resolve12, reject) => {
           if (this[kContentLength] && this[kContentLength] > limit || this[kBytesRead] > limit) {
             this.destroy(new AbortError());
           }
@@ -61572,11 +63034,11 @@ var require_readable = __commonJS2({
               if (signal.aborted) {
                 reject(signal.reason ?? new AbortError());
               } else {
-                resolve11(null);
+                resolve12(null);
               }
             });
           } else {
-            this.on("close", resolve11);
+            this.on("close", resolve12);
           }
           this.on("error", noop).on("data", () => {
             if (this[kBytesRead] > limit) {
@@ -61604,7 +63066,7 @@ var require_readable = __commonJS2({
     }
     function consume(stream3, type) {
       assert2(!stream3[kConsume]);
-      return new Promise((resolve11, reject) => {
+      return new Promise((resolve12, reject) => {
         if (isUnusable(stream3)) {
           const rState = stream3._readableState;
           if (rState.destroyed && rState.closeEmitted === false) {
@@ -61619,7 +63081,7 @@ var require_readable = __commonJS2({
             stream3[kConsume] = {
               type,
               stream: stream3,
-              resolve: resolve11,
+              resolve: resolve12,
               reject,
               length: 0,
               body: []
@@ -61693,18 +63155,18 @@ var require_readable = __commonJS2({
       return buffer;
     }
     function consumeEnd(consume2, encoding) {
-      const { type, body, resolve: resolve11, stream: stream3, length: length4 } = consume2;
+      const { type, body, resolve: resolve12, stream: stream3, length: length4 } = consume2;
       try {
         if (type === "text") {
-          resolve11(chunksDecode(body, length4, encoding));
+          resolve12(chunksDecode(body, length4, encoding));
         } else if (type === "json") {
-          resolve11(JSON.parse(chunksDecode(body, length4, encoding)));
+          resolve12(JSON.parse(chunksDecode(body, length4, encoding)));
         } else if (type === "arrayBuffer") {
-          resolve11(chunksConcat(body, length4).buffer);
+          resolve12(chunksConcat(body, length4).buffer);
         } else if (type === "blob") {
-          resolve11(new Blob(body, { type: stream3[kContentType] }));
+          resolve12(new Blob(body, { type: stream3[kContentType] }));
         } else if (type === "bytes") {
-          resolve11(chunksConcat(body, length4));
+          resolve12(chunksConcat(body, length4));
         }
         consumeFinish(consume2);
       } catch (err) {
@@ -61891,9 +63353,9 @@ var require_api_request = __commonJS2({
     };
     function request2(opts, callback) {
       if (callback === void 0) {
-        return new Promise((resolve11, reject) => {
+        return new Promise((resolve12, reject) => {
           request2.call(this, opts, (err, data) => {
-            return err ? reject(err) : resolve11(data);
+            return err ? reject(err) : resolve12(data);
           });
         });
       }
@@ -62099,9 +63561,9 @@ var require_api_stream = __commonJS2({
     };
     function stream3(opts, factory, callback) {
       if (callback === void 0) {
-        return new Promise((resolve11, reject) => {
+        return new Promise((resolve12, reject) => {
           stream3.call(this, opts, factory, (err, data) => {
-            return err ? reject(err) : resolve11(data);
+            return err ? reject(err) : resolve12(data);
           });
         });
       }
@@ -62383,9 +63845,9 @@ var require_api_upgrade = __commonJS2({
     };
     function upgrade(opts, callback) {
       if (callback === void 0) {
-        return new Promise((resolve11, reject) => {
+        return new Promise((resolve12, reject) => {
           upgrade.call(this, opts, (err, data) => {
-            return err ? reject(err) : resolve11(data);
+            return err ? reject(err) : resolve12(data);
           });
         });
       }
@@ -62475,9 +63937,9 @@ var require_api_connect = __commonJS2({
     };
     function connect(opts, callback) {
       if (callback === void 0) {
-        return new Promise((resolve11, reject) => {
+        return new Promise((resolve12, reject) => {
           connect.call(this, opts, (err, data) => {
-            return err ? reject(err) : resolve11(data);
+            return err ? reject(err) : resolve12(data);
           });
         });
       }
@@ -63709,7 +65171,7 @@ var require_snapshot_utils = __commonJS2({
 var require_snapshot_recorder = __commonJS2({
   "node_modules/undici/lib/mock/snapshot-recorder.js"(exports$1, module) {
     var { writeFile: writeFile32, readFile: readFile32, mkdir: mkdir22 } = __require2("fs/promises");
-    var { dirname: dirname22, resolve: resolve11 } = __require2("path");
+    var { dirname: dirname22, resolve: resolve12 } = __require2("path");
     var { setTimeout: setTimeout2, clearTimeout: clearTimeout2 } = __require2("timers");
     var { InvalidArgumentError, UndiciError } = require_errors();
     var { hashId, isUrlExcludedFactory, normalizeHeaders, createHeaderFilters } = require_snapshot_utils();
@@ -63910,7 +65372,7 @@ var require_snapshot_recorder = __commonJS2({
           throw new InvalidArgumentError("Snapshot path is required");
         }
         try {
-          const data = await readFile32(resolve11(path2), "utf8");
+          const data = await readFile32(resolve12(path2), "utf8");
           const parsed = JSON.parse(data);
           if (Array.isArray(parsed)) {
             this.#snapshots.clear();
@@ -63939,7 +65401,7 @@ var require_snapshot_recorder = __commonJS2({
         if (!path2) {
           throw new InvalidArgumentError("Snapshot path is required");
         }
-        const resolvedPath = resolve11(path2);
+        const resolvedPath = resolve12(path2);
         await mkdir22(dirname22(resolvedPath), { recursive: true });
         const data = Array.from(this.#snapshots.entries()).map(([hash2, snapshot]) => ({
           hash: hash2,
@@ -70686,7 +72148,7 @@ var require_fetch = __commonJS2({
         const agent = fetchParams.controller.dispatcher;
         const path2 = url3.pathname + url3.search;
         const hasTrailingQuestionMark = url3.search.length === 0 && url3.href[url3.href.length - url3.hash.length - 1] === "?";
-        return new Promise((resolve11, reject) => agent.dispatch(
+        return new Promise((resolve12, reject) => agent.dispatch(
           {
             path: hasTrailingQuestionMark ? `${path2}?` : path2,
             origin: url3.origin,
@@ -70766,7 +72228,7 @@ var require_fetch = __commonJS2({
                 }
               }
               const onError3 = this.onError.bind(this);
-              resolve11({
+              resolve12({
                 status: status3,
                 statusText,
                 headersList,
@@ -70819,7 +72281,7 @@ var require_fetch = __commonJS2({
                   headersList.append(headerName, String(value2), true);
                 }
               }
-              resolve11({
+              resolve12({
                 status: status3,
                 statusText: STATUS_CODES[status3],
                 headersList,
@@ -70835,7 +72297,7 @@ var require_fetch = __commonJS2({
               for (let i2 = 0; i2 < rawHeaders.length; i2 += 2) {
                 headersList.append(bufferToLowerCasedHeaderName(rawHeaders[i2]), rawHeaders[i2 + 1].toString("latin1"), true);
               }
-              resolve11({
+              resolve12({
                 status: status3,
                 statusText: STATUS_CODES[status3],
                 headersList,
@@ -74932,7 +76394,7 @@ var removeFactory = (method) => {
     force: options?.force ?? false
   });
 };
-var remove6 = /* @__PURE__ */ removeFactory("remove");
+var remove8 = /* @__PURE__ */ removeFactory("remove");
 var makeTempDirectoryScoped = /* @__PURE__ */ (() => {
   const makeDirectory2 = /* @__PURE__ */ makeTempDirectoryFactory("makeTempDirectoryScoped");
   const removeDirectory = /* @__PURE__ */ removeFactory("makeTempDirectoryScoped");
@@ -75207,7 +76669,7 @@ var makeFileSystem = /* @__PURE__ */ map18(/* @__PURE__ */ serviceOption2(WatchB
   readFile: readFile22,
   readLink,
   realPath: realPath3,
-  remove: remove6,
+  remove: remove8,
   rename: rename22,
   stat: stat22,
   symlink: symlink2,
@@ -75688,8 +77150,8 @@ var assertNoOwnedConfigKeys = (provider, config2, owned) => {
 
 // node_modules/@ai-hero/sandcastle/dist/chunk-D6BLY4FI.js
 import { readdir as readdir2, mkdir as mkdir3, writeFile as writeFile4, readFile as readFile3, access as access3, rm as rm4 } from "fs/promises";
-import { homedir as homedir2, tmpdir as tmpdir5 } from "os";
-import { join as join8, posix as posix3, dirname as dirname4, relative as relative2 } from "path";
+import { homedir as homedir2, tmpdir as tmpdir6 } from "os";
+import { join as join10, posix as posix3, dirname as dirname5, relative as relative2 } from "path";
 createRequire12(import.meta.url);
 var homeDir = () => homedir2();
 var firstExistingPath = async (paths) => {
@@ -75727,14 +77189,14 @@ var sandboxDirsOf = (handle) => ({
   tmp: handle.sandboxTmpdir ?? DEFAULT_SANDBOX_DIRS.tmp
 });
 var claudeHostSessionPath = (cwd, id3, projectsDir) => {
-  const base = projectsDir ?? join8(homeDir(), ".claude", "projects");
-  return join8(base, encodeProjectPath(cwd), `${id3}.jsonl`);
+  const base = projectsDir ?? join10(homeDir(), ".claude", "projects");
+  return join10(base, encodeProjectPath(cwd), `${id3}.jsonl`);
 };
 var claudeSandboxSessionPath = (cwd, id3, projectsDir) => posix3.join(projectsDir, encodeProjectPath(cwd), `${id3}.jsonl`);
 var claudeSubagentsDirInSandbox = (cwd, id3, projectsDir) => posix3.join(projectsDir, encodeProjectPath(cwd), id3, "subagents");
 var claudeSubagentsDirOnHost = (cwd, id3, projectsDir) => {
-  const base = projectsDir ?? join8(homeDir(), ".claude", "projects");
-  return join8(base, encodeProjectPath(cwd), id3, "subagents");
+  const base = projectsDir ?? join10(homeDir(), ".claude", "projects");
+  return join10(base, encodeProjectPath(cwd), id3, "subagents");
 };
 var listClaudeSubagentSessionsInSandbox = async (cwd, id3, handle, sandboxProjectsDir) => {
   const dir3 = claudeSubagentsDirInSandbox(cwd, id3, sandboxProjectsDir);
@@ -75751,14 +77213,14 @@ var listClaudeSubagentSessionsInSandbox = async (cwd, id3, handle, sandboxProjec
   return stdout2.split("\n").filter((line) => line !== "");
 };
 var findClaudeSessionOnHost = async (id3, projectsDir) => {
-  const root = projectsDir ?? join8(homeDir(), ".claude", "projects");
+  const root = projectsDir ?? join10(homeDir(), ".claude", "projects");
   let entries;
   try {
     entries = await readdir2(root, { withFileTypes: true });
   } catch {
     return { path: void 0, searchedRoot: root };
   }
-  const candidates = entries.filter((entry) => entry.isDirectory()).map((entry) => join8(root, entry.name, `${id3}.jsonl`));
+  const candidates = entries.filter((entry) => entry.isDirectory()).map((entry) => join10(root, entry.name, `${id3}.jsonl`));
   return { path: await firstExistingPath(candidates), searchedRoot: root };
 };
 var rewriteEntryCwd = (entry, fromCwd, toCwd) => {
@@ -75792,7 +77254,7 @@ var rewriteSessionCwd = (content, fromCwd, toCwd) => {
 var transferClaudeSession = (jsonl, fromCwd, toCwd) => rewriteSessionCwd(jsonl, fromCwd, toCwd);
 var isCodexSessionFilename = (filename, id3) => filename.startsWith("rollout-") && filename.endsWith(`-${id3}.jsonl`);
 var findCodexSessionOnHost = async (id3, sessionsDir) => {
-  const root = sessionsDir ?? join8(homeDir(), ".codex", "sessions");
+  const root = sessionsDir ?? join10(homeDir(), ".codex", "sessions");
   let entries;
   try {
     entries = await readdir2(root, { withFileTypes: true });
@@ -75800,7 +77262,7 @@ var findCodexSessionOnHost = async (id3, sessionsDir) => {
     return { path: void 0, searchedRoot: root };
   }
   for (const entry of entries) {
-    const child = join8(root, entry.name);
+    const child = join10(root, entry.name);
     if (entry.isFile() && isCodexSessionFilename(entry.name, id3)) {
       return { path: child, searchedRoot: root };
     }
@@ -76021,8 +77483,8 @@ var parseStreamJsonLine = (line) => {
 };
 var CURSOR_PRINT_PROMPT_MAX_BYTES = 120 * 1024;
 var readSandboxFile = async (handle, sandboxPath, tag3) => {
-  const tmpPath = join8(
-    tmpdir5(),
+  const tmpPath = join10(
+    tmpdir6(),
     `sandcastle-${tag3}-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`
   );
   await handle.copyFileOut(sandboxPath, tmpPath);
@@ -76034,8 +77496,8 @@ var readSandboxFile = async (handle, sandboxPath, tag3) => {
   }
 };
 var writeSandboxFile = async (handle, { sandboxPath, content, tag: tag3 }) => {
-  const tmpPath = join8(
-    tmpdir5(),
+  const tmpPath = join10(
+    tmpdir6(),
     `sandcastle-${tag3}-${Date.now()}-${Math.random().toString(36).slice(2)}.jsonl`
   );
   await writeFile4(tmpPath, content);
@@ -76057,7 +77519,7 @@ var copyClaudeSessionFile = async ({
 }) => {
   const jsonl = await readSandboxFile(handle, sourcePath, tag3);
   const rewritten = transferClaudeSession(jsonl, fromCwd, toCwd);
-  await mkdir3(dirname4(destPath), { recursive: true });
+  await mkdir3(dirname5(destPath), { recursive: true });
   await writeFile4(destPath, rewritten);
 };
 var captureClaudeSubagents = async ({
@@ -76086,7 +77548,7 @@ var captureClaudeSubagents = async ({
         sourcePath: sandboxSubagentPath,
         fromCwd: sandboxCwd,
         toCwd: hostCwd,
-        destPath: join8(hostSubagentsDir, posix3.basename(sandboxSubagentPath)),
+        destPath: join10(hostSubagentsDir, posix3.basename(sandboxSubagentPath)),
         tag: "claude-sub"
       });
     } catch (error3) {
@@ -76194,9 +77656,9 @@ var makeCodexSessionStorage = (options) => {
       );
       const jsonl = await readSandboxFile(handle, located.path, "codex-cap");
       const rewritten = transferCodexSession(jsonl, sandboxCwd, hostCwd);
-      const root = hostSessionsDir ?? join8(homeDir(), ".codex", "sessions");
-      const target = join8(root, located.relativePath);
-      await mkdir3(dirname4(target), { recursive: true });
+      const root = hostSessionsDir ?? join10(homeDir(), ".codex", "sessions");
+      const target = join10(root, located.relativePath);
+      await mkdir3(dirname5(target), { recursive: true });
       await writeFile4(target, rewritten);
       capturedPaths.set(sessionId, target);
     },
@@ -76424,8 +77886,8 @@ var createBindMountSandboxProvider = (config2) => ({
 });
 
 // node_modules/@ai-hero/sandcastle/dist/index.js
-import { mkdirSync, appendFileSync, openSync, fstatSync, readSync, closeSync } from "fs";
-import path, { join as join9 } from "path";
+import { mkdirSync as mkdirSync3, appendFileSync, openSync, fstatSync, readSync, closeSync } from "fs";
+import path, { join as join11 } from "path";
 import { inspect, styleText as styleText3 } from "util";
 createRequire14(import.meta.url);
 var rethrowUnwrapped = (error3) => {
@@ -77131,7 +78593,7 @@ var parseEnvFile = (filePath) => Effect_exports.gen(function* () {
 });
 var resolveEnv = (repoDir) => Effect_exports.gen(function* () {
   const sandcastleEnv = yield* parseEnvFile(
-    join9(repoDir, ".sandcastle", ".env")
+    join11(repoDir, ".sandcastle", ".env")
   );
   const result2 = {};
   for (const [key, fileValue] of Object.entries(sandcastleEnv)) {
@@ -77347,7 +78809,7 @@ var buildVerboseRawLineSink = (logging) => {
   if (logging.type === "file") {
     const logPath = logging.path;
     try {
-      mkdirSync(path.dirname(logPath), { recursive: true });
+      mkdirSync3(path.dirname(logPath), { recursive: true });
     } catch {
     }
     return (line) => {
@@ -77465,7 +78927,7 @@ var assertRunOptionsValid = async (runOptions, provider, ctx) => {
 };
 var resolveRunLogging2 = (runOptions, hostRepoDir, branch) => runOptions.logging ?? {
   type: "file",
-  path: join9(
+  path: join11(
     hostRepoDir,
     ".sandcastle",
     "logs",
@@ -77727,7 +79189,7 @@ var startBindMountWithGitMounts = (provider, {
   worktreePath,
   env,
   mountsToClean
-}) => resolveGitMounts(join9(hostRepoDir, ".git")).pipe(
+}) => resolveGitMounts(join11(hostRepoDir, ".git")).pipe(
   Effect_exports.provide(NodeFileSystem_exports.layer),
   Effect_exports.catchAll(() => Effect_exports.succeed([])),
   // Patch git mounts for Windows worktree compatibility (ADR-0006)
@@ -77890,7 +79352,7 @@ var setUpWorktreeSandbox = (options, mountsToClean) => Effect_exports.gen(functi
     mountsToClean
   }).pipe(
     Effect_exports.onError(
-      () => remove(worktreePath).pipe(
+      () => remove6(worktreePath).pipe(
         Effect_exports.catchAll(() => Effect_exports.void),
         Effect_exports.andThen(removeMountTempDirs(mountsToClean))
       )
@@ -77914,7 +79376,7 @@ var closeSandboxAndWorktree = (target) => Effect_exports.gen(function* () {
   if (changes !== "clean") {
     return { preservedWorktreePath: worktreePath };
   }
-  yield* remove(worktreePath).pipe(
+  yield* remove6(worktreePath).pipe(
     Effect_exports.catchAll(() => Effect_exports.void)
   );
   return { preservedWorktreePath: void 0 };
@@ -78184,7 +79646,7 @@ var collectEngineExec = (proc, {
 };
 
 // node_modules/@ai-hero/sandcastle/dist/chunk-G2LJ7FKJ.js
-import { execFile as execFile2, execFileSync, spawn as spawn5 } from "child_process";
+import { execFile as execFile2, execFileSync, spawn as spawn6 } from "child_process";
 import { randomUUID as randomUUID2 } from "crypto";
 createRequire16(import.meta.url);
 var dockerExec = (args2, env) => Effect_exports.async((resume2) => {
@@ -78375,7 +79837,7 @@ var docker = (options) => {
           args2.push(containerName, ...shellArgsReportingExit(command));
           return new Promise((resolve22, reject) => {
             const stdin4 = opts?.stdin;
-            const proc = stdin4 === void 0 ? spawn5("docker", args2, { stdio: ["ignore", "pipe", "pipe"] }) : spawn5("docker", args2, { stdio: ["pipe", "pipe", "pipe"] });
+            const proc = stdin4 === void 0 ? spawn6("docker", args2, { stdio: ["ignore", "pipe", "pipe"] }) : spawn6("docker", args2, { stdio: ["pipe", "pipe", "pipe"] });
             if (stdin4 !== void 0) {
               proc.stdin?.write(stdin4);
               proc.stdin?.end();
@@ -78401,7 +79863,7 @@ var docker = (options) => {
             dockerArgs.push("-w", opts.cwd);
           }
           dockerArgs.push(containerName, ...args2);
-          const proc = spawn5("docker", dockerArgs, {
+          const proc = spawn6("docker", dockerArgs, {
             stdio: [opts.stdin, opts.stdout, opts.stderr]
           });
           proc.on("error", (error3) => {
@@ -78488,7 +79950,7 @@ createRequire17(import.meta.url);
 
 // node_modules/@ai-hero/sandcastle/dist/sandboxes/podman.js
 import { createRequire as createRequire18 } from "node:module";
-import { execFile as execFile3, execFileSync as execFileSync2, spawn as spawn6 } from "child_process";
+import { execFile as execFile3, execFileSync as execFileSync2, spawn as spawn7 } from "child_process";
 import { randomUUID as randomUUID3 } from "crypto";
 createRequire18(import.meta.url);
 var podman = (options) => {
@@ -78548,7 +80010,7 @@ var podman = (options) => {
       const cpusArgs = options?.cpus === void 0 ? [] : ["--cpus", String(options.cpus)];
       const memoryArgs = options?.memory === void 0 ? [] : ["--memory", options.memory, "--memory-swap", options.memory];
       const pidsLimitArgs = options?.pidsLimit === void 0 ? [] : ["--pids-limit", String(options.pidsLimit)];
-      await new Promise((resolve11, reject) => {
+      await new Promise((resolve12, reject) => {
         execFile3(
           "podman",
           [
@@ -78580,13 +80042,13 @@ var podman = (options) => {
             if (error3) {
               reject(new Error(`podman run failed: ${error3.message}`));
             } else {
-              resolve11();
+              resolve12();
             }
           }
         );
       });
       for (const dir3 of parentDirsToCreate) {
-        await new Promise((resolve11, reject) => {
+        await new Promise((resolve12, reject) => {
           execFile3(
             "podman",
             [
@@ -78609,7 +80071,7 @@ var podman = (options) => {
                   )
                 );
               } else {
-                resolve11();
+                resolve12();
               }
             }
           );
@@ -78640,9 +80102,9 @@ var podman = (options) => {
             args2.push("-w", opts.cwd);
           }
           args2.push(containerName, ...shellArgsReportingExit(command));
-          return new Promise((resolve11, reject) => {
+          return new Promise((resolve12, reject) => {
             const stdin4 = opts?.stdin;
-            const proc = stdin4 === void 0 ? spawn6("podman", args2, { stdio: ["ignore", "pipe", "pipe"] }) : spawn6("podman", args2, { stdio: ["pipe", "pipe", "pipe"] });
+            const proc = stdin4 === void 0 ? spawn7("podman", args2, { stdio: ["ignore", "pipe", "pipe"] }) : spawn7("podman", args2, { stdio: ["pipe", "pipe", "pipe"] });
             if (stdin4 !== void 0) {
               proc.stdin?.write(stdin4);
               proc.stdin?.end();
@@ -78653,11 +80115,11 @@ var podman = (options) => {
             collectEngineExec(
               proc,
               { onLine: opts?.onLine, maxOutputTailChars },
-              resolve11
+              resolve12
             );
           });
         },
-        interactiveExec: async (args2, opts) => new Promise((resolve11, reject) => {
+        interactiveExec: async (args2, opts) => new Promise((resolve12, reject) => {
           const podmanArgs = ["exec"];
           if ("isTTY" in opts.stdin && opts.stdin.isTTY === true) {
             podmanArgs.push("-it");
@@ -78668,17 +80130,17 @@ var podman = (options) => {
             podmanArgs.push("-w", opts.cwd);
           }
           podmanArgs.push(containerName, ...args2);
-          const proc = spawn6("podman", podmanArgs, {
+          const proc = spawn7("podman", podmanArgs, {
             stdio: [opts.stdin, opts.stdout, opts.stderr]
           });
           proc.on("error", (error3) => {
             reject(new Error(`podman exec failed: ${error3.message}`));
           });
           proc.on("close", (code) => {
-            resolve11({ exitCode: code ?? 1 });
+            resolve12({ exitCode: code ?? 1 });
           });
         }),
-        copyFileIn: async (hostPath, sandboxPath) => new Promise((resolve11, reject) => {
+        copyFileIn: async (hostPath, sandboxPath) => new Promise((resolve12, reject) => {
           execFile3(
             "podman",
             ["cp", hostPath, `${containerName}:${sandboxPath}`],
@@ -78686,12 +80148,12 @@ var podman = (options) => {
               if (error3) {
                 reject(new Error(`podman cp (in) failed: ${error3.message}`));
               } else {
-                resolve11();
+                resolve12();
               }
             }
           );
         }),
-        copyFileOut: async (sandboxPath, hostPath) => new Promise((resolve11, reject) => {
+        copyFileOut: async (sandboxPath, hostPath) => new Promise((resolve12, reject) => {
           execFile3(
             "podman",
             ["cp", `${containerName}:${sandboxPath}`, hostPath],
@@ -78699,14 +80161,14 @@ var podman = (options) => {
               if (error3) {
                 reject(new Error(`podman cp (out) failed: ${error3.message}`));
               } else {
-                resolve11();
+                resolve12();
               }
             }
           );
         }),
         close: async () => {
           unregisterShutdown();
-          await new Promise((resolve11, reject) => {
+          await new Promise((resolve12, reject) => {
             execFile3(
               "podman",
               ["rm", "-f", "--time", "0", containerName],
@@ -78714,7 +80176,7 @@ var podman = (options) => {
                 if (error3) {
                   reject(new Error(`podman rm failed: ${error3.message}`));
                 } else {
-                  resolve11();
+                  resolve12();
                 }
               }
             );
@@ -78725,7 +80187,7 @@ var podman = (options) => {
     }
   });
 };
-var checkImageExists = async (imageName) => new Promise((resolve11, reject) => {
+var checkImageExists = async (imageName) => new Promise((resolve12, reject) => {
   execFile3("podman", ["image", "inspect", imageName], (error3) => {
     if (error3) {
       reject(
@@ -78734,14 +80196,14 @@ var checkImageExists = async (imageName) => new Promise((resolve11, reject) => {
         )
       );
     } else {
-      resolve11();
+      resolve12();
     }
   });
 });
 var podmanMachineError = () => new Error(
   "Podman Machine is not running. Run 'podman machine init && podman machine start' first."
 );
-var checkPodmanMachine = async () => new Promise((resolve11, reject) => {
+var checkPodmanMachine = async () => new Promise((resolve12, reject) => {
   execFile3(
     "podman",
     ["machine", "list", "--format", "json"],
@@ -78753,7 +80215,7 @@ var checkPodmanMachine = async () => new Promise((resolve11, reject) => {
       try {
         const machines = JSON.parse(stdout2);
         if (Array.isArray(machines) && machines.some((m) => isRunningMachine(m))) {
-          resolve11();
+          resolve12();
         } else {
           reject(podmanMachineError());
         }
@@ -78883,7 +80345,7 @@ var teardownLeftovers = (observed) => {
 };
 
 // src/adapters/container-runtime.ts
-import { execFile as execFile4, spawn as spawn7 } from "node:child_process";
+import { execFile as execFile4, spawn as spawn8 } from "node:child_process";
 import { promisify } from "node:util";
 var execFileAsync = promisify(execFile4);
 var inspectContainerExists = async (runtime5, containerId) => {
@@ -80461,7 +81923,7 @@ var defaultDeps = {
   createSandbox: (options) => createSandbox(options),
   containerExists: (runtime5, id3) => inspectContainerExists(runtime5, id3),
   forceRemoveContainer: (runtime5, id3) => forceRemoveContainer(runtime5, id3),
-  worktreeExists: (path2) => existsSync3(path2),
+  worktreeExists: (path2) => existsSync5(path2),
   removeWorktree: async (repoDir, worktreePath) => {
     await execFileAsync2("git", ["worktree", "remove", "--force", worktreePath], { cwd: repoDir });
   },
@@ -80472,8 +81934,8 @@ var defaultDeps = {
     await execFileAsync2("git", ["branch", "-D", branch], { cwd: repoDir });
   },
   readEnvFile: (repoDir) => {
-    const envPath = join10(repoDir, ".sandcastle", ".env");
-    return existsSync3(envPath) ? readFileSync2(envPath, "utf8") : void 0;
+    const envPath = join12(repoDir, ".sandcastle", ".env");
+    return existsSync5(envPath) ? readFileSync2(envPath, "utf8") : void 0;
   },
   now: () => performance.now()
 };
@@ -80552,7 +82014,7 @@ var createSandcastleSandboxRunner = (options, deps = defaultDeps) => ({
               signal: runSignal,
               logging: {
                 type: "file",
-                path: request2.logPath ?? join10(request2.repoDir, ".sandcastle", "logs", `${request2.branch.replace(/[^A-Za-z0-9._-]+/g, "-")}.log`),
+                path: request2.logPath ?? join12(request2.repoDir, ".sandcastle", "logs", `${request2.branch.replace(/[^A-Za-z0-9._-]+/g, "-")}.log`),
                 onAgentStreamEvent: (event) => {
                   if (event.type === "raw") {
                     lines.push(event.line);
@@ -80711,8 +82173,8 @@ var runPreflightCommand = async (options) => {
       );
     }
   }
-  const envFilePath = join11(options.cwd, ".sandcastle", ".env");
-  const sandboxEnvFile = existsSync4(envFilePath) ? readFileSync3(envFilePath, "utf8") : void 0;
+  const envFilePath = join13(options.cwd, ".sandcastle", ".env");
+  const sandboxEnvFile = existsSync6(envFilePath) ? readFileSync3(envFilePath, "utf8") : void 0;
   if (options.mode === "simulated") {
     const startupProblems = [];
     const presentRealCreds = allProviderCredentialNames(config2.registry).filter((name) => options.env[name] !== void 0);
@@ -80739,7 +82201,7 @@ var runPreflightCommand = async (options) => {
       runner: createSandcastleSandboxRunner({ runtime: backend, registry: config2.registry }),
       branchPrefix: `sandcastle-preflight/${scenario}-${Date.now()}`,
       behaviours: plan.behaviours,
-      logDir: join11(options.cwd, ".sandcastle", "logs")
+      logDir: join13(options.cwd, ".sandcastle", "logs")
     });
     const report2 = await runPreflight({
       mode: "simulated",
@@ -80808,7 +82270,7 @@ var runPreflightCommand = async (options) => {
     runner: createSandcastleSandboxRunner({ runtime: runtime5, registry: effectiveConfig.registry }),
     branchPrefix: `sandcastle-live-preflight/${check2}-${Date.now()}`,
     authority,
-    logDir: join11(options.cwd, ".sandcastle", "logs")
+    logDir: join13(options.cwd, ".sandcastle", "logs")
   });
   const report = await runPreflight({
     mode: "live",
@@ -80846,8 +82308,434 @@ var runPreflightCommand = async (options) => {
 };
 
 // src/adapters/simulated-factory.ts
-import { existsSync as existsSync7, readFileSync as readFileSync6 } from "node:fs";
+import { existsSync as existsSync8, readFileSync as readFileSync6 } from "node:fs";
 import { join as join16 } from "node:path";
+
+// src/core/action-stages.ts
+var ACTION_STAGES = [
+  "plan-claim",
+  "engineer",
+  "publish",
+  "report",
+  "settle",
+  "preflight",
+  "simulate",
+  "stack"
+];
+var ENGINEER_ROLE_SCOPES = ["all", "implement", "review", "fix", "pr-writer"];
+var DELIVERY_PLAN_SCHEMA_VERSION = 1;
+var rolesForEngineerScope = (scope5, config2) => {
+  if (scope5 === "implement") return ["implement"];
+  if (scope5 === "review") return ["review"];
+  if (scope5 === "fix") return ["fix"];
+  if (scope5 === "pr-writer") {
+    return config2.prCopyMode === "llm" && config2.roles["pr-writer"] !== void 0 ? ["pr-writer"] : [];
+  }
+  return [
+    "implement",
+    "review",
+    "fix",
+    ...config2.prCopyMode === "llm" && config2.roles["pr-writer"] !== void 0 ? ["pr-writer"] : []
+  ];
+};
+var checkProviderMatchesScope = (provider, scope5, config2) => {
+  const problems = [];
+  for (const role of rolesForEngineerScope(scope5, config2)) {
+    const assignment = config2.roles[role];
+    if (assignment === void 0) {
+      problems.push(`Role "${role}" is required for scope "${scope5}" but has no resolved model assignment.`);
+    } else if (assignment.harness !== provider) {
+      problems.push(
+        `Role "${role}" uses harness "${assignment.harness}", which does not match this Engineer job's provider "${provider}".`
+      );
+    }
+  }
+  return problems;
+};
+var SHA_402 = /^[0-9a-f]{40}$/;
+var SHA_64 = /^[0-9a-f]{64}$/;
+var REPO_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+var ALLOWED_LIVE_EVENTS = /* @__PURE__ */ new Set(["workflow_dispatch", "schedule", "workflow_call"]);
+var PUBLISH_APP_KEYS = [
+  "SANDCASTLE_APP_CLIENT_ID",
+  "SANDCASTLE_APP_PRIVATE_KEY",
+  "FACTORY_APP_CLIENT_ID",
+  "FACTORY_APP_PRIVATE_KEY"
+];
+var REVIEW_APP_KEYS = [
+  "SANDCASTLE_REVIEW_APP_CLIENT_ID",
+  "SANDCASTLE_REVIEW_APP_PRIVATE_KEY",
+  "FACTORY_REVIEW_APP_CLIENT_ID",
+  "FACTORY_REVIEW_APP_PRIVATE_KEY"
+];
+var SAFE_GITHUB_METADATA_VARS = /* @__PURE__ */ new Set([
+  "GITHUB_ACTIONS",
+  "GITHUB_EVENT_NAME",
+  "GITHUB_REPOSITORY",
+  "GITHUB_REF",
+  "GITHUB_REF_PROTECTED",
+  "GITHUB_SHA",
+  "GITHUB_RUN_ID",
+  "GITHUB_STEP_SUMMARY",
+  "GITHUB_ACTOR",
+  "GITHUB_WORKFLOW",
+  "GITHUB_JOB",
+  "GITHUB_WORKSPACE",
+  "GITHUB_ENV",
+  "GITHUB_PATH",
+  "GITHUB_OUTPUT",
+  "GITHUB_API_URL",
+  "GITHUB_SERVER_URL",
+  "GITHUB_GRAPHQL_URL",
+  "GITHUB_EVENT_PATH",
+  "GITHUB_REF_NAME",
+  "GITHUB_REF_TYPE",
+  "GITHUB_RUN_ATTEMPT",
+  "GITHUB_RUN_NUMBER",
+  "GITHUB_RETENTION_DAYS",
+  "GITHUB_REPOSITORY_ID",
+  "GITHUB_REPOSITORY_OWNER",
+  "GITHUB_REPOSITORY_OWNER_ID",
+  "GITHUB_TRIGGERING_ACTOR",
+  "GITHUB_WORKFLOW_REF",
+  "GITHUB_WORKFLOW_SHA"
+]);
+var planProviderTopology = (config2) => {
+  const implement = config2.roles.implement.harness;
+  const review = config2.roles.review.harness;
+  const fix = config2.roles.fix.harness;
+  const prWriter = config2.prCopyMode === "llm" && config2.roles["pr-writer"] !== void 0 ? config2.roles["pr-writer"].harness : null;
+  const ordered = [implement, review, fix, ...prWriter === null ? [] : [prWriter]];
+  const activeHarnesses = [];
+  for (const harness of ordered) {
+    if (!activeHarnesses.includes(harness)) activeHarnesses.push(harness);
+  }
+  const requiresProviderSplit = activeHarnesses.length > 1;
+  return {
+    mode: requiresProviderSplit ? "provider-separated" : "single-provider",
+    requiresProviderSplit,
+    singleProvider: requiresProviderSplit ? null : activeHarnesses[0] ?? null,
+    activeHarnesses,
+    roleProviders: {
+      implement,
+      review,
+      fix,
+      prWriter
+    }
+  };
+};
+var validatePlanClaimContext = (input) => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems = [];
+  for (const name of allProviderCredentialNames(registry)) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Plan & Claim must hold zero model provider credentials.`);
+    }
+  }
+  for (const name of REVIEW_APP_KEYS) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Plan & Claim must never hold checks-only review App credentials.`);
+    }
+  }
+  if (input.mode === "live" && input.env.GITHUB_ACTIONS === "true") {
+    const eventName = (input.env.GITHUB_EVENT_NAME ?? "").trim();
+    if (!ALLOWED_LIVE_EVENTS.has(eventName)) {
+      problems.push(
+        `Disallowed GitHub Actions event "${eventName || "(unset)"}" for live Plan & Claim. Only ${[...ALLOWED_LIVE_EVENTS].join(", ")} are permitted.`
+      );
+    }
+    const repo = (input.env.GITHUB_REPOSITORY ?? "").trim();
+    if (!REPO_SLUG.test(repo)) {
+      problems.push(`Invalid or missing GITHUB_REPOSITORY "${repo}".`);
+    }
+    const actor = (input.env.GITHUB_ACTOR ?? "").trim();
+    if (actor === "") {
+      problems.push("Missing GITHUB_ACTOR: unable to verify triggering actor for Plan & Claim.");
+    }
+    if (input.env.GITHUB_REF_PROTECTED !== "true") {
+      problems.push("Live Plan & Claim requires a protected branch (GITHUB_REF_PROTECTED=true).");
+    }
+    if (input.defaultBranch !== void 0 && input.defaultBranch.trim() !== "") {
+      const expectedRef = `refs/heads/${input.defaultBranch.trim()}`;
+      if (input.env.GITHUB_REF !== expectedRef) {
+        problems.push(
+          `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match protected default branch "${expectedRef}".`
+        );
+      }
+    }
+    if (input.env.RUNNER_DEBUG === "1") {
+      problems.push("Debug logging (RUNNER_DEBUG=1) must be off during live Plan & Claim.");
+    }
+  }
+  return problems;
+};
+var validateEngineerContext = (input) => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems = [];
+  for (const name of [...HOST_ONLY_KEYS, ...GITHUB_APP_KEYS]) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Engineer job must hold zero GitHub or tracker credentials.`);
+    }
+  }
+  for (const name of Object.keys(input.env)) {
+    if (/^(GH|GITHUB)_/i.test(name) && !SAFE_GITHUB_METADATA_VARS.has(name) && !HOST_ONLY_KEYS.includes(name) && !GITHUB_APP_KEYS.includes(name) && /TOKEN|SECRET|KEY|PAT|AUTH|CREDENTIAL/i.test(name)) {
+      problems.push(`${name} is set. Engineer job must hold zero GitHub credentials.`);
+    }
+  }
+  const allProviderVars = allProviderCredentialNames(registry);
+  if (input.mode === "simulated") {
+    for (const name of allProviderVars) {
+      if (name in input.env) {
+        problems.push(`${name} is set. Simulated Engineer must hold zero real provider credentials.`);
+      }
+    }
+  } else {
+    if (input.env.RUNNER_DEBUG === "1") {
+      problems.push("Debug logging (RUNNER_DEBUG=1) must be off during live Engineer runs.");
+    }
+    if (input.provider !== void 0) {
+      const allowed = new Set(hostVarsFor(input.provider, registry));
+      for (const name of allProviderVars) {
+        if (name in input.env && !allowed.has(name)) {
+          problems.push(
+            `${name} is set, but this Engineer job is scoped exclusively to provider "${input.provider}" (${[...allowed].join(", ")}).`
+          );
+        }
+      }
+    }
+  }
+  problems.push(...checkSandboxEnvFile(input.sandboxEnvFile, registry));
+  return problems;
+};
+var validatePublishContext = (input) => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems = [];
+  for (const name of allProviderCredentialNames(registry)) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Publish job must hold zero model provider credentials.`);
+    }
+  }
+  for (const name of REVIEW_APP_KEYS) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Publish job must never hold checks-only review App credentials.`);
+    }
+  }
+  return problems;
+};
+var validateReportContext = (input) => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems = [];
+  for (const name of allProviderCredentialNames(registry)) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Report job must hold zero model provider credentials.`);
+    }
+  }
+  for (const name of PUBLISH_APP_KEYS) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Report job must never hold publish/claim App credentials.`);
+    }
+  }
+  if ("LINEAR_API_KEY" in input.env) {
+    problems.push("LINEAR_API_KEY is set. Report job must hold only checks-write GitHub credentials.");
+  }
+  return problems;
+};
+var validateSettleContext = (input) => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems = [];
+  for (const name of allProviderCredentialNames(registry)) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Settle Ticket job must hold zero model provider credentials.`);
+    }
+  }
+  for (const name of [...REVIEW_APP_KEYS, "GITHUB_REPORT_TOKEN"]) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Settle Ticket job must never hold checks-only review App credentials.`);
+    }
+  }
+  return problems;
+};
+var isNonEmptyString = (value2) => typeof value2 === "string" && value2.trim() !== "";
+var parseDeliveryPlan = (raw) => {
+  if (!isRecord(raw)) return { ok: false, reason: "delivery plan must be a JSON object" };
+  if (raw.schemaVersion !== DELIVERY_PLAN_SCHEMA_VERSION) {
+    return { ok: false, reason: `unsupported delivery plan schemaVersion "${String(raw.schemaVersion)}"` };
+  }
+  if (raw.mode !== "simulated" && raw.mode !== "live") {
+    return { ok: false, reason: `invalid delivery plan mode "${String(raw.mode)}"` };
+  }
+  if (!isNonEmptyString(raw.repositoryId)) return { ok: false, reason: "delivery plan repositoryId must be non-empty" };
+  if (!isNonEmptyString(raw.defaultBranch)) return { ok: false, reason: "delivery plan defaultBranch must be non-empty" };
+  if (!isNonEmptyString(raw.runId)) return { ok: false, reason: "delivery plan runId must be non-empty" };
+  if (typeof raw.shouldRun !== "boolean") return { ok: false, reason: "delivery plan shouldRun must be boolean" };
+  if (typeof raw.stackMode !== "string" || !STACK_MODES.includes(raw.stackMode)) {
+    return { ok: false, reason: `invalid delivery plan stackMode "${String(raw.stackMode)}"` };
+  }
+  if (typeof raw.autoDrain !== "boolean") return { ok: false, reason: "delivery plan autoDrain must be boolean" };
+  if (raw.baseSha !== void 0 && (typeof raw.baseSha !== "string" || !SHA_402.test(raw.baseSha))) {
+    return { ok: false, reason: "delivery plan baseSha must be a 40-hex commit SHA" };
+  }
+  if (raw.policyDigest !== void 0 && (typeof raw.policyDigest !== "string" || !SHA_64.test(raw.policyDigest))) {
+    return { ok: false, reason: "delivery plan policyDigest must be a 64-hex SHA-256 digest" };
+  }
+  if (!isRecord(raw.providerTopology)) {
+    return { ok: false, reason: "delivery plan providerTopology must be an object" };
+  }
+  const topo = raw.providerTopology;
+  if (topo.mode !== "single-provider" && topo.mode !== "provider-separated") {
+    return { ok: false, reason: `invalid providerTopology.mode "${String(topo.mode)}"` };
+  }
+  if (typeof topo.requiresProviderSplit !== "boolean") {
+    return { ok: false, reason: "providerTopology.requiresProviderSplit must be boolean" };
+  }
+  if (topo.singleProvider !== null && (typeof topo.singleProvider !== "string" || !isHarnessId(topo.singleProvider))) {
+    return { ok: false, reason: "providerTopology.singleProvider must be null or a valid harness ID" };
+  }
+  if (!Array.isArray(topo.activeHarnesses) || !topo.activeHarnesses.every((h2) => typeof h2 === "string" && isHarnessId(h2))) {
+    return { ok: false, reason: "providerTopology.activeHarnesses must contain valid harness IDs" };
+  }
+  if (!isRecord(topo.roleProviders)) {
+    return { ok: false, reason: "providerTopology.roleProviders must be an object" };
+  }
+  const rp = topo.roleProviders;
+  if (typeof rp.implement !== "string" || !isHarnessId(rp.implement) || typeof rp.review !== "string" || !isHarnessId(rp.review) || typeof rp.fix !== "string" || !isHarnessId(rp.fix) || rp.prWriter !== null && (typeof rp.prWriter !== "string" || !isHarnessId(rp.prWriter))) {
+    return { ok: false, reason: "providerTopology.roleProviders must contain valid harness IDs" };
+  }
+  const plan = {
+    schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
+    mode: raw.mode,
+    repositoryId: raw.repositoryId,
+    defaultBranch: raw.defaultBranch,
+    runId: raw.runId,
+    shouldRun: raw.shouldRun,
+    ...isNonEmptyString(raw.skipReason) ? { skipReason: raw.skipReason } : {},
+    ...isNonEmptyString(raw.ticketId) ? { ticketId: raw.ticketId } : {},
+    ...isNonEmptyString(raw.displayId) ? { displayId: raw.displayId } : {},
+    ...isNonEmptyString(raw.branch) ? { branch: raw.branch } : {},
+    ...isNonEmptyString(raw.baseBranch) ? { baseBranch: raw.baseBranch } : {},
+    ...typeof raw.baseSha === "string" ? { baseSha: raw.baseSha } : {},
+    ...typeof raw.policyDigest === "string" ? { policyDigest: raw.policyDigest } : {},
+    ...isNonEmptyString(raw.configPath) ? { configPath: raw.configPath } : {},
+    providerTopology: {
+      mode: topo.mode,
+      requiresProviderSplit: topo.requiresProviderSplit,
+      singleProvider: topo.singleProvider,
+      activeHarnesses: topo.activeHarnesses,
+      roleProviders: {
+        implement: rp.implement,
+        review: rp.review,
+        fix: rp.fix,
+        prWriter: rp.prWriter
+      }
+    },
+    stackMode: raw.stackMode,
+    autoDrain: raw.autoDrain
+  };
+  return { ok: true, plan };
+};
+var parseTicketContext = (raw) => {
+  if (!isRecord(raw)) return { ok: false, reason: "ticket context must be a JSON object" };
+  if (raw.schemaVersion !== DELIVERY_PLAN_SCHEMA_VERSION) {
+    return { ok: false, reason: `unsupported ticket context schemaVersion "${String(raw.schemaVersion)}"` };
+  }
+  if (!isRecord(raw.ticket)) return { ok: false, reason: "ticket context ticket must be an object" };
+  const t2 = raw.ticket;
+  if (!isNonEmptyString(t2.id)) return { ok: false, reason: "ticket context ticket.id must be non-empty" };
+  if (!isNonEmptyString(t2.displayId)) return { ok: false, reason: "ticket context ticket.displayId must be non-empty" };
+  if (!isNonEmptyString(t2.title)) return { ok: false, reason: "ticket context ticket.title must be non-empty" };
+  if (typeof t2.body !== "string") return { ok: false, reason: "ticket context ticket.body must be a string" };
+  if (t2.url !== void 0 && t2.url !== null && typeof t2.url !== "string") {
+    return { ok: false, reason: "ticket context ticket.url must be a string or null when present" };
+  }
+  if (t2.state !== "open" && t2.state !== "closed") {
+    return { ok: false, reason: `invalid ticket context ticket.state "${String(t2.state)}"` };
+  }
+  if (!Array.isArray(t2.labels) || !t2.labels.every((item) => typeof item === "string")) {
+    return { ok: false, reason: "ticket context ticket.labels must be an array of strings" };
+  }
+  if (t2.parentId !== null && !isNonEmptyString(t2.parentId)) {
+    return { ok: false, reason: "ticket context ticket.parentId must be null or a non-empty string" };
+  }
+  if (!Array.isArray(raw.comments)) return { ok: false, reason: "ticket context comments must be an array" };
+  const comments = [];
+  for (const item of raw.comments) {
+    if (!isRecord(item) || item.id !== void 0 && !isNonEmptyString(item.id) || !isNonEmptyString(item.author) || typeof item.authorIsBot !== "boolean" || !isNonEmptyString(item.association) || typeof item.body !== "string" || !isNonEmptyString(item.createdAt)) {
+      return {
+        ok: false,
+        reason: "each ticket context comment must have author, authorIsBot, association, body, and createdAt"
+      };
+    }
+    comments.push({
+      ...item.id === void 0 ? {} : { id: item.id },
+      author: item.author,
+      authorIsBot: item.authorIsBot,
+      association: item.association,
+      body: item.body,
+      createdAt: item.createdAt
+    });
+  }
+  let parent = null;
+  if (raw.parent !== null) {
+    if (!isRecord(raw.parent) || !isNonEmptyString(raw.parent.id) || !isNonEmptyString(raw.parent.displayId) || !isNonEmptyString(raw.parent.title) || typeof raw.parent.body !== "string") {
+      return { ok: false, reason: "ticket context parent must be null or a valid parent specification" };
+    }
+    parent = {
+      id: raw.parent.id,
+      displayId: raw.parent.displayId,
+      title: raw.parent.title,
+      body: raw.parent.body
+    };
+  }
+  if (!isRecord(raw.defaultBranch)) {
+    return { ok: false, reason: "ticket context defaultBranch must be an object" };
+  }
+  if (!isNonEmptyString(raw.defaultBranch.name)) {
+    return { ok: false, reason: "ticket context defaultBranch.name must be non-empty" };
+  }
+  if (typeof raw.defaultBranch.sha !== "string" || !SHA_402.test(raw.defaultBranch.sha)) {
+    return { ok: false, reason: "ticket context defaultBranch.sha must be a 40-hex commit SHA" };
+  }
+  return {
+    ok: true,
+    context: {
+      schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
+      ticket: {
+        id: t2.id,
+        displayId: t2.displayId,
+        title: t2.title,
+        body: t2.body,
+        ...t2.url === void 0 ? {} : { url: t2.url },
+        state: t2.state,
+        labels: t2.labels,
+        parentId: t2.parentId
+      },
+      comments,
+      parent,
+      defaultBranch: {
+        name: raw.defaultBranch.name,
+        sha: raw.defaultBranch.sha
+      }
+    }
+  };
+};
+var annotationCommand = (level, message) => `::${level}::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}
+`;
+var errorCommand = (message) => annotationCommand("error", message);
+var formatGitHubOutputs = (outputs, delimiter2 = "SANDCASTLE_EOF") => {
+  const lines = [];
+  for (const [key, value2] of Object.entries(outputs)) {
+    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(key)) {
+      throw new Error(`Invalid GitHub output name "${key}".`);
+    }
+    let safeDelimiter = delimiter2;
+    while (value2.includes(safeDelimiter)) {
+      safeDelimiter = `${safeDelimiter}_X`;
+    }
+    lines.push(`${key}<<${safeDelimiter}`, value2, safeDelimiter);
+  }
+  return lines.length === 0 ? "" : `${lines.join("\n")}
+`;
+};
 
 // src/core/pinned-skills.ts
 import { createHash } from "node:crypto";
@@ -80987,8 +82875,8 @@ var computePolicyDigest = ({ config: config2, checkCommand, skillsCommit }) => {
   };
   return sha256Hex(JSON.stringify(payload));
 };
-var SHA_40 = /^[0-9a-f]{40}$/;
-var SHA_64 = /^[0-9a-f]{64}$/;
+var SHA_403 = /^[0-9a-f]{40}$/;
+var SHA_642 = /^[0-9a-f]{64}$/;
 var CHECK_STATUSES = /* @__PURE__ */ new Set(["passed", "failed", "tampered", "timed-out", "not-run"]);
 var parseCheckpointRecord = (raw) => {
   if (!isRecord(raw)) {
@@ -81005,13 +82893,13 @@ var parseCheckpointRecord = (raw) => {
   if (!nonEmptyString3(raw.ticketId)) return { ok: false, reason: "checkpoint ticketId must be a non-empty string" };
   if (!nonEmptyString3(raw.branch)) return { ok: false, reason: "checkpoint branch must be a non-empty string" };
   if (!nonEmptyString3(raw.baseBranch)) return { ok: false, reason: "checkpoint baseBranch must be a non-empty string" };
-  if (typeof raw.baseSha !== "string" || !SHA_40.test(raw.baseSha)) {
+  if (typeof raw.baseSha !== "string" || !SHA_403.test(raw.baseSha)) {
     return { ok: false, reason: "checkpoint baseSha must be a 40-hex commit SHA" };
   }
-  if (raw.headSha !== null && (typeof raw.headSha !== "string" || !SHA_40.test(raw.headSha))) {
+  if (raw.headSha !== null && (typeof raw.headSha !== "string" || !SHA_403.test(raw.headSha))) {
     return { ok: false, reason: "checkpoint headSha must be null or a 40-hex commit SHA" };
   }
-  if (typeof raw.policyDigest !== "string" || !SHA_64.test(raw.policyDigest)) {
+  if (typeof raw.policyDigest !== "string" || !SHA_642.test(raw.policyDigest)) {
     return { ok: false, reason: "checkpoint policyDigest must be a 64-hex SHA-256 digest" };
   }
   if (typeof raw.stage !== "string" || !CHECKPOINT_STAGES.includes(raw.stage)) {
@@ -81092,7 +82980,7 @@ var parseCheckpointRecord = (raw) => {
     if (typeof raw.prCopyState.reviewRecordIncluded !== "boolean") {
       return { ok: false, reason: "checkpoint prCopyState.reviewRecordIncluded must be a boolean" };
     }
-    if (typeof raw.prCopyState.bodyDigest !== "string" || !SHA_64.test(raw.prCopyState.bodyDigest)) {
+    if (typeof raw.prCopyState.bodyDigest !== "string" || !SHA_642.test(raw.prCopyState.bodyDigest)) {
       return { ok: false, reason: "checkpoint prCopyState.bodyDigest must be a 64-hex SHA-256 digest" };
     }
     prCopyState = raw.prCopyState;
@@ -81108,16 +82996,16 @@ var parseCheckpointRecord = (raw) => {
     if (!nonEmptyString3(raw.publicationState.prUrl) || !nonEmptyString3(raw.publicationState.baseBranch)) {
       return { ok: false, reason: "checkpoint publicationState requires non-empty prUrl and baseBranch" };
     }
-    if (typeof raw.publicationState.baseSha !== "string" || !SHA_40.test(raw.publicationState.baseSha)) {
+    if (typeof raw.publicationState.baseSha !== "string" || !SHA_403.test(raw.publicationState.baseSha)) {
       return { ok: false, reason: "checkpoint publicationState.baseSha must be a 40-hex commit SHA" };
     }
-    if (typeof raw.publicationState.headSha !== "string" || !SHA_40.test(raw.publicationState.headSha)) {
+    if (typeof raw.publicationState.headSha !== "string" || !SHA_403.test(raw.publicationState.headSha)) {
       return { ok: false, reason: "checkpoint publicationState.headSha must be a 40-hex commit SHA" };
     }
     if (!nonEmptyString3(raw.publicationState.title)) {
       return { ok: false, reason: "checkpoint publicationState.title must be a non-empty string" };
     }
-    if (typeof raw.publicationState.bodyDigest !== "string" || !SHA_64.test(raw.publicationState.bodyDigest)) {
+    if (typeof raw.publicationState.bodyDigest !== "string" || !SHA_642.test(raw.publicationState.bodyDigest)) {
       return { ok: false, reason: "checkpoint publicationState.bodyDigest must be a 64-hex SHA-256 digest" };
     }
     if (raw.publicationState.action !== "created" && raw.publicationState.action !== "updated" && raw.publicationState.action !== "reused") {
@@ -81494,22 +83382,22 @@ var renderRemainingFindings = (findings, secrets) => {
   });
   return ["### Remaining review findings", "", ...items, ""];
 };
+var renderBlockedNotice = (labels, secrets, labelError) => labelError === void 0 ? [`The runner stopped and labelled this ticket \`${labels.blocked}\`. It overwrote nothing.`] : [
+  `The runner stopped. It overwrote nothing. It could **not** label this ticket \`${labels.blocked}\`:`,
+  "",
+  "```text",
+  fenceSafe(labelError, secrets),
+  "```",
+  "",
+  `Add \`${labels.blocked}\` by hand and remove \`${labels.implementing}\` if the ticket still carries it. Until then the queue may treat this ticket as running.`
+];
 var renderHandover = (result2, options) => {
   const labels = options.labels ?? resolveLabelVocabulary();
   const { secrets, runUrl, labelError } = options;
-  const labelled = labelError === void 0 ? [`The runner stopped and labelled this ticket \`${labels.blocked}\`. It overwrote nothing.`] : [
-    `The runner stopped. It overwrote nothing. It could **not** label this ticket \`${labels.blocked}\`:`,
-    "",
-    "```text",
-    fenceSafe(labelError, secrets),
-    "```",
-    "",
-    `Add \`${labels.blocked}\` by hand and remove \`${labels.implementing}\` if the ticket still carries it. Until then the queue may treat this ticket as running.`
-  ];
   const lines = [
     `## Delivery handover: implementation of ${result2.displayId} is blocked`,
     "",
-    ...labelled,
+    ...renderBlockedNotice(labels, secrets, labelError),
     "",
     "### Why it stopped",
     "",
@@ -81543,7 +83431,7 @@ var BLOCKED_PROMISE_SIGNAL = "<promise>BLOCKED</promise>";
 var BLOCKED_OPEN = "<factory-blocked>";
 var BLOCKED_CLOSE = "</factory-blocked>";
 var MAX_REASON_CHARS = 1e3;
-var MAX_LISTED_FILES = 10;
+var MAX_LISTED_FILES2 = 10;
 var blockedSignal = (reason) => `${BLOCKED_OPEN}${reason}${BLOCKED_CLOSE}`;
 var BUDGET_ERROR = /error_max_turns|error_max_budget|max[ _-]turns|budget/i;
 var readBlocked = (text3) => {
@@ -81623,8 +83511,8 @@ var classifyImplementation = ({ agent, branch, check: check2 }) => {
     });
   }
   if (branch.uncommitted.length > 0) {
-    const listed = branch.uncommitted.slice(0, MAX_LISTED_FILES).join(", ");
-    const more = branch.uncommitted.length - MAX_LISTED_FILES;
+    const listed = branch.uncommitted.slice(0, MAX_LISTED_FILES2).join(", ");
+    const more = branch.uncommitted.length - MAX_LISTED_FILES2;
     reasons.push({
       code: "uncommitted-changes",
       detail: `the agent left changes uncommitted, so they are not on the branch: ${listed}${more > 0 ? ` and ${String(more)} more` : ""}`
@@ -81757,7 +83645,7 @@ var PLACEHOLDERS = [
 ];
 var TITLE_BLOCK = "<ticket-title>{{TITLE}}</ticket-title>";
 var asData = (text3) => text3.replace(/<(?=\/?(?:ticket-|comment\b|parent-|repo-instructions|factory-blocked|promise))/gi, "&lt;");
-var oneLine = (text3) => text3.replace(/\s+/g, " ").trim();
+var oneLine2 = (text3) => text3.replace(/\s+/g, " ").trim();
 var cutComment = (text3, maxChars) => text3.length <= maxChars ? text3 : `${text3.slice(0, maxChars)}
 [cut here: ${String(text3.length - maxChars)} more characters in issue tracker]`;
 var renderComments = (comments) => {
@@ -81775,7 +83663,7 @@ ${asData(cutComment(comment.body.trim(), MAX_COMMENT_CHARS))}
   ].join("\n");
 };
 var renderParent = (parent) => parent === null ? "This ticket has no parent specification." : `<parent-specification>
-${asData(parent.displayId)} ${asData(oneLine(parent.title))}
+${asData(parent.displayId)} ${asData(oneLine2(parent.title))}
 
 ${asData(parent.body.trim())}
 </parent-specification>`;
@@ -81808,7 +83696,7 @@ var buildImplementPrompt = ({
   if (template.replace(TITLE_BLOCK, "").includes("{{TITLE}}") || !template.includes(TITLE_BLOCK)) {
     throw new Error(`Implement prompt template must use {{TITLE}} once, as ${TITLE_BLOCK}.`);
   }
-  const title = oneLine(ticket.title);
+  const title = oneLine2(ticket.title);
   if (title === "") {
     return { ok: false, reason: `${ticket.displayId} has no title` };
   }
@@ -81871,161 +83759,6 @@ var buildImplementPrompt = ({
     };
   }
   return { ok: true, prompt };
-};
-
-// src/core/issue-branch.ts
-var factoryBranch = (issue, prefix = DEFAULT_BRANCH_PREFIX) => `${prefix}${String(issue)}`;
-var TRAILER = { issue: "Factory-Issue", branch: "Factory-Base-Branch", sha: "Factory-Base-Commit" };
-var subjectFor = (issue) => `Start factory work on #${String(issue)}`;
-var baseRecordMessage = (record) => [
-  subjectFor(record.issue),
-  "",
-  "The factory branched from the base below. It stops, and overwrites",
-  "nothing, if a later run would choose a different base.",
-  "",
-  `${TRAILER.issue}: ${String(record.issue)}`,
-  `${TRAILER.branch}: ${record.branch}`,
-  `${TRAILER.sha}: ${record.sha}`,
-  ""
-].join("\n");
-var TRAILER_LINE = /^[A-Za-z][A-Za-z0-9-]*: \S/;
-var parseBaseRecord = (message) => {
-  const lines = message.trimEnd().split("\n").map((line) => line.trimEnd());
-  const lastBlank = lines.lastIndexOf("");
-  if (lastBlank < 1) return null;
-  const trailers = lines.slice(lastBlank + 1);
-  if (!trailers.every((line) => TRAILER_LINE.test(line))) return null;
-  const field = (name) => {
-    const values = trailers.filter((line) => line.startsWith(`${name}: `)).map((line) => line.slice(name.length + 2).trim());
-    return values.length === 1 ? values[0] ?? null : null;
-  };
-  const issue = field(TRAILER.issue);
-  const branch = field(TRAILER.branch);
-  const sha = field(TRAILER.sha);
-  if (issue === null || branch === null || sha === null) return null;
-  if (!/^[1-9]\d{0,8}$/.test(issue) || !/^[0-9a-f]{40}$/.test(sha) || /\s/.test(branch)) return null;
-  if (lines[0] !== subjectFor(issue)) return null;
-  return { issue: Number(issue), branch, sha };
-};
-var sameBaseRecord = (a2, b) => a2 !== null && a2.issue === b.issue && a2.branch === b.branch && a2.sha === b.sha;
-var assessBaseRecord = ({
-  base,
-  firstParentCommits,
-  allCommitsAfterBase,
-  tipContainsSelectedBase
-}) => {
-  const [first] = firstParentCommits;
-  if (first === void 0) return { status: "missing" };
-  const record = parseBaseRecord(first.message);
-  if (record === null) return { status: "missing" };
-  if (first.parents.length > 1) {
-    return {
-      status: "forged",
-      reason: `base record commit ${shortSha(first.sha)} is a merge commit with ${first.parents.length} parents, which is forged`
-    };
-  }
-  if (first.parents.length !== 1) {
-    return {
-      status: "forged",
-      reason: `base record commit ${shortSha(first.sha)} does not have a single parent matching its recorded base`
-    };
-  }
-  const [directParent] = first.parents;
-  if (directParent === void 0 || directParent !== record.sha) {
-    return {
-      status: "forged",
-      reason: `base record commit ${shortSha(first.sha)} claims base ${shortSha(record.sha)}, but its direct parent is ${directParent === void 0 ? "missing" : shortSha(directParent)}`
-    };
-  }
-  for (const candidate of allCommitsAfterBase) {
-    if (candidate.sha === first.sha) continue;
-    const candidateRecord = parseBaseRecord(candidate.message);
-    if (candidateRecord !== null && candidate.parents.length === 1 && candidate.parents[0] === candidateRecord.sha && candidate.parents[0] === base.sha) {
-      return {
-        status: "forged",
-        reason: `branch contains a competing base record (${shortSha(candidate.sha)}) on a merged side parent, indicating a forged first-parent base record`
-      };
-    }
-  }
-  if (tipContainsSelectedBase && directParent !== base.sha) {
-    return {
-      status: "forged",
-      reason: `selected base ${shortSha(base.sha)} is only reachable via a merge commit's non-first parent while the first-parent record sits on ${shortSha(directParent)}`
-    };
-  }
-  return { status: "valid", record };
-};
-var planBranch = (facts) => {
-  const { base, baseTip, existing } = facts;
-  const branch = factoryBranch(facts.issue, facts.branchPrefix);
-  if (baseTip === null) {
-    return { kind: "refuse", reason: `the base branch ${base.branch} no longer exists on the remote` };
-  }
-  if (baseTip !== base.sha) {
-    return {
-      kind: "refuse",
-      reason: `the base branch ${base.branch} moved from ${shortSha(base.sha)} to ${shortSha(baseTip)} after it was selected; run again to pick up the new base`
-    };
-  }
-  if (existing === null) return { kind: "create", issue: facts.issue, branch, base };
-  const block2 = (code, reason) => ({ kind: "block", branch, code, reason });
-  if (existing.assessment.status === "forged") {
-    return block2(
-      "base-record-forged",
-      `${branch} has a forged or merge-tampered base record: ${existing.assessment.reason}; inspect the branch before reusing it`
-    );
-  }
-  if (existing.assessment.status === "missing") {
-    return block2(
-      "missing-base-record",
-      `${branch} already exists but its first commit after ${base.branch} is not a base record, so the factory did not start it or its history was rewritten; check the branch before any run reuses the name`
-    );
-  }
-  const { record } = existing.assessment;
-  if (record.issue !== facts.issue) {
-    return block2(
-      "wrong-issue-record",
-      `${branch} carries a base record for #${String(record.issue)}, not #${String(facts.issue)}`
-    );
-  }
-  if (record.branch !== base.branch || record.sha !== base.sha) {
-    return block2(
-      "base-drift",
-      `${branch} has the recorded base ${record.branch} at ${shortSha(record.sha)}, but the base selected now is ${base.branch} at ${shortSha(base.sha)}; restack the branch onto the new base before resuming`
-    );
-  }
-  if (!existing.containsBase) {
-    return block2(
-      "history-rewritten",
-      `${branch} does not contain its recorded base commit ${shortSha(record.sha)}; its history was rewritten`
-    );
-  }
-  return { kind: "resume", issue: facts.issue, branch, base, tip: existing.tip };
-};
-var classifyAgentBranch = (facts) => {
-  const { expectedBranch, startTip, expectedBranchTip, headBranch, headTip, keepsStartFirstParent } = facts;
-  if (expectedBranchTip === null) {
-    return {
-      kind: "branch-renamed",
-      actualBranch: headBranch,
-      preserveTip: headTip !== null && headTip !== startTip ? headTip : null
-    };
-  }
-  if (expectedBranchTip === startTip && headTip !== null && headTip !== startTip && headBranch !== expectedBranch) {
-    return {
-      kind: "branch-renamed",
-      actualBranch: headBranch,
-      preserveTip: headTip
-    };
-  }
-  if (!keepsStartFirstParent) {
-    return {
-      kind: "history-rewritten",
-      tip: expectedBranchTip,
-      preserveTip: expectedBranchTip
-    };
-  }
-  return { kind: "ok", tip: expectedBranchTip };
 };
 
 // src/core/pr-copywriter.ts
@@ -83214,12 +84947,12 @@ var validateReviewApproval = (approval, current) => {
 };
 
 // src/core/publish-report.ts
-var SHA_402 = /^[0-9a-f]{40}$/;
+var SHA_404 = /^[0-9a-f]{40}$/;
 var buildReviewCheckExternalId = (prNumber, baseSha) => {
   if (!isPositiveInteger(prNumber)) {
     throw new Error(`PR number must be a positive integer, got ${String(prNumber)}`);
   }
-  if (!SHA_402.test(baseSha)) {
+  if (!SHA_404.test(baseSha)) {
     throw new Error(`baseSha must be a 40-hex commit SHA, got "${baseSha}"`);
   }
   return `pr-${String(prNumber)}:${baseSha}`;
@@ -83558,7 +85291,7 @@ var asData2 = (text3) => text3.replace(
   /<(?=\/?(?:ticket-|comment\b|parent-|repo-instructions|factory-blocked|promise|verdict|diff|previous-findings|fix-response))/gi,
   "&lt;"
 );
-var oneLine2 = (text3) => text3.replace(/\s+/g, " ").trim();
+var oneLine3 = (text3) => text3.replace(/\s+/g, " ").trim();
 var cutText = (text3, maxChars, note2) => text3.length <= maxChars ? text3 : `${text3.slice(0, maxChars)}
 [${note2}: ${String(text3.length - maxChars)} more characters omitted]`;
 var renderComments2 = (comments) => {
@@ -83576,7 +85309,7 @@ ${asData2(cutText(comment.body.trim(), MAX_COMMENT_CHARS2, "comment truncated"))
   ].join("\n");
 };
 var renderParent2 = (parent) => parent === null ? "This ticket has no parent specification." : `<parent-specification>
-${asData2(parent.displayId)} ${asData2(oneLine2(parent.title))}
+${asData2(parent.displayId)} ${asData2(oneLine3(parent.title))}
 
 ${asData2(parent.body.trim())}
 </parent-specification>`;
@@ -83733,7 +85466,7 @@ Diff stat:
 {{OUTPUT_FORMAT}}
 `;
 var buildReviewPrompt = (input) => {
-  const title = oneLine2(input.ticket.title);
+  const title = oneLine3(input.ticket.title);
   if (title === "") {
     return { ok: false, reason: `${input.ticket.displayId} has no title` };
   }
@@ -83853,7 +85586,7 @@ var buildFixPrompt = (input) => {
   if (input.findings.length === 0) {
     return { ok: false, reason: "cannot build a fix prompt with zero outstanding findings" };
   }
-  const title = oneLine2(input.ticket.title);
+  const title = oneLine3(input.ticket.title);
   if (title === "") {
     return { ok: false, reason: `${input.ticket.displayId} has no title` };
   }
@@ -83992,9 +85725,11 @@ var runTicket = async (deps) => {
   const policy = deps.queuePolicy ?? queuePolicyFromConfig(deps.config);
   const runId = deps.runId ?? `run-${String(clock3.nowMs())}`;
   const selectTicket = deps.selectTicket ?? selectForImplementation;
+  const roleScope = deps.roleScope ?? "all";
+  const effectiveStopAfterVerify = deps.stopAfterVerify === true || roleScope === "implement";
   const effectivePublisher = deps.publisher ?? deps.gitHost?.publisher;
   const effectiveCheckReporter = deps.checkReporter ?? deps.gitHost?.checkReporter;
-  const stopsBeforePrCopy = deps.stopAfterVerify === true || deps.stopAfterReview === true;
+  const stopsBeforePrCopy = effectiveStopAfterVerify || deps.stopAfterReview === true || roleScope === "fix" || roleScope === "review" && (deps.config.prCopyMode === "llm" || deps.stopAfterPrCopy !== true);
   const activePublisher = !stopsBeforePrCopy && deps.stopAfterPrCopy !== true ? effectivePublisher : void 0;
   const runsPrCopy = activePublisher !== void 0 || !stopsBeforePrCopy && deps.stopAfterPrCopy === true;
   const approvalCheckName = deps.approvalCheckName ?? policy.approval.checkName;
@@ -84357,7 +86092,7 @@ var runTicket = async (deps) => {
   if (!initialParentCheck.ok) {
     return refuse("ticket", [initialParentCheck.reason]);
   }
-  if (deps.stopAfterVerify !== true) {
+  if (!effectiveStopAfterVerify) {
     const configDistinctError = checkDistinctReviewerInvariant(
       deps.config,
       deps.config.roles.implement,
@@ -84368,9 +86103,66 @@ var runTicket = async (deps) => {
       return refuse("preflight", [configDistinctError]);
     }
   }
+  if (roleScope === "review" || roleScope === "fix" || roleScope === "pr-writer") {
+    if (roleScope === "pr-writer" && deps.config.prCopyMode !== "llm") {
+      return refuse("eligibility", ['role scope "pr-writer" requires prCopyMode "llm"']);
+    }
+    const preFacts = await deps.workspace.inspect(issueNumber, initialSelection.base);
+    const prePlan = planBranch(preFacts);
+    if (prePlan.kind === "refuse" || prePlan.kind === "block") {
+      return refuse("base", [prePlan.reason]);
+    }
+    const preRemoteHead = prePlan.kind === "resume" ? prePlan.tip : null;
+    const preResume = evaluateCheckpointResume(preloadedCheckpoint, {
+      repositoryId: deps.repositoryId,
+      ticketId: deps.ticketId,
+      baseBranch: prePlan.base.branch,
+      baseSha: prePlan.base.sha,
+      policyDigest,
+      remoteHeadSha: preRemoteHead
+    });
+    if (preResume.status !== "resume" || preResume.checkpoint.headSha === null || preRemoteHead !== preResume.checkpoint.headSha) {
+      const detail = preResume.status === "invalidate" ? preResume.detail : `role scope "${roleScope}" requires a valid prior checkpoint matching the remote branch head`;
+      return refuse("eligibility", [detail]);
+    }
+    const cp2 = preResume.checkpoint;
+    const cpHeadSha = cp2.headSha;
+    if (cpHeadSha === null) {
+      return refuse("eligibility", [`role scope "${roleScope}" requires a checkpoint with a non-null headSha`]);
+    }
+    if (roleScope === "review") {
+      const readyForReview = (cp2.stage === "verified" || cp2.stage === "fixed") && cp2.checkStatus === "passed";
+      if (!readyForReview) {
+        return refuse("eligibility", [
+          `role scope "review" requires a verified or fixed checkpoint with passed checks (found stage "${cp2.stage}")`
+        ]);
+      }
+    } else if (roleScope === "fix") {
+      if (cp2.stage !== "reviewed" || (cp2.reviewState?.outstandingFindings.length ?? 0) === 0) {
+        return refuse("eligibility", [
+          `role scope "fix" requires a "reviewed" checkpoint with outstanding findings (found stage "${cp2.stage}")`
+        ]);
+      }
+    } else {
+      const approvedEv = cp2.reviewState?.approvedEvidence;
+      const approvalValid = cp2.stage === "reviewed" && approvedEv !== void 0 && validateReviewApproval(approvedEv, {
+        baseBranch: prePlan.base.branch,
+        baseSha: prePlan.base.sha,
+        headSha: cpHeadSha,
+        policyDigest
+      }).valid;
+      if (!approvalValid) {
+        return refuse("eligibility", [
+          'role scope "pr-writer" requires an approved "reviewed" checkpoint matching base, head, and policy'
+        ]);
+      }
+    }
+  }
+  const scopedPreflightRoles = roleScope === "all" ? void 0 : rolesForEngineerScope(roleScope, deps.config);
   const report = deps.preflight.kind === "report" ? deps.preflight.report : await runPreflight({
     mode: deps.mode,
     config: deps.config,
+    ...scopedPreflightRoles === void 0 ? {} : { roles: scopedPreflightRoles },
     hostEnv: deps.preflight.hostEnv,
     probe: deps.preflight.probe,
     ...deps.preflight.probeLimits === void 0 ? {} : { probeLimits: deps.preflight.probeLimits },
@@ -84414,17 +86206,31 @@ var runTicket = async (deps) => {
   if (!gate.ok) {
     return refuse("authorisation", gate.reasons, report);
   }
-  const implementAssignment = report.roles.find((role) => role.role === "implement")?.assignment;
-  const reviewAssignment = report.roles.find((role) => role.role === "review")?.assignment;
-  const fixAssignment = report.roles.find((role) => role.role === "fix")?.assignment;
-  const prWriterAssignment = report.roles.find((role) => role.role === "pr-writer")?.assignment ?? deps.config.roles["pr-writer"];
-  if (implementAssignment === void 0) {
+  const needsImplementRole = roleScope === "all" || roleScope === "implement";
+  const needsReviewRole = roleScope === "all" && !effectiveStopAfterVerify || roleScope === "review";
+  const needsFixRole = roleScope === "all" && !effectiveStopAfterVerify || roleScope === "fix";
+  const needsPrWriterRole = runsPrCopy && deps.config.prCopyMode === "llm" && (roleScope === "all" || roleScope === "pr-writer");
+  const reportImplement = report.roles.find((role) => role.role === "implement")?.assignment;
+  const reportReview = report.roles.find((role) => role.role === "review")?.assignment;
+  const reportFix = report.roles.find((role) => role.role === "fix")?.assignment;
+  const reportPrWriter = report.roles.find((role) => role.role === "pr-writer")?.assignment;
+  if (needsImplementRole && reportImplement === void 0) {
     return refuse("preflight", ["the preflight resolved no model assignment for implementation"], report);
   }
-  if (deps.stopAfterVerify !== true && (reviewAssignment === void 0 || fixAssignment === void 0)) {
-    return refuse("preflight", ["the preflight must resolve review and fix role assignments"], report);
+  if (needsReviewRole && reportReview === void 0) {
+    return refuse("preflight", ["the preflight must resolve a review role assignment"], report);
   }
-  if (deps.stopAfterVerify !== true && reviewAssignment !== void 0 && fixAssignment !== void 0) {
+  if (needsFixRole && reportFix === void 0) {
+    return refuse("preflight", ["the preflight must resolve a fix role assignment"], report);
+  }
+  if (needsPrWriterRole && (reportPrWriter ?? deps.config.roles["pr-writer"]) === void 0) {
+    return refuse("preflight", ["the preflight must resolve a pr-writer role assignment"], report);
+  }
+  const implementAssignment = reportImplement ?? deps.config.roles.implement;
+  const reviewAssignment = reportReview ?? deps.config.roles.review;
+  const fixAssignment = reportFix ?? deps.config.roles.fix;
+  const prWriterAssignment = reportPrWriter ?? deps.config.roles["pr-writer"];
+  if (!effectiveStopAfterVerify) {
     const distinctError = checkDistinctReviewerInvariant(
       deps.config,
       implementAssignment,
@@ -84435,22 +86241,26 @@ var runTicket = async (deps) => {
       return refuse("preflight", [distinctError], report);
     }
   }
-  const implementCredentials = resolveIsolatedRoleEnv(implementAssignment, deps.preflight.hostEnv, deps.config);
-  if (!implementCredentials.ok) {
-    return refuse("preflight", implementCredentials.reasons, report);
+  let implementCredentialsEnv = {};
+  if (needsImplementRole) {
+    const implCreds = resolveIsolatedRoleEnv(implementAssignment, deps.preflight.hostEnv, deps.config);
+    if (!implCreds.ok) return refuse("preflight", implCreds.reasons, report);
+    implementCredentialsEnv = implCreds.env;
   }
   let reviewCredentials = {};
   let fixCredentials = {};
   let prWriterCredentials = {};
-  if (deps.stopAfterVerify !== true && reviewAssignment !== void 0 && fixAssignment !== void 0) {
+  if (needsReviewRole) {
     const revCreds = resolveIsolatedRoleEnv(reviewAssignment, deps.preflight.hostEnv, deps.config);
     if (!revCreds.ok) return refuse("preflight", revCreds.reasons, report);
+    reviewCredentials = revCreds.env;
+  }
+  if (needsFixRole) {
     const fCreds = resolveIsolatedRoleEnv(fixAssignment, deps.preflight.hostEnv, deps.config);
     if (!fCreds.ok) return refuse("preflight", fCreds.reasons, report);
-    reviewCredentials = revCreds.env;
     fixCredentials = fCreds.env;
   }
-  if (runsPrCopy && deps.config.prCopyMode === "llm" && prWriterAssignment !== void 0) {
+  if (needsPrWriterRole && prWriterAssignment !== void 0) {
     const prCreds = resolveIsolatedRoleEnv(prWriterAssignment, deps.preflight.hostEnv, deps.config);
     if (!prCreds.ok) return refuse("preflight", prCreds.reasons, report);
     prWriterCredentials = prCreds.env;
@@ -84625,7 +86435,7 @@ var runTicket = async (deps) => {
       runId,
       timestamp: clock3.nowIso()
     });
-    if (deps.stopAfterVerify !== true && !runsPrCopy && resumeDecision.checkpoint.stage === "reviewed" && resumeDecision.skipVerify && resumeDecision.checkpoint.headSha !== null && resumeDecision.checkpoint.reviewState?.approvedEvidence !== void 0) {
+    if (!effectiveStopAfterVerify && !runsPrCopy && resumeDecision.checkpoint.stage === "reviewed" && resumeDecision.skipVerify && resumeDecision.checkpoint.headSha !== null && resumeDecision.checkpoint.reviewState?.approvedEvidence !== void 0) {
       const approval = resumeDecision.checkpoint.reviewState.approvedEvidence;
       const approvalCheck = validateReviewApproval(approval, {
         baseBranch: plan.base.branch,
@@ -84685,7 +86495,7 @@ var runTicket = async (deps) => {
         };
       }
     }
-    if (deps.stopAfterVerify === true && resumeDecision.skipVerify && resumeDecision.skipImplement && resumeDecision.checkpoint.headSha !== null) {
+    if (effectiveStopAfterVerify && resumeDecision.skipVerify && resumeDecision.skipImplement && resumeDecision.checkpoint.headSha !== null) {
       const updated = await saveCheckpoint("verified", {
         base: plan.base,
         headSha: resumeDecision.checkpoint.headSha,
@@ -84779,7 +86589,7 @@ var runTicket = async (deps) => {
           const run6 = await session2.runAgent({
             prompt: builtPrompt.prompt,
             assignment: implementAssignment,
-            env: implementCredentials.env,
+            env: implementCredentialsEnv,
             limits: deps.agentLimits ?? implementAssignment.limits,
             mode: "implement"
           });
@@ -84790,7 +86600,7 @@ var runTicket = async (deps) => {
         const run6 = await session2.runAgent({
           prompt: builtPrompt.prompt,
           assignment: implementAssignment,
-          env: implementCredentials.env,
+          env: implementCredentialsEnv,
           limits: deps.agentLimits ?? implementAssignment.limits,
           mode: "implement"
         });
@@ -84866,7 +86676,7 @@ var runTicket = async (deps) => {
         timestamp: clock3.nowIso()
       });
     }
-    if (deps.stopAfterVerify === true) {
+    if (effectiveStopAfterVerify) {
       return {
         outcome: "ready-for-review",
         ticketId: deps.ticketId,
@@ -84878,13 +86688,12 @@ var runTicket = async (deps) => {
         resumed,
         resumedFromCheckpoint,
         newCommits: totalNewCommits,
+        check: lastCheck,
         checkpoint: verifiedCheckpoint,
         next: "independent-review"
       };
     }
-    if (reviewAssignment === void 0 || fixAssignment === void 0) {
-      throw new Error("missing review or fix assignment after preflight");
-    }
+    const activeSession = session2;
     const maxFixCycles = deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles;
     const maxReviewParseRetries = deps.config.maxReviewParseRetries;
     const reviewStructuredMode = deps.config.registry.harnesses[reviewAssignment.harness].structuredOutput;
@@ -84905,16 +86714,16 @@ var runTicket = async (deps) => {
       ...lastFixResponse === void 0 ? {} : { lastFixResponse },
       ...approvedEvidence === void 0 ? {} : { approvedEvidence }
     });
-    const buildBlockedReviewRecord = () => ({
-      status: "blocked",
+    const buildReviewRecord2 = (status3, remaining = outstandingFindings) => ({
+      status: status3,
       fixCyclesRun,
       maxFixCycles,
       maxReviewParseRetries,
       rounds,
-      remainingFindings: outstandingFindings
+      remainingFindings: remaining
     });
     const parkReviewBlock = async (reasons, published = "up-to-date", recoveryRef) => {
-      const reviewRecord = buildBlockedReviewRecord();
+      const reviewRecord = buildReviewRecord2("blocked");
       const blockedCheckpoint = await saveCheckpoint("blocked", {
         base: plan.base,
         headSha: currentHead,
@@ -84949,6 +86758,358 @@ var runTicket = async (deps) => {
       }
       return null;
     };
+    const runPrCopyAndPublish = async (approvedInput) => {
+      const { round, diff: diff8, reviewRecord, approval } = approvedInput;
+      const allSecrets = collectRedactableValues({
+        hostEnv: deps.preflight.hostEnv,
+        sandboxEnv: {
+          ...implementCredentialsEnv,
+          ...reviewCredentials,
+          ...fixCredentials,
+          ...prWriterCredentials
+        },
+        extraSecrets: secrets
+      });
+      const prContext = {
+        ticket: {
+          id: selected.ticket.id,
+          displayId: selected.ticket.displayId,
+          title: selected.ticket.title,
+          body: selected.ticket.body,
+          ...selected.ticket.url === void 0 ? {} : { url: selected.ticket.url },
+          parent: loadedParent.parent === null ? null : { displayId: loadedParent.parent.displayId, title: loadedParent.parent.title }
+        },
+        branch,
+        base: plan.base,
+        headSha: currentHead,
+        newCommits: totalNewCommits,
+        diff: diff8,
+        checkCommand: deps.prompt.checkCommand,
+        check: lastCheck,
+        review: reviewRecord,
+        approval,
+        secrets: allSecrets,
+        ...deps.runUrl === void 0 ? {} : { runUrl: deps.runUrl }
+      };
+      let prCopy;
+      if (deps.config.prCopyMode === "llm" && prWriterAssignment !== void 0) {
+        const prStructuredMode = deps.config.registry.harnesses[prWriterAssignment.harness].structuredOutput;
+        const prOutputSchema = prStructuredMode === "native-json-schema" ? PR_COPY_JSON_SCHEMA : void 0;
+        const prWriterRules = getPrWriterRules(deps.prompt.skills);
+        const prPrompt = buildPrWriterPrompt({
+          ...prContext,
+          structuredOutputMode: prStructuredMode,
+          ...prWriterRules === void 0 ? {} : { prWriterRules }
+        });
+        const prOutcome = await activeSession.runReview({
+          prompt: prPrompt,
+          assignment: prWriterAssignment,
+          env: prWriterCredentials,
+          limits: deps.prWriterLimits ?? prWriterAssignment.limits,
+          mode: "pr-writer",
+          ...prOutputSchema === void 0 ? {} : { outputSchema: prOutputSchema },
+          structuredOutputMode: prStructuredMode
+        });
+        if (prOutcome.mutated) {
+          return await parkReviewBlock([
+            {
+              code: "pr-copy-failed",
+              detail: prOutcome.mutationDetail ?? `pr-writer attempted to mutate read-only checkout (${prOutcome.mutatedFiles.join(", ")})`
+            }
+          ]);
+        }
+        let llmFailure = null;
+        let parsedLlm = null;
+        if (prOutcome.run.sandboxFailed === true) {
+          llmFailure = prOutcome.run.error ?? "pr-writer sandbox failed";
+        } else if (prOutcome.run.timedOut) {
+          llmFailure = "pr-writer timed out";
+        } else {
+          const prFinal = finalResult(prWriterAssignment.harness, prOutcome.run.lines);
+          if (prFinal === void 0) {
+            llmFailure = prOutcome.run.error ?? `no ${prWriterAssignment.harness} output from pr-writer`;
+          } else if (prFinal.kind === "error") {
+            llmFailure = prFinal.text;
+          } else {
+            const parsed = parsePrWriterOutput({
+              structuredOutput: prFinal.structuredOutput,
+              text: prFinal.text
+            });
+            if (!parsed.ok) {
+              llmFailure = parsed.reason;
+            } else {
+              const shapeCheck = validateMakeAPrBody(parsed.body);
+              if (shapeCheck.ok) {
+                parsedLlm = { title: parsed.title, body: parsed.body };
+              } else {
+                llmFailure = `invalid make-a-pr format: ${shapeCheck.reason}`;
+              }
+            }
+          }
+        }
+        if (parsedLlm !== null) {
+          prCopy = finalizeLlmPrCopy(parsedLlm, prContext);
+        } else if (deps.prWriterFallback === "fail-closed") {
+          return await parkReviewBlock([
+            { code: "pr-copy-failed", detail: `LLM pr-writer failed: ${llmFailure ?? "unknown error"}` }
+          ]);
+        } else {
+          const failureReason = llmFailure ?? "unknown error";
+          const fallback = generateDeterministicPrCopy(prContext, { fallbackReason: failureReason });
+          prCopy = {
+            ...fallback,
+            warnings: [
+              `LLM pr-writer failed (${failureReason}); fell back to deterministic PR copy.`,
+              ...fallback.warnings
+            ]
+          };
+        }
+      } else {
+        prCopy = generateDeterministicPrCopy(prContext);
+      }
+      const prCopyState = {
+        title: prCopy.title,
+        body: prCopy.body,
+        mode: prCopy.mode,
+        reviewRecordIncluded: prCopy.reviewRecordIncluded,
+        bodyDigest: prCopy.bodyDigest,
+        ...prCopy.warnings.length > 0 ? { warnings: prCopy.warnings } : {},
+        ...prCopy.neutralisedClosingKeywords.length > 0 ? { neutralisedClosingKeywords: prCopy.neutralisedClosingKeywords } : {}
+      };
+      const prCopiedCheckpoint = await saveCheckpoint("pr-copied", {
+        base: plan.base,
+        headSha: currentHead,
+        round,
+        checkStatus: "passed",
+        newCommits: totalNewCommits,
+        reviewState: currentReviewState(approval),
+        prCopyState
+      });
+      if (activePublisher === void 0) {
+        return {
+          outcome: "approved",
+          ticketId: deps.ticketId,
+          displayId,
+          issue: issueNumber,
+          branch,
+          base: plan.base,
+          head: currentHead,
+          resumed,
+          resumedFromCheckpoint,
+          newCommits: totalNewCommits,
+          fixCyclesRun,
+          check: lastCheck,
+          review: reviewRecord,
+          approval,
+          prCopy,
+          checkpoint: prCopiedCheckpoint,
+          next: "publish"
+        };
+      }
+      const prePublishDrift = await checkForBaseDrift("before PR publication");
+      if (prePublishDrift !== null) {
+        return await parkReviewBlock([prePublishDrift]);
+      }
+      const pubResult = await publishApprovedPullRequest({
+        publisher: activePublisher,
+        repositoryId: deps.repositoryId,
+        ticketId: deps.ticketId,
+        branch,
+        base: plan.base,
+        headSha: currentHead,
+        policyDigest,
+        approval,
+        prCopy,
+        ancestryVerified: true,
+        secrets: allSecrets
+      });
+      if (!pubResult.ok) {
+        const blockCode = pubResult.code === "base-drift" ? "base-drift" : "publish-failed";
+        return await parkReviewBlock([{ code: blockCode, detail: pubResult.detail }]);
+      }
+      const pubState = {
+        prNumber: pubResult.pull.number,
+        prUrl: pubResult.pull.url,
+        baseBranch: pubResult.pull.baseRef,
+        baseSha: pubResult.pull.baseSha,
+        headSha: pubResult.pull.headSha,
+        title: prCopy.title,
+        bodyDigest: prCopy.bodyDigest,
+        action: pubResult.action,
+        checkReported: false
+      };
+      let finalCheckpoint = await saveCheckpoint("published", {
+        base: plan.base,
+        headSha: currentHead,
+        round,
+        checkStatus: "passed",
+        newCommits: totalNewCommits,
+        reviewState: currentReviewState(approval),
+        prCopyState,
+        publicationState: pubState
+      });
+      await safeNotify(notifier, {
+        type: "pr-published",
+        repositoryId: deps.repositoryId,
+        ticketId: deps.ticketId,
+        displayId,
+        branch,
+        baseBranch: plan.base.branch,
+        baseSha: plan.base.sha,
+        headSha: currentHead,
+        prNumber: pubResult.pull.number,
+        prUrl: pubResult.pull.url,
+        action: pubResult.action,
+        runId,
+        ...deps.runUrl === void 0 ? {} : { runUrl: deps.runUrl },
+        timestamp: clock3.nowIso()
+      });
+      let checkReport;
+      let stageUpdated = false;
+      let stageUpdateError;
+      if (effectiveCheckReporter === void 0) {
+        checkReport = skippedCheckReport;
+        if (deps.withoutIndependentCheck === true) {
+          const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
+          stageUpdated = stageErr === null;
+          if (stageErr !== null) stageUpdateError = stageErr;
+        }
+      } else {
+        const reportRes = await reportIndependentReviewCheck({
+          reporter: effectiveCheckReporter,
+          repositoryId: deps.repositoryId,
+          prNumber: pubResult.pull.number,
+          approval,
+          policyDigest,
+          checkName: approvalCheckName,
+          secrets: allSecrets,
+          ...deps.runUrl === void 0 ? {} : { runUrl: deps.runUrl }
+        });
+        if (reportRes.ok) {
+          checkReport = {
+            status: "reported",
+            checkRun: reportRes.checkRun,
+            externalId: reportRes.externalId,
+            checkName: reportRes.checkName
+          };
+          const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
+          stageUpdated = stageErr === null;
+          if (stageErr !== null) stageUpdateError = stageErr;
+          finalCheckpoint = await saveCheckpoint("reported", {
+            base: plan.base,
+            headSha: currentHead,
+            round,
+            checkStatus: "passed",
+            newCommits: totalNewCommits,
+            reviewState: currentReviewState(approval),
+            prCopyState,
+            publicationState: {
+              ...pubState,
+              checkReported: true,
+              checkName: reportRes.checkName,
+              checkRunId: reportRes.checkRun.id,
+              checkExternalId: reportRes.externalId
+            }
+          });
+          await safeNotify(notifier, {
+            type: "check-reported",
+            repositoryId: deps.repositoryId,
+            ticketId: deps.ticketId,
+            prNumber: pubResult.pull.number,
+            checkName: reportRes.checkName,
+            externalId: reportRes.externalId,
+            headSha: currentHead,
+            checkRunId: reportRes.checkRun.id,
+            runId,
+            timestamp: clock3.nowIso()
+          });
+        } else {
+          checkReport = { status: "failed", code: reportRes.code, detail: reportRes.detail };
+          finalCheckpoint = await saveCheckpoint("published", {
+            base: plan.base,
+            headSha: currentHead,
+            round,
+            checkStatus: "passed",
+            newCommits: totalNewCommits,
+            reviewState: currentReviewState(approval),
+            prCopyState,
+            publicationState: {
+              ...pubState,
+              checkReported: false,
+              checkReportError: reportRes.detail
+            }
+          });
+          await safeNotify(notifier, {
+            type: "check-report-failed",
+            repositoryId: deps.repositoryId,
+            ticketId: deps.ticketId,
+            prNumber: pubResult.pull.number,
+            checkName: approvalCheckName,
+            headSha: currentHead,
+            code: reportRes.code,
+            detail: reportRes.detail,
+            runId,
+            timestamp: clock3.nowIso()
+          });
+        }
+      }
+      return {
+        outcome: "published",
+        ticketId: deps.ticketId,
+        displayId,
+        issue: issueNumber,
+        branch,
+        base: plan.base,
+        head: currentHead,
+        resumed,
+        resumedFromCheckpoint,
+        newCommits: totalNewCommits,
+        fixCyclesRun,
+        check: lastCheck,
+        review: reviewRecord,
+        approval,
+        prCopy,
+        pull: pubResult.pull,
+        publishAction: pubResult.action,
+        autoMerge: false,
+        checkReport,
+        stageUpdated,
+        ...stageUpdateError === void 0 ? {} : { stageUpdateError },
+        checkpoint: finalCheckpoint,
+        next: checkReport.status === "reported" || checkReport.status === "skipped" && deps.withoutIndependentCheck === true ? "human-review" : "retry-report"
+      };
+    };
+    if (resumingIntoReviewOrFix && runsPrCopy && resumeDecision.checkpoint.stage === "reviewed" && restoredReviewState?.approvedEvidence !== void 0) {
+      const preApproved = restoredReviewState.approvedEvidence;
+      const approvalCheck = validateReviewApproval(preApproved, {
+        baseBranch: plan.base.branch,
+        baseSha: plan.base.sha,
+        headSha: currentHead,
+        policyDigest
+      });
+      if (approvalCheck.valid) {
+        const prePrDrift = await checkForBaseDrift("before PR copy");
+        if (prePrDrift !== null) {
+          return await parkReviewBlock([prePrDrift]);
+        }
+        const diff8 = await session2.diffAgainstBase();
+        const reviewRecord = buildReviewRecord2("approved", []);
+        return await runPrCopyAndPublish({
+          round: restoredReviewState.reviewRound,
+          diff: diff8,
+          reviewRecord,
+          approval: preApproved
+        });
+      }
+      if (roleScope === "pr-writer") {
+        return await parkReviewBlock([
+          {
+            code: approvalCheck.reasonCode === "base-drift" ? "base-drift" : "review-error",
+            detail: approvalCheck.detail
+          }
+        ]);
+      }
+    }
     const maxLoopIterations = maxFixCycles + 2;
     for (let iteration = 0; iteration < maxLoopIterations; iteration += 1) {
       if (!pendingFixFromCheckpoint) {
@@ -85124,14 +87285,7 @@ var runTicket = async (deps) => {
               }
             ]);
           }
-          const reviewRecord = {
-            status: "approved",
-            fixCyclesRun,
-            maxFixCycles,
-            maxReviewParseRetries,
-            rounds,
-            remainingFindings: []
-          };
+          const reviewRecord = buildReviewRecord2("approved", []);
           const approvedCheckpoint = await saveCheckpoint("reviewed", {
             base: plan.base,
             headSha: currentHead,
@@ -85174,134 +87328,21 @@ var runTicket = async (deps) => {
               next: "pr-copy"
             };
           }
-          const allSecrets = collectRedactableValues({
-            hostEnv: deps.preflight.hostEnv,
-            sandboxEnv: {
-              ...implementCredentials.env,
-              ...reviewCredentials,
-              ...fixCredentials,
-              ...prWriterCredentials
-            },
-            extraSecrets: secrets
-          });
-          const prContext = {
-            ticket: {
-              id: selected.ticket.id,
-              displayId: selected.ticket.displayId,
-              title: selected.ticket.title,
-              body: selected.ticket.body,
-              ...selected.ticket.url === void 0 ? {} : { url: selected.ticket.url },
-              parent: loadedParent.parent === null ? null : { displayId: loadedParent.parent.displayId, title: loadedParent.parent.title }
-            },
-            branch,
-            base: plan.base,
-            headSha: currentHead,
-            newCommits: totalNewCommits,
-            diff: diff8,
-            checkCommand: deps.prompt.checkCommand,
-            check: lastCheck,
-            review: reviewRecord,
-            approval,
-            secrets: allSecrets,
-            ...deps.runUrl === void 0 ? {} : { runUrl: deps.runUrl }
-          };
-          let prCopy;
-          if (deps.config.prCopyMode === "llm" && prWriterAssignment !== void 0) {
-            const prStructuredMode = deps.config.registry.harnesses[prWriterAssignment.harness].structuredOutput;
-            const prOutputSchema = prStructuredMode === "native-json-schema" ? PR_COPY_JSON_SCHEMA : void 0;
-            const prWriterRules = getPrWriterRules(deps.prompt.skills);
-            const prPrompt = buildPrWriterPrompt({
-              ...prContext,
-              structuredOutputMode: prStructuredMode,
-              ...prWriterRules === void 0 ? {} : { prWriterRules }
-            });
-            const prOutcome = await session2.runReview({
-              prompt: prPrompt,
-              assignment: prWriterAssignment,
-              env: prWriterCredentials,
-              limits: deps.prWriterLimits ?? prWriterAssignment.limits,
-              mode: "pr-writer",
-              ...prOutputSchema === void 0 ? {} : { outputSchema: prOutputSchema },
-              structuredOutputMode: prStructuredMode
-            });
-            if (prOutcome.mutated) {
-              return await parkReviewBlock([
-                {
-                  code: "pr-copy-failed",
-                  detail: prOutcome.mutationDetail ?? `pr-writer attempted to mutate read-only checkout (${prOutcome.mutatedFiles.join(", ")})`
-                }
-              ]);
-            }
-            let llmFailure = null;
-            let parsedLlm = null;
-            if (prOutcome.run.sandboxFailed === true) {
-              llmFailure = prOutcome.run.error ?? "pr-writer sandbox failed";
-            } else if (prOutcome.run.timedOut) {
-              llmFailure = "pr-writer timed out";
-            } else {
-              const prFinal = finalResult(prWriterAssignment.harness, prOutcome.run.lines);
-              if (prFinal === void 0) {
-                llmFailure = prOutcome.run.error ?? `no ${prWriterAssignment.harness} output from pr-writer`;
-              } else if (prFinal.kind === "error") {
-                llmFailure = prFinal.text;
-              } else {
-                const parsed = parsePrWriterOutput({
-                  structuredOutput: prFinal.structuredOutput,
-                  text: prFinal.text
-                });
-                if (!parsed.ok) {
-                  llmFailure = parsed.reason;
-                } else {
-                  const shapeCheck = validateMakeAPrBody(parsed.body);
-                  if (shapeCheck.ok) {
-                    parsedLlm = { title: parsed.title, body: parsed.body };
-                  } else {
-                    llmFailure = `invalid make-a-pr format: ${shapeCheck.reason}`;
-                  }
-                }
-              }
-            }
-            if (parsedLlm !== null) {
-              prCopy = finalizeLlmPrCopy(parsedLlm, prContext);
-            } else if (deps.prWriterFallback === "fail-closed") {
-              return await parkReviewBlock([
-                { code: "pr-copy-failed", detail: `LLM pr-writer failed: ${llmFailure ?? "unknown error"}` }
-              ]);
-            } else {
-              const failureReason = llmFailure ?? "unknown error";
-              const fallback = generateDeterministicPrCopy(prContext, { fallbackReason: failureReason });
-              prCopy = {
-                ...fallback,
-                warnings: [
-                  `LLM pr-writer failed (${failureReason}); fell back to deterministic PR copy.`,
-                  ...fallback.warnings
-                ]
-              };
-            }
-          } else {
-            prCopy = generateDeterministicPrCopy(prContext);
-          }
-          const prCopyState = {
-            title: prCopy.title,
-            body: prCopy.body,
-            mode: prCopy.mode,
-            reviewRecordIncluded: prCopy.reviewRecordIncluded,
-            bodyDigest: prCopy.bodyDigest,
-            ...prCopy.warnings.length > 0 ? { warnings: prCopy.warnings } : {},
-            ...prCopy.neutralisedClosingKeywords.length > 0 ? { neutralisedClosingKeywords: prCopy.neutralisedClosingKeywords } : {}
-          };
-          const prCopiedCheckpoint = await saveCheckpoint("pr-copied", {
-            base: plan.base,
-            headSha: currentHead,
-            round,
-            checkStatus: "passed",
-            newCommits: totalNewCommits,
-            reviewState: currentReviewState(approval),
-            prCopyState
-          });
-          if (activePublisher === void 0) {
+          return await runPrCopyAndPublish({ round, diff: diff8, reviewRecord, approval });
+        }
+        const reviewedCheckpoint = await saveCheckpoint("reviewed", {
+          base: plan.base,
+          headSha: currentHead,
+          round,
+          checkStatus: lastCheck.status,
+          newCommits: totalNewCommits,
+          reviewState: currentReviewState()
+        });
+        if (roleScope === "review") {
+          if (fixCyclesRun === 0 && fixCyclesRun < maxFixCycles && outstandingFindings.length > 0) {
+            const needsFixReview = buildReviewRecord2("changes-requested");
             return {
-              outcome: "approved",
+              outcome: "needs-fix",
               ticketId: deps.ticketId,
               displayId,
               issue: issueNumber,
@@ -85313,194 +87354,29 @@ var runTicket = async (deps) => {
               newCommits: totalNewCommits,
               fixCyclesRun,
               check: lastCheck,
-              review: reviewRecord,
-              approval,
-              prCopy,
-              checkpoint: prCopiedCheckpoint,
-              next: "publish"
+              review: needsFixReview,
+              remainingFindings: outstandingFindings,
+              checkpoint: reviewedCheckpoint,
+              next: "fix"
             };
           }
-          const prePublishDrift = await checkForBaseDrift("before PR publication");
-          if (prePublishDrift !== null) {
-            return await parkReviewBlock([prePublishDrift]);
+          if (outstandingFindings.length === 0) {
+            const issuesSummary = (rounds.at(-1)?.accountingIssues ?? []).map((i2) => `${i2.code} (${i2.findingId}): ${i2.detail}`).join("; ");
+            return await parkReviewBlock([
+              {
+                code: "review-error",
+                detail: issuesSummary !== "" ? `independent review blocked approval due to finding-accounting violation(s) with no actionable findings to fix: ${issuesSummary}` : "independent reviewer requested changes without reporting any actionable findings"
+              }
+            ]);
           }
-          const pubResult = await publishApprovedPullRequest({
-            publisher: activePublisher,
-            repositoryId: deps.repositoryId,
-            ticketId: deps.ticketId,
-            branch,
-            base: plan.base,
-            headSha: currentHead,
-            policyDigest,
-            approval,
-            prCopy,
-            ancestryVerified: true,
-            secrets: allSecrets
-          });
-          if (!pubResult.ok) {
-            const blockCode = pubResult.code === "base-drift" ? "base-drift" : "publish-failed";
-            return await parkReviewBlock([{ code: blockCode, detail: pubResult.detail }]);
-          }
-          const pubState = {
-            prNumber: pubResult.pull.number,
-            prUrl: pubResult.pull.url,
-            baseBranch: pubResult.pull.baseRef,
-            baseSha: pubResult.pull.baseSha,
-            headSha: pubResult.pull.headSha,
-            title: prCopy.title,
-            bodyDigest: prCopy.bodyDigest,
-            action: pubResult.action,
-            checkReported: false
-          };
-          let finalCheckpoint = await saveCheckpoint("published", {
-            base: plan.base,
-            headSha: currentHead,
-            round,
-            checkStatus: "passed",
-            newCommits: totalNewCommits,
-            reviewState: currentReviewState(approval),
-            prCopyState,
-            publicationState: pubState
-          });
-          await safeNotify(notifier, {
-            type: "pr-published",
-            repositoryId: deps.repositoryId,
-            ticketId: deps.ticketId,
-            displayId,
-            branch,
-            baseBranch: plan.base.branch,
-            baseSha: plan.base.sha,
-            headSha: currentHead,
-            prNumber: pubResult.pull.number,
-            prUrl: pubResult.pull.url,
-            action: pubResult.action,
-            runId,
-            ...deps.runUrl === void 0 ? {} : { runUrl: deps.runUrl },
-            timestamp: clock3.nowIso()
-          });
-          let checkReport;
-          let stageUpdated = false;
-          let stageUpdateError;
-          if (effectiveCheckReporter === void 0) {
-            checkReport = skippedCheckReport;
-            if (deps.withoutIndependentCheck === true) {
-              const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
-              stageUpdated = stageErr === null;
-              if (stageErr !== null) stageUpdateError = stageErr;
+          const remainingIds = outstandingFindings.map((f) => f.id).join(", ");
+          return await parkReviewBlock([
+            {
+              code: deps.fixBudget?.exhaustedCode ?? "review-exhausted",
+              detail: `review did not approve after ${String(fixCyclesRun)} fix cycle(s); remaining findings: ${remainingIds}`
             }
-          } else {
-            const reportRes = await reportIndependentReviewCheck({
-              reporter: effectiveCheckReporter,
-              repositoryId: deps.repositoryId,
-              prNumber: pubResult.pull.number,
-              approval,
-              policyDigest,
-              checkName: approvalCheckName,
-              secrets: allSecrets,
-              ...deps.runUrl === void 0 ? {} : { runUrl: deps.runUrl }
-            });
-            if (reportRes.ok) {
-              checkReport = {
-                status: "reported",
-                checkRun: reportRes.checkRun,
-                externalId: reportRes.externalId,
-                checkName: reportRes.checkName
-              };
-              const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
-              stageUpdated = stageErr === null;
-              if (stageErr !== null) stageUpdateError = stageErr;
-              finalCheckpoint = await saveCheckpoint("reported", {
-                base: plan.base,
-                headSha: currentHead,
-                round,
-                checkStatus: "passed",
-                newCommits: totalNewCommits,
-                reviewState: currentReviewState(approval),
-                prCopyState,
-                publicationState: {
-                  ...pubState,
-                  checkReported: true,
-                  checkName: reportRes.checkName,
-                  checkRunId: reportRes.checkRun.id,
-                  checkExternalId: reportRes.externalId
-                }
-              });
-              await safeNotify(notifier, {
-                type: "check-reported",
-                repositoryId: deps.repositoryId,
-                ticketId: deps.ticketId,
-                prNumber: pubResult.pull.number,
-                checkName: reportRes.checkName,
-                externalId: reportRes.externalId,
-                headSha: currentHead,
-                checkRunId: reportRes.checkRun.id,
-                runId,
-                timestamp: clock3.nowIso()
-              });
-            } else {
-              checkReport = { status: "failed", code: reportRes.code, detail: reportRes.detail };
-              finalCheckpoint = await saveCheckpoint("published", {
-                base: plan.base,
-                headSha: currentHead,
-                round,
-                checkStatus: "passed",
-                newCommits: totalNewCommits,
-                reviewState: currentReviewState(approval),
-                prCopyState,
-                publicationState: {
-                  ...pubState,
-                  checkReported: false,
-                  checkReportError: reportRes.detail
-                }
-              });
-              await safeNotify(notifier, {
-                type: "check-report-failed",
-                repositoryId: deps.repositoryId,
-                ticketId: deps.ticketId,
-                prNumber: pubResult.pull.number,
-                checkName: approvalCheckName,
-                headSha: currentHead,
-                code: reportRes.code,
-                detail: reportRes.detail,
-                runId,
-                timestamp: clock3.nowIso()
-              });
-            }
-          }
-          return {
-            outcome: "published",
-            ticketId: deps.ticketId,
-            displayId,
-            issue: issueNumber,
-            branch,
-            base: plan.base,
-            head: currentHead,
-            resumed,
-            resumedFromCheckpoint,
-            newCommits: totalNewCommits,
-            fixCyclesRun,
-            check: lastCheck,
-            review: reviewRecord,
-            approval,
-            prCopy,
-            pull: pubResult.pull,
-            publishAction: pubResult.action,
-            autoMerge: false,
-            checkReport,
-            stageUpdated,
-            ...stageUpdateError === void 0 ? {} : { stageUpdateError },
-            checkpoint: finalCheckpoint,
-            next: checkReport.status === "reported" || checkReport.status === "skipped" && deps.withoutIndependentCheck === true ? "human-review" : "retry-report"
-          };
+          ]);
         }
-        await saveCheckpoint("reviewed", {
-          base: plan.base,
-          headSha: currentHead,
-          round,
-          checkStatus: lastCheck.status,
-          newCommits: totalNewCommits,
-          reviewState: currentReviewState()
-        });
       }
       pendingFixFromCheckpoint = false;
       if (fixCyclesRun >= maxFixCycles) {
@@ -85613,7 +87489,7 @@ var runTicket = async (deps) => {
         );
         return await parkReviewBlock(fixReasons, fixPublished.status, recoveryRef);
       }
-      await saveCheckpoint("fixed", {
+      const fixedCheckpoint = await saveCheckpoint("fixed", {
         base: plan.base,
         headSha: currentHead,
         round: cycle,
@@ -85621,6 +87497,25 @@ var runTicket = async (deps) => {
         newCommits: totalNewCommits,
         reviewState: currentReviewState()
       });
+      if (roleScope === "fix") {
+        const fixReviewRecord = buildReviewRecord2("changes-requested");
+        return {
+          outcome: "ready-for-review",
+          ticketId: deps.ticketId,
+          displayId,
+          issue: issueNumber,
+          branch,
+          base: plan.base,
+          head: currentHead,
+          resumed,
+          resumedFromCheckpoint,
+          newCommits: totalNewCommits,
+          check: fixCheck,
+          review: fixReviewRecord,
+          checkpoint: fixedCheckpoint,
+          next: "independent-review"
+        };
+      }
     }
     return await parkReviewBlock([
       {
@@ -86002,6 +87897,15 @@ var describeResult = (result2, secrets, labels = DEFAULT_LABELS) => {
       `- ${result2.resumed ? "Resumed an existing branch" : "Created the branch"}${result2.resumedFromCheckpoint ? " (resumed from checkpoint)" : ""}; ${String(result2.newCommits)} new commit(s).`,
       `- Reviewer: \`${result2.approval.reviewerHarness}\` / \`${result2.approval.reviewerModelId}\` (round ${String(result2.approval.approvedRound)}).`,
       "- Next: PR copy & publication."
+    ];
+  }
+  if (result2.outcome === "needs-fix") {
+    return [
+      `**Needs fix.** \`${result2.branch}\` at \`${shortSha(result2.head)}\` has ${String(result2.remainingFindings.length)} review finding(s) to address.`,
+      "",
+      `- Base: \`${result2.base.branch}\` at \`${shortSha(result2.base.sha)}\`.`,
+      `- Remaining findings: ${result2.remainingFindings.map((f) => `\`${f.id}\``).join(", ") || "none"}.`,
+      "- Next: bounded fix cycle."
     ];
   }
   if (result2.outcome === "ready-for-review") {
@@ -86843,18 +88747,18 @@ var createSimulatedTracker = (options) => {
 };
 
 // src/adapters/checkpoint-store.ts
-import { randomBytes as randomBytes3 } from "node:crypto";
-import { existsSync as existsSync5, mkdirSync as mkdirSync2, readFileSync as readFileSync4, renameSync, rmSync as rmSync2, writeFileSync } from "node:fs";
-import { join as join12 } from "node:path";
+import { randomBytes as randomBytes6 } from "node:crypto";
+import { existsSync as existsSync7, mkdirSync as mkdirSync4, readFileSync as readFileSync4, renameSync as renameSync2, rmSync as rmSync5, writeFileSync } from "node:fs";
+import { join as join14 } from "node:path";
 var sanitizeSegment = (value2) => value2.replace(/[^A-Za-z0-9._-]/g, "_").replace(/\.{2,}/g, "_");
 var createFileCheckpointStore = (directory) => {
-  const pathFor = (repositoryId, ticketId) => join12(directory, `${sanitizeSegment(repositoryId)}__${sanitizeSegment(ticketId)}.checkpoint.json`);
+  const pathFor = (repositoryId, ticketId) => join14(directory, `${sanitizeSegment(repositoryId)}__${sanitizeSegment(ticketId)}.checkpoint.json`);
   return {
     directory,
     pathFor,
     load: (repositoryId, ticketId) => {
       const target = pathFor(repositoryId, ticketId);
-      if (!existsSync5(target)) return Promise.resolve(null);
+      if (!existsSync7(target)) return Promise.resolve(null);
       const rawText = readFileSync4(target, "utf8");
       let parsedJson;
       try {
@@ -86871,1039 +88775,17 @@ var createFileCheckpointStore = (directory) => {
       return Promise.resolve(validated.record);
     },
     save: (record) => {
-      mkdirSync2(directory, { recursive: true });
+      mkdirSync4(directory, { recursive: true });
       const target = pathFor(record.repositoryId, record.ticketId);
-      const tmp = `${target}.${randomBytes3(6).toString("hex")}.tmp`;
+      const tmp = `${target}.${randomBytes6(6).toString("hex")}.tmp`;
       writeFileSync(tmp, `${JSON.stringify(record, null, 2)}
 `, { encoding: "utf8", mode: 384 });
-      renameSync(tmp, target);
+      renameSync2(tmp, target);
       return Promise.resolve();
     },
     clear: (repositoryId, ticketId) => {
       const target = pathFor(repositoryId, ticketId);
-      rmSync2(target, { force: true });
-      return Promise.resolve();
-    }
-  };
-};
-
-// src/adapters/git-workspace.ts
-import { randomBytes as randomBytes5 } from "node:crypto";
-import { existsSync as existsSync6, mkdirSync as mkdirSync3, mkdtempSync as mkdtempSync2, readdirSync as readdirSync2, realpathSync as realpathSync2, rmSync as rmSync4 } from "node:fs";
-import { join as join14 } from "node:path";
-
-// src/core/check-outcome.ts
-var TAIL_LINES = 20;
-var MAX_LISTED_FILES2 = 10;
-var checkOutcome = (command, run6, changed = []) => {
-  if (run6.timedOut) return { status: "timed-out" };
-  if (run6.error !== void 0) return { status: "not-run", reason: run6.error };
-  if (changed.length > 0) {
-    const more = changed.length - MAX_LISTED_FILES2;
-    const listed = `${changed.slice(0, MAX_LISTED_FILES2).join(", ")}${more > 0 ? ` and ${String(more)} more` : ""}`;
-    return {
-      status: "tampered",
-      changedFiles: [...changed],
-      exitCode: run6.exitCode,
-      detail: `files from the commit were changed or deleted in the check's copy while \`${command}\` ran, so its result (exit code ${String(run6.exitCode ?? "unknown")}) does not describe the commit: ${listed}`
-    };
-  }
-  if (run6.exitCode === 0) return { status: "passed" };
-  const tail = run6.lines.slice(-TAIL_LINES).join("\n");
-  return {
-    status: "failed",
-    detail: `\`${command}\` exited with code ${String(run6.exitCode ?? "unknown")}${tail === "" ? "" : `:
-${tail}`}`
-  };
-};
-
-// src/core/kept-commits.ts
-var keptRef = (branch) => `refs/factory/unpublished/${branch}`;
-var sanitizeToken = (token) => token.replace(/[^A-Za-z0-9._-]/g, "-").replace(/\.{2,}/g, "-");
-var quarantineRef = (branch, reason, uniqueToken) => `refs/factory/quarantine/${branch}/${reason}-${sanitizeToken(uniqueToken)}`;
-var planStart = ({
-  branch,
-  kind,
-  remoteStart,
-  kept,
-  allowReviveDeletedBranch = false
-}) => {
-  const lastKnownRemoteTip = kind === "create" ? null : remoteStart;
-  const needsBaseRecordCommit = kind === "create";
-  if (kept === null) {
-    return { kind: "fresh", forgetKept: false, startTip: remoteStart, lastKnownRemoteTip, needsBaseRecordCommit };
-  }
-  if (kept.onRemote) {
-    return { kind: "fresh", forgetKept: true, startTip: remoteStart, lastKnownRemoteTip, needsBaseRecordCommit };
-  }
-  const where = `the orchestrator's clone holds unpublished commits for ${branch} at ${shortSha(kept.tip)} (${keptRef(branch)})`;
-  const recover = `Nothing was discarded. Push those commits by hand, or delete that ref to abandon them, then run again`;
-  if (kind === "create" && !allowReviveDeletedBranch) {
-    return {
-      kind: "stop",
-      reason: `${branch} does not exist on the remote (it may have been deleted by a maintainer), while ${where}. Refusing to silently resurrect the deleted branch. ${recover}`
-    };
-  }
-  if (!kept.extendsRemote) {
-    const remote = kind === "resume" ? `the remote branch at ${shortSha(remoteStart)}` : `the selected base ${shortSha(remoteStart)}`;
-    return { kind: "stop", reason: `${where}, and they do not contain ${remote}. ${recover}` };
-  }
-  if (!kept.recordMatches) {
-    return { kind: "stop", reason: `${where}, and their base record does not match this issue and the base selected now. ${recover}` };
-  }
-  return { kind: "carry-forward", tip: kept.tip, startTip: kept.tip, lastKnownRemoteTip, needsBaseRecordCommit: false };
-};
-var decideKeepAfterAgentRead = (input) => {
-  if (input.kind === "ok") {
-    return input.tip !== input.lastKnownRemoteTip ? { action: "keep", tip: input.tip } : { action: "none" };
-  }
-  if (input.kind === "history-rewritten") {
-    return { action: "quarantine", reason: "history-rewritten", tip: input.preserveTip };
-  }
-  if (input.preserveTip !== null) {
-    return { action: "quarantine", reason: "branch-renamed", tip: input.preserveTip };
-  }
-  return { action: "none" };
-};
-var shouldForgetKeptAfterPublish = (result2) => result2.status === "pushed" || result2.status === "up-to-date";
-var planLeftover = ({ kept, keptInLeftover, leftoverInKept }) => {
-  if (kept === null || keptInLeftover) return "keep-leftover";
-  return leftoverInKept ? "already-kept" : "stop";
-};
-
-// src/core/publish-plan.ts
-var short = (sha) => sha === null ? "no branch" : shortSha(sha);
-var rejected = (code, detail, quarantineRef2) => ({
-  action: "none",
-  result: { status: "rejected", code, detail, ...quarantineRef2 === void 0 ? {} : { quarantineRef: quarantineRef2 } }
-});
-var planPublish = ({ branch, tip, expected, remote, branchOutcome }) => {
-  if (!remote.ok) {
-    return rejected(
-      "remote-unreachable",
-      `the orchestrator could not read ${branch} on the remote, so nothing was pushed: ${remote.error}. The commits are kept in the orchestrator's clone, and the next run there carries them forward`
-    );
-  }
-  if (remote.tip !== expected) {
-    return rejected(
-      "remote-changed",
-      `the remote branch ${branch} changed during the run: expected ${short(expected)}, found ${short(remote.tip)}; nothing was pushed over it`
-    );
-  }
-  if (branchOutcome.kind === "branch-renamed") {
-    const target = branchOutcome.actualBranch === null ? "a detached HEAD" : `branch ${branchOutcome.actualBranch}`;
-    const saved = branchOutcome.quarantineRef === void 0 ? "" : ` Its commits were preserved at ${branchOutcome.quarantineRef}.`;
-    return rejected(
-      "branch-renamed",
-      `the agent renamed or switched off ${branch} to ${target}; nothing was pushed.${saved}`,
-      branchOutcome.quarantineRef
-    );
-  }
-  if (branchOutcome.kind === "history-rewritten") {
-    const saved = branchOutcome.quarantineRef === void 0 ? "" : ` Its commits were preserved at ${branchOutcome.quarantineRef}.`;
-    return rejected(
-      "history-rewritten",
-      `the agent rewrote the history of ${branch}: ${short(tip)} no longer keeps the commit the run started from on its first-parent lineage; nothing was pushed.${saved}`,
-      branchOutcome.quarantineRef
-    );
-  }
-  if (remote.tip === tip) return { action: "none", result: { status: "up-to-date" } };
-  return { action: "push" };
-};
-var REMOTE_CHANGED_PATTERN = /\[rejected\][^\n]*\((?:non-fast-forward|fetch first|stale info|already exists)\)|\b(?:non-fast-forward|fetch first|stale info)\b/i;
-var PUSH_REFUSED_PATTERN = /\[remote rejected\]|pre-receive hook declined|protected branch|hook declined|GH006|GH013|repository rule violations|deny updating|prohibited by|permission to [^\n]+ denied|permission denied|authentication failed|write access to repository not granted|returned error:\s*40[13]|not permitted|could not read username|access denied/i;
-var REMOTE_UNREACHABLE_PATTERN = /could not resolve host|connection refused|connection timed out|network is unreachable|could not read from remote repository|does not appear to be a git repository|failed to connect|operation timed out|temporary failure in name resolution|unable to access/i;
-var pushOutcome = (branch, push, context5) => {
-  if (push.code === 0) return { status: "pushed" };
-  const message = push.stderr.trim() || `exit code ${String(push.code)}`;
-  if (context5?.remoteAfter !== void 0) {
-    if (!context5.remoteAfter.ok) {
-      return {
-        status: "rejected",
-        code: "remote-unreachable",
-        detail: `could not reach the remote while pushing ${branch}: ${message} (re-check failed: ${context5.remoteAfter.error})`
-      };
-    }
-    if (context5.remoteAfter.tip !== context5.expected) {
-      return {
-        status: "rejected",
-        code: "remote-changed",
-        detail: `the remote branch ${branch} changed during the push: expected ${short(context5.expected)}, found ${short(context5.remoteAfter.tip)} (${message})`
-      };
-    }
-  }
-  if (REMOTE_CHANGED_PATTERN.test(push.stderr)) {
-    return {
-      status: "rejected",
-      code: "remote-changed",
-      detail: `the remote branch ${branch} moved before the push completed: ${message}`
-    };
-  }
-  if (PUSH_REFUSED_PATTERN.test(push.stderr)) {
-    return {
-      status: "rejected",
-      code: "push-refused",
-      detail: `the remote refused the push of ${branch} due to permissions, hooks, or branch rules: ${message}`
-    };
-  }
-  if (REMOTE_UNREACHABLE_PATTERN.test(push.stderr)) {
-    return {
-      status: "rejected",
-      code: "remote-unreachable",
-      detail: `the remote could not be reached while pushing ${branch}: ${message}`
-    };
-  }
-  return {
-    status: "rejected",
-    code: "push-refused",
-    detail: `the remote refused the push of ${branch}: ${message}`
-  };
-};
-
-// src/adapters/check-container.ts
-import { spawn as spawn8 } from "node:child_process";
-import { randomBytes as randomBytes4 } from "node:crypto";
-
-// src/core/check-container.ts
-var CONTAINER_CLI_HOST_VARIABLES = [
-  "PATH",
-  "HOME",
-  "USER",
-  "LOGNAME",
-  "TMPDIR",
-  "TMP",
-  "TEMP",
-  "XDG_RUNTIME_DIR",
-  "XDG_CONFIG_HOME",
-  "DOCKER_HOST",
-  "DOCKER_CONFIG",
-  "DOCKER_CONTEXT",
-  "CONTAINER_HOST",
-  "CONTAINER_SSHKEY",
-  "PODMAN_USERNS"
-];
-var ENV_KEY_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
-var CONTAINER_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
-var containerCliEnvironment = (host) => {
-  const env = {};
-  for (const name of CONTAINER_CLI_HOST_VARIABLES) {
-    const value2 = host[name];
-    if (value2 !== void 0) env[name] = value2;
-  }
-  return env;
-};
-var validateCheckContainerEnv = (env = {}) => {
-  const violations = [];
-  for (const key of Object.keys(env)) {
-    if (!ENV_KEY_PATTERN.test(key)) {
-      violations.push(`invalid environment variable name "${key}"`);
-      continue;
-    }
-    if (isSecretEnvKey(key)) {
-      violations.push(`forbidden secret-like environment variable "${key}" cannot enter a secret-free check container`);
-    }
-  }
-  return violations.length === 0 ? { ok: true } : { ok: false, violations };
-};
-var parentPosixDir = (posixPath) => {
-  const trimmed2 = posixPath.replace(/\/+$/, "");
-  const lastSlash = trimmed2.lastIndexOf("/");
-  if (lastSlash <= 0) return "/";
-  return trimmed2.slice(0, lastSlash);
-};
-var buildCheckContainerArgs = (spec) => {
-  const errors = [];
-  const image = spec.image.trim();
-  if (image === "" || /\s/.test(image)) {
-    errors.push(`invalid check container image "${spec.image}"`);
-  }
-  if (spec.command.trim() === "") {
-    errors.push("check command must be non-empty");
-  }
-  if (spec.workspaceHostDir.trim() === "") {
-    errors.push("workspaceHostDir must be non-empty");
-  }
-  if (!isPositiveNumber(spec.timeoutMs)) {
-    errors.push("timeoutMs must be a positive number");
-  }
-  if (!CONTAINER_NAME_PATTERN.test(spec.containerName)) {
-    errors.push(`invalid containerName "${spec.containerName}"`);
-  }
-  const containerWorkdir = spec.containerWorkdir ?? "/workspace";
-  if (!containerWorkdir.startsWith("/") || containerWorkdir.split("/").includes("..")) {
-    errors.push(`invalid containerWorkdir "${containerWorkdir}"`);
-  }
-  const resources = spec.resources ?? DEFAULT_CONTAINER_RESOURCES;
-  if (!isPositiveNumber(resources.cpus) || !isPositiveInteger(resources.pidsLimit) || resources.memory.trim() === "") {
-    errors.push("invalid container resource limits");
-  }
-  const envCheck = validateCheckContainerEnv(spec.env);
-  if (!envCheck.ok) {
-    errors.push(...envCheck.violations);
-  }
-  if (errors.length > 0) return { ok: false, errors };
-  const network = spec.network ?? "none";
-  const mountSuffix = spec.selinuxLabel ? ":z" : "";
-  const args2 = [
-    "run",
-    "--rm",
-    "--name",
-    spec.containerName,
-    "--init",
-    "--cap-drop",
-    "ALL",
-    "--security-opt",
-    "no-new-privileges",
-    "--memory",
-    resources.memory,
-    "--cpus",
-    String(resources.cpus),
-    "--pids-limit",
-    String(resources.pidsLimit)
-  ];
-  if (network === "none") {
-    args2.push("--network", "none");
-  }
-  if (spec.runtime === "podman") {
-    args2.push("--userns=keep-id");
-  }
-  if (spec.user !== void 0 && spec.user.trim() !== "") {
-    args2.push("--user", spec.user.trim());
-  }
-  args2.push(
-    "-v",
-    `${spec.workspaceHostDir}:${containerWorkdir}${mountSuffix}`,
-    "-w",
-    containerWorkdir,
-    "-e",
-    `GIT_CEILING_DIRECTORIES=${parentPosixDir(containerWorkdir)}`,
-    "-e",
-    "HOME=/tmp"
-  );
-  if (spec.env !== void 0) {
-    for (const [key, value2] of Object.entries(spec.env)) {
-      args2.push("-e", `${key}=${value2}`);
-    }
-  }
-  args2.push("--entrypoint", "sh", image, "-c", spec.command);
-  return { ok: true, runtime: spec.runtime, containerName: spec.containerName, args: args2 };
-};
-
-// src/adapters/check-container.ts
-var DEFAULT_CLEANUP_TIMEOUT_MS = 1e4;
-var lineCollector = () => {
-  const lines = [];
-  const push = (line) => {
-    if (line.trim() !== "") lines.push(line);
-  };
-  const flushes = [];
-  return {
-    lines,
-    stream: () => {
-      let rest = "";
-      flushes.push(() => {
-        push(rest);
-        rest = "";
-      });
-      return (chunk) => {
-        const parts2 = (rest + chunk).split("\n");
-        rest = parts2.pop() ?? "";
-        parts2.forEach(push);
-      };
-    },
-    flush: () => {
-      for (const flush of flushes) flush();
-    }
-  };
-};
-var createContainerCliExec = (interrupt8) => ({ command, args: args2, env, timeoutMs, stdin: stdin4, evenIfInterrupted }) => new Promise((resolve11) => {
-  const signal = evenIfInterrupted === true ? void 0 : interrupt8;
-  const interrupted3 = "the run was interrupted";
-  if (signal?.aborted === true) {
-    resolve11({ lines: [], exitCode: void 0, timedOut: false, error: interrupted3 });
-    return;
-  }
-  const child = spawn8(command, [...args2], { env: { ...env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
-  const output = lineCollector();
-  let timedOut = false;
-  let settled = false;
-  const finish = (exitCode, error3) => {
-    if (settled) return;
-    settled = true;
-    clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
-    output.flush();
-    resolve11({ lines: output.lines, exitCode, timedOut, ...error3 === void 0 ? {} : { error: error3 } });
-  };
-  const onAbort = () => {
-    child.kill("SIGKILL");
-    finish(void 0, interrupted3);
-  };
-  signal?.addEventListener("abort", onAbort, { once: true });
-  const timer = setTimeout(() => {
-    timedOut = true;
-    child.kill("SIGKILL");
-    finish(void 0);
-  }, timeoutMs);
-  child.stdout.setEncoding("utf8").on("data", output.stream());
-  child.stderr.setEncoding("utf8").on("data", output.stream());
-  child.stdin.on("error", () => void 0);
-  child.stdin.end(stdin4 ?? "");
-  child.on("error", (error3) => {
-    finish(void 0, error3.message);
-  });
-  child.on("close", (code) => {
-    finish(code ?? void 0);
-  });
-});
-var execContainerCli = createContainerCliExec();
-var createContainerCheckRunner = (options) => {
-  const exec3 = options.exec ?? execContainerCli;
-  const cleanupTimeoutMs = options.cleanupTimeoutMs ?? DEFAULT_CLEANUP_TIMEOUT_MS;
-  return async ({ workspaceHostDir, command, timeoutMs }) => {
-    const containerName = `sandcastle-check-${randomBytes4(8).toString("hex")}`;
-    const built = buildCheckContainerArgs({
-      runtime: options.runtime,
-      image: options.image,
-      workspaceHostDir,
-      command,
-      timeoutMs,
-      containerName,
-      ...options.resources === void 0 ? {} : { resources: options.resources },
-      ...options.containerWorkdir === void 0 ? {} : { containerWorkdir: options.containerWorkdir },
-      ...options.network === void 0 ? {} : { network: options.network },
-      ...options.env === void 0 ? {} : { env: options.env },
-      ...options.user === void 0 ? {} : { user: options.user },
-      ...options.selinuxLabel === void 0 ? {} : { selinuxLabel: options.selinuxLabel }
-    });
-    if (!built.ok) {
-      return {
-        lines: [],
-        exitCode: void 0,
-        timedOut: false,
-        error: `refused to start check container: ${built.errors.join("; ")}`
-      };
-    }
-    const cliEnv = containerCliEnvironment(options.hostEnv ?? process.env);
-    const result2 = await exec3({
-      command: built.runtime,
-      args: built.args,
-      env: cliEnv,
-      timeoutMs
-    });
-    if (result2.timedOut || result2.exitCode === void 0 && result2.error !== void 0) {
-      await exec3({
-        command: built.runtime,
-        args: ["rm", "-f", built.containerName],
-        env: cliEnv,
-        timeoutMs: cleanupTimeoutMs,
-        evenIfInterrupted: true
-      });
-    }
-    return result2;
-  };
-};
-var localProcessCheckRunner = ({ workspaceHostDir, ceilingDir, command, timeoutMs }) => runProcess({
-  cwd: workspaceHostDir,
-  command,
-  env: { GIT_CEILING_DIRECTORIES: ceilingDir },
-  timeoutMs
-});
-
-// src/adapters/remove-tree.ts
-import { chmodSync, lstatSync, readdirSync, rmSync as rmSync3 } from "node:fs";
-import { join as join13 } from "node:path";
-var OWNER_ALL = 448;
-var restoreOwnerAccess = (path2) => {
-  try {
-    const stat3 = lstatSync(path2);
-    if (!stat3.isDirectory()) return;
-    chmodSync(path2, stat3.mode | OWNER_ALL);
-    for (const name of readdirSync(path2)) restoreOwnerAccess(join13(path2, name));
-  } catch {
-  }
-};
-var remove8 = (path2) => {
-  rmSync3(path2, { recursive: true, force: true });
-};
-var removeTree = (path2) => {
-  try {
-    remove8(path2);
-    return null;
-  } catch {
-    restoreOwnerAccess(path2);
-  }
-  try {
-    remove8(path2);
-    return null;
-  } catch (error3) {
-    return error3 instanceof Error ? error3.message : String(error3);
-  }
-};
-
-// src/adapters/git-workspace.ts
-var REMOTE = "origin";
-var ZERO_OID = "0".repeat(40);
-var ORCHESTRATOR_GIT_FLAGS = [
-  "-c",
-  "core.hooksPath=/dev/null",
-  "-c",
-  "commit.gpgsign=false",
-  "-c",
-  "tag.gpgsign=false"
-];
-var ORCHESTRATOR_IDENTITY = [
-  ...ORCHESTRATOR_GIT_FLAGS,
-  "-c",
-  "user.name=Sandcastle Factory",
-  "-c",
-  "user.email=factory@users.noreply.github.com"
-];
-var FETCH_FROM_AGENT = [
-  ...ORCHESTRATOR_GIT_FLAGS,
-  "-c",
-  "fetch.fsckObjects=true",
-  "fetch",
-  "--quiet",
-  "--no-tags",
-  "--no-recurse-submodules",
-  "--no-write-fetch-head"
-];
-var oneLine3 = (text3) => text3.replace(/\s+/g, " ").trim();
-var parseCommitLog = (stdout2) => stdout2.split("\0").slice(0, -1).map((entry) => {
-  const cleaned = entry.replace(/^\n+/, "");
-  const firstSep = cleaned.indexOf("");
-  const secondSep = cleaned.indexOf("", firstSep + 1);
-  const sha = firstSep >= 0 ? cleaned.slice(0, firstSep).trim() : "";
-  const parentsRaw = firstSep >= 0 && secondSep > firstSep ? cleaned.slice(firstSep + 1, secondSep).trim() : "";
-  const message = secondSep >= 0 ? cleaned.slice(secondSep + 1).trim() : "";
-  const parents = parentsRaw === "" ? [] : parentsRaw.split(/\s+/);
-  return { sha, parents, message };
-});
-var parseHeadSymref = (stdout2) => {
-  let headBranch = null;
-  let hasHead = false;
-  for (const line of stdout2.split("\n")) {
-    const trimmed2 = line.trim();
-    if (trimmed2 === "") continue;
-    const symMatch = /^ref:\s+refs\/heads\/(.+)\tHEAD$/.exec(trimmed2);
-    if (symMatch !== null) {
-      headBranch = symMatch[1] ?? null;
-      continue;
-    }
-    if (/^[0-9a-f]{40}\tHEAD$/.test(trimmed2)) {
-      hasHead = true;
-    }
-  }
-  return { headBranch, hasHead };
-};
-var repository = (options) => {
-  const inRepo = {
-    cwd: options.repoDir,
-    ...options.gitEnv === void 0 ? {} : { env: options.gitEnv }
-  };
-  const agentReadEnv = { ...options.gitEnv, GIT_NO_LAZY_FETCH: "1" };
-  const tipOf = async (ref) => {
-    const result2 = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], inRepo);
-    return result2.code === 0 ? result2.stdout.trim() : null;
-  };
-  const isAncestor = async (ancestor, of4) => (await gitTry([...ORCHESTRATOR_GIT_FLAGS, "merge-base", "--is-ancestor", ancestor, of4], inRepo)).code === 0;
-  const isFirstParentAncestor = async (ancestor, tip) => {
-    if (ancestor === tip) return true;
-    const log6 = await gitTry(
-      [...ORCHESTRATOR_GIT_FLAGS, "log", "--first-parent", "--format=%P", `${ancestor}..${tip}`],
-      inRepo
-    );
-    if (log6.code !== 0 || log6.stdout === "") return false;
-    const lines = log6.stdout.replace(/\n$/, "").split("\n");
-    const oldestParents = lines.at(-1);
-    if (oldestParents === void 0 || oldestParents.trim() === "") return false;
-    const [firstParent] = oldestParents.trim().split(/\s+/);
-    return firstParent === ancestor;
-  };
-  const readLog = async (range, firstParentOnly) => {
-    const args2 = [
-      ...ORCHESTRATOR_GIT_FLAGS,
-      "log",
-      ...firstParentOnly ? ["--first-parent"] : [],
-      "--reverse",
-      "--format=%H%x1f%P%x1f%B%x00",
-      range
-    ];
-    const log6 = await gitTry(args2, inRepo);
-    if (log6.code !== 0) return null;
-    return parseCommitLog(log6.stdout);
-  };
-  const assessRecord = async (tip, base) => {
-    const range = `${base.sha}..${tip}`;
-    const firstParentCommits = await readLog(range, true);
-    if (firstParentCommits === null) return { status: "missing" };
-    const allCommitsAfterBase = await readLog(range, false) ?? firstParentCommits;
-    const tipContainsSelectedBase = await isAncestor(base.sha, tip);
-    return assessBaseRecord({ base, firstParentCommits, allCommitsAfterBase, tipContainsSelectedBase });
-  };
-  const readRemoteTip = async (remoteBranch) => {
-    const listed = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "ls-remote", REMOTE, remoteBranch], inRepo);
-    if (listed.code !== 0) return { ok: false, error: oneLine3(listed.stderr) };
-    const sha = listed.stdout.trim().split(/\s+/)[0] || null;
-    return { ok: true, tip: sha };
-  };
-  const saveQuarantineRef = async (branch, reason, tip) => {
-    const token = `${shortSha(tip)}-${randomBytes5(6).toString("hex")}`;
-    const ref = quarantineRef(branch, reason, token);
-    await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", ref, tip, ZERO_OID], inRepo);
-    return ref;
-  };
-  return {
-    inRepo,
-    tipOf,
-    isAncestor,
-    isFirstParentAncestor,
-    assessRecord,
-    readRemoteTip,
-    saveQuarantineRef,
-    fetchRefFromAgent: (dir3, sourceRef, into) => gitTry([...FETCH_FROM_AGENT, dir3, `+${sourceRef}:${into}`], { ...inRepo, env: agentReadEnv }),
-    readAgentHeadSymref: async (dir3) => {
-      const result2 = await gitTry(
-        [...ORCHESTRATOR_GIT_FLAGS, "-c", "fetch.fsckObjects=true", "ls-remote", "--symref", dir3, "HEAD"],
-        { ...inRepo, env: agentReadEnv }
-      );
-      if (result2.code !== 0) return { headBranch: null, hasHead: false };
-      return parseHeadSymref(result2.stdout);
-    },
-    forget: (ref) => gitTry([...ORCHESTRATOR_GIT_FLAGS, "update-ref", "-d", ref], inRepo)
-  };
-};
-var gitWorkspace = (options) => {
-  const repo = repository(options);
-  const { inRepo, tipOf, isAncestor, assessRecord } = repo;
-  const remoteRef = (branch) => `refs/remotes/${REMOTE}/${branch}`;
-  const clearLeftover = async (paths, branch) => {
-    if (existsSync6(paths.dir)) {
-      const leftoverRef = `refs/factory/leftover/${branch}`;
-      const fetched = await repo.fetchRefFromAgent(paths.dir, `refs/heads/${branch}`, leftoverRef);
-      const leftover = fetched.code === 0 ? await tipOf(leftoverRef) : null;
-      if (leftover !== null) {
-        const kept = await tipOf(keptRef(branch));
-        const plan = planLeftover({
-          kept,
-          leftover,
-          keptInLeftover: kept !== null && await isAncestor(kept, leftover),
-          leftoverInKept: kept !== null && await isAncestor(leftover, kept)
-        });
-        await repo.forget(leftoverRef);
-        if (plan === "stop") {
-          throw new Error(
-            `an earlier run left commits for ${branch} at ${shortSha(leftover)} in ${paths.dir}, and they have diverged from the unpublished commits at ${keptRef(branch)}. Nothing was discarded. Remove that directory or delete that ref, then run again`
-          );
-        }
-        if (plan === "keep-leftover") {
-          await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", keptRef(branch), leftover], inRepo);
-        }
-      }
-    }
-    const stuck = removePaths(paths);
-    if (stuck.length > 0) {
-      throw new Error(
-        `${stuck.map(({ path: path2, reason }) => `could not remove ${path2}, which an earlier run left behind: ${reason}`).join("; ")}. Remove it by hand, then run again`
-      );
-    }
-  };
-  return {
-    inspect: async (issue, base) => {
-      await git([...ORCHESTRATOR_GIT_FLAGS, "fetch", "--prune", REMOTE], inRepo);
-      const branch = factoryBranch(issue, options.branchPrefix);
-      const tip = await tipOf(remoteRef(branch));
-      const baseTip = await tipOf(remoteRef(base.branch));
-      const branchPrefixField = options.branchPrefix === void 0 ? {} : { branchPrefix: options.branchPrefix };
-      if (tip === null) return { issue, ...branchPrefixField, base, baseTip, existing: null };
-      const assessment = await assessRecord(tip, base);
-      const containsBase = assessment.status === "valid" && await isAncestor(assessment.record.sha, tip);
-      return { issue, ...branchPrefixField, base, baseTip, existing: { tip, assessment, containsBase } };
-    },
-    open: async (plan) => {
-      const { branch, base } = plan;
-      mkdirSync3(options.worktreeRoot, { recursive: true });
-      const slug = branch.replaceAll("/", "-");
-      const paths = {
-        root: options.worktreeRoot,
-        dir: join14(options.worktreeRoot, slug),
-        checkPrefix: `${slug}.check`,
-        reviewPrefix: `${slug}.review`,
-        indexPrefix: `${slug}.index`
-      };
-      await clearLeftover(paths, branch);
-      const remoteStart = plan.kind === "create" ? base.sha : plan.tip;
-      const kept = await tipOf(keptRef(branch));
-      let keptAssessment = null;
-      if (kept !== null) {
-        keptAssessment = await assessRecord(kept, base);
-      }
-      const start3 = planStart({
-        branch,
-        kind: plan.kind,
-        remoteStart,
-        ...options.allowReviveDeletedBranch === void 0 ? {} : { allowReviveDeletedBranch: options.allowReviveDeletedBranch },
-        kept: kept === null ? null : {
-          tip: kept,
-          onRemote: await isAncestor(kept, remoteStart),
-          extendsRemote: await isAncestor(remoteStart, kept),
-          recordMatches: keptAssessment !== null && keptAssessment.status === "valid" && sameBaseRecord(keptAssessment.record, { issue: plan.issue, ...base })
-        }
-      });
-      if (start3.kind === "stop") throw new Error(start3.reason);
-      if (start3.kind === "fresh" && start3.forgetKept) await repo.forget(keptRef(branch));
-      let lastKnownRemoteTip = start3.lastKnownRemoteTip;
-      let startTip = start3.startTip;
-      if (plan.kind === "create") {
-        if (start3.needsBaseRecordCommit) {
-          startTip = await git([...ORCHESTRATOR_IDENTITY, "commit-tree", `${base.sha}^{tree}`, "-p", base.sha], {
-            ...inRepo,
-            stdin: baseRecordMessage({ issue: plan.issue, ...base })
-          });
-        }
-        await git([...ORCHESTRATOR_GIT_FLAGS, "push", REMOTE, `${startTip}:refs/heads/${branch}`], inRepo);
-        lastKnownRemoteTip = startTip;
-        await repo.forget(keptRef(branch));
-      }
-      const candidate = `refs/factory/candidate/${branch}`;
-      try {
-        await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", candidate, startTip], inRepo);
-        const inAgentDir = { ...inRepo, cwd: paths.dir };
-        await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, paths.dir], inRepo);
-        await git(
-          [
-            ...ORCHESTRATOR_GIT_FLAGS,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            options.repoDir,
-            `+${candidate}:${remoteRef(branch)}`,
-            `+${remoteRef(base.branch)}:${remoteRef(base.branch)}`
-          ],
-          inAgentDir
-        );
-        await git([...ORCHESTRATOR_GIT_FLAGS, "checkout", "--quiet", "-B", branch, remoteRef(branch)], inAgentDir);
-        const gitDir = await git([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--absolute-git-dir"], inRepo);
-        return session({
-          ...options,
-          checkRunner: options.checkRunner ?? localProcessCheckRunner,
-          repo,
-          paths,
-          gitDir,
-          branch,
-          base,
-          candidate,
-          startTip,
-          lastKnownRemoteTip
-        });
-      } catch (error3) {
-        removePaths(paths);
-        throw error3;
-      }
-    }
-  };
-};
-var matchingEntries = (root, prefixes) => {
-  try {
-    return readdirSync2(root).filter((name) => prefixes.some((prefix) => name === prefix || name.startsWith(`${prefix}-`))).map((name) => join14(root, name));
-  } catch {
-    return [];
-  }
-};
-var removePaths = (paths) => [paths.dir, ...matchingEntries(paths.root, [paths.checkPrefix, paths.reviewPrefix, paths.indexPrefix])].flatMap((path2) => {
-  const reason = removeTree(path2);
-  return reason === null ? [] : [{ path: path2, reason }];
-});
-var session = (ctx) => {
-  const { repo, paths, branch, base } = ctx;
-  const { inRepo } = repo;
-  const remoteBranch = `refs/heads/${branch}`;
-  let fetchedAgentState;
-  let lastKnownRemoteTip = ctx.lastKnownRemoteTip;
-  let currentAnchorTip = ctx.startTip;
-  const warn3 = ctx.warn ?? ((message) => void process.stderr.write(`sandcastle-runner: ${message}
-`));
-  const randomIndexPath = (dir3, prefix) => join14(dir3, `${prefix}-${randomBytes5(8).toString("hex")}`);
-  const readAgentBranch = async () => {
-    const fetchedExpected = await repo.fetchRefFromAgent(paths.dir, `refs/heads/${branch}`, ctx.candidate);
-    const expectedBranchTip = fetchedExpected.code === 0 ? await repo.tipOf(ctx.candidate) : null;
-    const { headBranch, hasHead } = await repo.readAgentHeadSymref(paths.dir);
-    let headTip = null;
-    const needsHeadFetch = hasHead && (expectedBranchTip === null || expectedBranchTip === currentAnchorTip && headBranch !== branch);
-    if (needsHeadFetch) {
-      const tempHeadRef = `refs/factory/agent-head/${branch}-${randomBytes5(6).toString("hex")}`;
-      try {
-        const fetchedHead = await repo.fetchRefFromAgent(paths.dir, "HEAD", tempHeadRef);
-        if (fetchedHead.code === 0) {
-          headTip = await repo.tipOf(tempHeadRef);
-        }
-      } finally {
-        await repo.forget(tempHeadRef);
-      }
-    }
-    const keepsStartFirstParent = expectedBranchTip !== null && await repo.isFirstParentAncestor(currentAnchorTip, expectedBranchTip);
-    const classification = classifyAgentBranch({
-      expectedBranch: branch,
-      startTip: currentAnchorTip,
-      expectedBranchTip,
-      headBranch,
-      headTip,
-      keepsStartFirstParent
-    });
-    const keepDecision = decideKeepAfterAgentRead(
-      classification.kind === "ok" ? { kind: "ok", tip: classification.tip, lastKnownRemoteTip } : classification.kind === "history-rewritten" ? {
-        kind: "history-rewritten",
-        preserveTip: classification.preserveTip,
-        lastKnownRemoteTip
-      } : {
-        kind: "branch-renamed",
-        preserveTip: classification.preserveTip,
-        lastKnownRemoteTip
-      }
-    );
-    let savedQuarantineRef;
-    if (keepDecision.action === "keep") {
-      await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", keptRef(branch), keepDecision.tip], inRepo);
-    } else if (keepDecision.action === "quarantine") {
-      savedQuarantineRef = await repo.saveQuarantineRef(branch, keepDecision.reason, keepDecision.tip);
-    }
-    const resolvedTip = classification.kind === "ok" ? classification.tip : classification.kind === "history-rewritten" ? classification.tip : classification.preserveTip ?? currentAnchorTip;
-    return fetchedAgentState = {
-      tip: resolvedTip,
-      classification,
-      ...savedQuarantineRef === void 0 ? {} : { quarantineRef: savedQuarantineRef }
-    };
-  };
-  const compareWithCommit = async (dir3, tip, index) => {
-    rmSync4(index, { force: true });
-    const viewing = {
-      cwd: dir3,
-      env: { ...ctx.gitEnv, GIT_INDEX_FILE: index, GIT_OPTIONAL_LOCKS: "0" }
-    };
-    const onFiles = [
-      ...ORCHESTRATOR_GIT_FLAGS,
-      `--git-dir=${ctx.gitDir}`,
-      `--work-tree=${dir3}`,
-      "-c",
-      "core.fsmonitor=false",
-      "-c",
-      "core.untrackedCache=false"
-    ];
-    const splitNull = (output) => output.split("\0").filter((entry) => entry !== "");
-    try {
-      await git([...onFiles, "read-tree", tip], viewing);
-      await gitTry([...onFiles, "update-index", "-q", "--refresh", "--ignore-submodules"], viewing);
-      const changed = await git(
-        [...onFiles, "diff-files", "--name-only", "-z", "--no-ext-diff", "--ignore-submodules=all"],
-        viewing
-      );
-      const added = await git([...onFiles, "ls-files", "--others", "--exclude-standard", "-z"], viewing);
-      return { changed: splitNull(changed), added: splitNull(added) };
-    } finally {
-      rmSync4(index, { force: true });
-    }
-  };
-  const uncommitted = async (tip) => {
-    const tempIndex = randomIndexPath(paths.root, paths.indexPrefix);
-    const { changed, added } = await compareWithCommit(paths.dir, tip, tempIndex);
-    return [...changed, ...added];
-  };
-  const toPublishBranchOutcome = (state) => {
-    if (state.classification.kind === "ok") return { kind: "ok" };
-    if (state.classification.kind === "history-rewritten") {
-      return {
-        kind: "history-rewritten",
-        ...state.quarantineRef === void 0 ? {} : { quarantineRef: state.quarantineRef }
-      };
-    }
-    return {
-      kind: "branch-renamed",
-      actualBranch: state.classification.actualBranch,
-      ...state.quarantineRef === void 0 ? {} : { quarantineRef: state.quarantineRef }
-    };
-  };
-  return {
-    runAgent: (request2) => ctx.runAgent(paths.dir, request2),
-    state: async () => {
-      const current = await readAgentBranch();
-      const { tip, classification, quarantineRef: qRef } = current;
-      const newCommits = classification.kind === "ok" ? Number(await git([...ORCHESTRATOR_GIT_FLAGS, "rev-list", "--count", `${ctx.startTip}..${tip}`], inRepo)) : 0;
-      const differsFromBase = (await gitTry([...ORCHESTRATOR_GIT_FLAGS, "diff", "--quiet", "--no-ext-diff", "--no-textconv", base.sha, tip], inRepo)).code !== 0;
-      return {
-        head: tip,
-        newCommits,
-        differsFromBase,
-        uncommitted: await uncommitted(tip),
-        branchStatus: classification.kind,
-        ...classification.kind === "branch-renamed" ? { renamedTo: classification.actualBranch } : {},
-        ...qRef === void 0 ? {} : { quarantineRef: qRef }
-      };
-    },
-    runCheck: async () => {
-      const { tip } = fetchedAgentState ?? await readAgentBranch();
-      const home = realpathSync2(mkdtempSync2(join14(paths.root, `${paths.checkPrefix}-`)));
-      const tree = join14(home, "tree");
-      const checkoutIndex = randomIndexPath(home, "checkout-index");
-      const verifyIndex = randomIndexPath(home, "verify-index");
-      try {
-        mkdirSync3(tree);
-        const writing = { ...inRepo, env: { ...ctx.gitEnv, GIT_INDEX_FILE: checkoutIndex } };
-        const fromRepo = [...ORCHESTRATOR_GIT_FLAGS, `--git-dir=${ctx.gitDir}`, `--work-tree=${tree}`];
-        await git([...fromRepo, "read-tree", tip], writing);
-        await git([...fromRepo, "checkout-index", "--all", `--prefix=${tree}/`], writing);
-        rmSync4(checkoutIndex, { force: true });
-        const run6 = await ctx.checkRunner({
-          workspaceHostDir: tree,
-          ceilingDir: home,
-          command: ctx.checkCommand,
-          timeoutMs: ctx.checkLimitMs
-        });
-        const { changed } = await compareWithCommit(tree, tip, verifyIndex);
-        return checkOutcome(ctx.checkCommand, run6, changed);
-      } finally {
-        const reason = removeTree(home);
-        if (reason !== null) warn3(`could not remove ${home}: ${reason}`);
-      }
-    },
-    publish: async () => {
-      const current = fetchedAgentState ?? await readAgentBranch();
-      const remoteBefore = await repo.readRemoteTip(remoteBranch);
-      const plan = planPublish({
-        branch,
-        tip: current.tip,
-        expected: lastKnownRemoteTip,
-        remote: remoteBefore,
-        branchOutcome: toPublishBranchOutcome(current)
-      });
-      let result2;
-      if (plan.action === "push") {
-        const pushed = await gitTry(
-          [...ORCHESTRATOR_GIT_FLAGS, "push", REMOTE, `${current.tip}:${remoteBranch}`],
-          inRepo
-        );
-        if (pushed.code === 0) {
-          result2 = pushOutcome(branch, pushed);
-        } else {
-          const remoteAfter = await repo.readRemoteTip(remoteBranch);
-          result2 = pushOutcome(branch, pushed, { expected: lastKnownRemoteTip, remoteAfter });
-        }
-      } else {
-        result2 = plan.result;
-      }
-      if (shouldForgetKeptAfterPublish(result2)) {
-        await repo.forget(keptRef(branch));
-        lastKnownRemoteTip = current.tip;
-        currentAnchorTip = current.tip;
-      }
-      return result2;
-    },
-    diffAgainstBase: async () => {
-      const { tip } = fetchedAgentState ?? await readAgentBranch();
-      const range = `${base.sha}..${tip}`;
-      const [diffStat, namesRaw, diff8, logRaw] = await Promise.all([
-        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--stat", "--no-ext-diff", "--no-textconv", range], inRepo),
-        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", range], inRepo),
-        git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--no-ext-diff", "--no-textconv", range], inRepo),
-        gitTry([...ORCHESTRATOR_GIT_FLAGS, "log", "--reverse", "--format=%B%x00", range], inRepo)
-      ]);
-      const changedFiles = namesRaw.split("\0").filter((entry) => entry !== "").sort();
-      const commitMessages = logRaw.code === 0 ? logRaw.stdout.split("\0").map((entry) => entry.trim()).filter((entry) => entry !== "" && parseBaseRecord(entry) === null) : [];
-      return {
-        baseBranch: base.branch,
-        baseSha: base.sha,
-        headSha: tip,
-        diffStat,
-        diff: diff8,
-        changedFiles,
-        commitMessages
-      };
-    },
-    runReview: async (request2) => {
-      const { tip } = fetchedAgentState ?? await readAgentBranch();
-      const reviewHome = realpathSync2(mkdtempSync2(join14(paths.root, `${paths.reviewPrefix}-`)));
-      const reviewDir = join14(reviewHome, "repo");
-      const verifyIndex = randomIndexPath(reviewHome, "review-verify-index");
-      const reviewRef = `refs/factory/review/${branch}-${randomBytes5(6).toString("hex")}`;
-      const baseTempRef = `refs/factory/review-base/${branch}-${randomBytes5(6).toString("hex")}`;
-      const inReviewDir = { ...inRepo, cwd: reviewDir };
-      const agentReadEnv = { ...ctx.gitEnv, GIT_NO_LAZY_FETCH: "1" };
-      try {
-        await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", reviewRef, tip], inRepo);
-        await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", baseTempRef, base.sha], inRepo);
-        await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, reviewDir], inRepo);
-        await git(
-          [
-            ...ORCHESTRATOR_GIT_FLAGS,
-            "fetch",
-            "--quiet",
-            "--no-tags",
-            ctx.repoDir,
-            `+${reviewRef}:refs/remotes/${REMOTE}/${branch}`,
-            `+${baseTempRef}:refs/remotes/${REMOTE}/${base.branch}`
-          ],
-          inReviewDir
-        );
-        await git(
-          [...ORCHESTRATOR_GIT_FLAGS, "checkout", "--quiet", "-B", branch, `refs/remotes/${REMOTE}/${branch}`],
-          inReviewDir
-        );
-        const run6 = await ctx.runAgent(reviewDir, { ...request2, mode: request2.mode ?? "review" });
-        const mutationReasons = [];
-        const { changed, added } = await compareWithCommit(reviewDir, tip, verifyIndex);
-        const mutatedFiles = [...changed, ...added].sort();
-        if (mutatedFiles.length > 0) {
-          mutationReasons.push(`modified or added files: ${mutatedFiles.join(", ")}`);
-        }
-        const sym = await repo.readAgentHeadSymref(reviewDir);
-        if (sym.headBranch !== branch) {
-          mutationReasons.push(
-            `changed HEAD from branch "${branch}" to ${sym.headBranch === null ? "detached HEAD" : `branch "${sym.headBranch}"`}`
-          );
-        }
-        const listedHeads = await gitTry(
-          [...ORCHESTRATOR_GIT_FLAGS, "-c", "fetch.fsckObjects=true", "ls-remote", "--heads", reviewDir],
-          { ...inRepo, env: agentReadEnv }
-        );
-        if (listedHeads.code !== 0) {
-          mutationReasons.push("corrupted review repository refs");
-        } else {
-          const headEntries = listedHeads.stdout.split("\n").map((line) => line.trim()).filter((line) => line !== "").map((line) => {
-            const [sha = "", ref = ""] = line.split(/\s+/);
-            return { sha, ref };
-          });
-          const expectedRef = `refs/heads/${branch}`;
-          const soleEntry = headEntries.length === 1 ? headEntries[0] : void 0;
-          if (soleEntry === void 0 || soleEntry.ref !== expectedRef || soleEntry.sha !== tip) {
-            const summary = headEntries.map((e) => `${e.ref}@${shortSha(e.sha)}`).join(", ") || "(none)";
-            mutationReasons.push(
-              `mutated branch refs (expected ${expectedRef}@${shortSha(tip)}, found ${summary})`
-            );
-          }
-        }
-        const mutated = mutationReasons.length > 0;
-        return {
-          run: run6,
-          mutated,
-          mutatedFiles,
-          ...mutated ? { mutationDetail: `independent reviewer mutated its read-only checkout: ${mutationReasons.join("; ")}` } : {}
-        };
-      } finally {
-        await repo.forget(reviewRef);
-        await repo.forget(baseTempRef);
-        const reason = removeTree(reviewHome);
-        if (reason !== null) warn3(`could not remove ${reviewHome}: ${reason}`);
-      }
-    },
-    checkBaseTip: async () => {
-      const read2 = await repo.readRemoteTip(`refs/heads/${base.branch}`);
-      return read2.ok ? read2.tip : null;
-    },
-    close: () => {
-      try {
-        for (const { path: path2, reason } of removePaths(paths)) warn3(`could not remove ${path2}: ${reason}`);
-      } catch {
-      }
+      rmSync5(target, { force: true });
       return Promise.resolve();
     }
   };
@@ -87944,9 +88826,9 @@ var loadBundledSkills = (skillsDir = BUNDLED_SKILLS_DIR) => {
 };
 
 // src/adapters/temp-project.ts
-import { mkdirSync as mkdirSync4, mkdtempSync as mkdtempSync3, rmSync as rmSync5, writeFileSync as writeFileSync2 } from "node:fs";
-import { tmpdir as tmpdir6 } from "node:os";
-import { dirname as dirname5, join as join15 } from "node:path";
+import { mkdirSync as mkdirSync5, mkdtempSync as mkdtempSync4, rmSync as rmSync6, writeFileSync as writeFileSync2 } from "node:fs";
+import { tmpdir as tmpdir7 } from "node:os";
+import { dirname as dirname6, join as join15 } from "node:path";
 var ISOLATED_GIT_ENV = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 var PERSON = ["-c", "user.name=A Maintainer", "-c", "user.email=maintainer@example.invalid"];
 var FILES = {
@@ -87956,7 +88838,7 @@ var FILES = {
   "tests/smoke.sh": "#!/bin/sh\ntest -f README.md\n"
 };
 var createTempProject = async (options = {}) => {
-  const root = mkdtempSync3(join15(tmpdir6(), "sandcastle-temp-project-"));
+  const root = mkdtempSync4(join15(tmpdir7(), "sandcastle-temp-project-"));
   const remoteDir = join15(root, "origin.git");
   const repoDir = join15(root, "orchestrator");
   const personDir = join15(root, "person");
@@ -87966,7 +88848,7 @@ var createTempProject = async (options = {}) => {
   await git(["config", "core.hooksPath", join15(remoteDir, "hooks")], setupAt(remoteDir));
   await git(["clone", "--quiet", remoteDir, personDir], setupAt(root));
   for (const [path2, content] of Object.entries(FILES)) {
-    mkdirSync4(dirname5(join15(personDir, path2)), { recursive: true });
+    mkdirSync5(dirname6(join15(personDir, path2)), { recursive: true });
     writeFileSync2(join15(personDir, path2), content);
   }
   await git(["checkout", "--quiet", "-B", "main"], setupAt(personDir));
@@ -87999,7 +88881,7 @@ var createTempProject = async (options = {}) => {
         ["checkout", "--quiet", "-B", branch, exists5 ? `origin/${branch}` : pushOptions.from ?? "origin/main"],
         setupAt(personDir)
       );
-      mkdirSync4(dirname5(join15(personDir, file)), { recursive: true });
+      mkdirSync5(dirname6(join15(personDir, file)), { recursive: true });
       writeFileSync2(join15(personDir, file), content);
       await git(["add", "--all"], setupAt(personDir));
       await git([...PERSON, "commit", "--quiet", "-m", `Change ${file} by hand`], setupAt(personDir));
@@ -88008,7 +88890,7 @@ var createTempProject = async (options = {}) => {
     },
     gitAsPerson: (args2, stdin4) => git([...PERSON, ...args2], { ...setupAt(personDir), ...stdin4 === void 0 ? {} : { stdin: stdin4 } }),
     cleanup: () => {
-      rmSync5(root, { recursive: true, force: true });
+      rmSync6(root, { recursive: true, force: true });
     }
   };
 };
@@ -88150,7 +89032,7 @@ var createSimulatedFactory = async (options = {}) => {
     } : baseConfig;
     const hostEnv = runOptions.hostEnv ?? dummyHostEnvForConfig(effectiveConfig);
     const repoInstructionsPath = join16(project3.repoDir, "AGENTS.md");
-    const repoInstructions = existsSync7(repoInstructionsPath) ? readFileSync6(repoInstructionsPath, "utf8") : void 0;
+    const repoInstructions = existsSync8(repoInstructionsPath) ? readFileSync6(repoInstructionsPath, "utf8") : void 0;
     let reviewCallIndex = 0;
     let fixCycleIndex = 0;
     const usage = createUsageRecorder(effectiveConfig);
@@ -89052,7 +89934,7 @@ var createLinearIssueTracker = (options) => {
 
 // src/adapters/local-markdown-tracker.ts
 import { randomUUID as randomUUID4 } from "node:crypto";
-import { readdirSync as readdirSync3, readFileSync as readFileSync7, renameSync as renameSync2, statSync as statSync2, writeFileSync as writeFileSync3 } from "node:fs";
+import { readdirSync as readdirSync3, readFileSync as readFileSync7, renameSync as renameSync3, statSync as statSync2, writeFileSync as writeFileSync3 } from "node:fs";
 import { basename as basename2, join as join17, resolve as resolve6 } from "node:path";
 
 // src/core/local-markdown.ts
@@ -89395,7 +90277,7 @@ var writeFileAtomically = (filePath, content, onWrite) => {
   const dir3 = resolve6(filePath, "..");
   const tempPath = join17(dir3, `.${basename2(filePath)}.${randomUUID4()}.tmp`);
   writeFileSync3(tempPath, content, "utf8");
-  renameSync2(tempPath, filePath);
+  renameSync3(tempPath, filePath);
   onWrite?.(filePath);
 };
 var resolveDefaultBranch2 = async (source) => {
@@ -89623,8 +90505,8 @@ var createTrackerFromConfig = (options) => {
 };
 
 // src/cli/run.ts
-import { existsSync as existsSync10, readFileSync as readFileSync9, renameSync as renameSync3, writeFileSync as writeFileSync5 } from "node:fs";
-import { dirname as dirname7, join as join19 } from "node:path";
+import { existsSync as existsSync11, readFileSync as readFileSync9, renameSync as renameSync4, writeFileSync as writeFileSync5 } from "node:fs";
+import { dirname as dirname8, join as join19 } from "node:path";
 
 // src/adapters/github-host.ts
 var parsePublishedPull = (value2) => {
@@ -89765,8 +90647,8 @@ var createGitHubReviewCheckReporter = (options) => {
 };
 
 // src/adapters/notifiers.ts
-import { appendFileSync as appendFileSync2, existsSync as existsSync8, mkdirSync as mkdirSync5, realpathSync as realpathSync3 } from "node:fs";
-import { dirname as dirname6, relative as relative3, resolve as resolve8 } from "node:path";
+import { appendFileSync as appendFileSync2, existsSync as existsSync9, mkdirSync as mkdirSync6, realpathSync as realpathSync3 } from "node:fs";
+import { dirname as dirname7, relative as relative3, resolve as resolve8 } from "node:path";
 
 // src/core/notifier.ts
 var isAlertEvent = (event) => event.type === "pr-published" || event.type === "blocked";
@@ -89934,16 +90816,16 @@ var createWebhookNotifier = (options) => {
 var isContainedPath = (targetPath, rootDir) => {
   const absRoot = resolve8(rootDir);
   const absTarget = resolve8(targetPath);
-  const realRoot = existsSync8(absRoot) ? realpathSync3(absRoot) : absRoot;
+  const realRoot = existsSync9(absRoot) ? realpathSync3(absRoot) : absRoot;
   let current = absTarget;
   const tail = [];
-  while (!existsSync8(current)) {
-    const parent = dirname6(current);
+  while (!existsSync9(current)) {
+    const parent = dirname7(current);
     if (parent === current) break;
     tail.unshift(current.slice(parent.length).replace(/^[/\\]+/, ""));
     current = parent;
   }
-  const realBase = existsSync8(current) ? realpathSync3(current) : current;
+  const realBase = existsSync9(current) ? realpathSync3(current) : current;
   const resolvedReal = tail.length > 0 ? resolve8(realBase, ...tail) : realBase;
   const rel = relative3(realRoot, resolvedReal).replace(/\\/g, "/");
   return rel !== "" && rel !== ".." && !rel.startsWith("../") && !rel.startsWith("/");
@@ -89954,7 +90836,7 @@ var createLocalAlertNotifier = (options) => onAlert(async (event) => {
     problems.push(`refused to write alert outside workspace: ${options.file}`);
   } else {
     try {
-      mkdirSync5(dirname6(options.file), { recursive: true });
+      mkdirSync6(dirname7(options.file), { recursive: true });
       appendFileSync2(options.file, renderLocalAlertEntry(event, options.secrets), { mode: 384 });
     } catch (error3) {
       problems.push(`could not write ${options.file}: ${error3 instanceof Error ? error3.message : String(error3)}`);
@@ -90070,8 +90952,8 @@ var createNotifierFromConfig = (options) => {
 };
 
 // src/adapters/local-profile.ts
-import { createHash as createHash2, randomBytes as randomBytes7 } from "node:crypto";
-import { existsSync as existsSync9, mkdirSync as mkdirSync6, mkdtempSync as mkdtempSync4, readFileSync as readFileSync8, realpathSync as realpathSync4, rmSync as rmSync6, writeFileSync as writeFileSync4 } from "node:fs";
+import { createHash as createHash2, randomBytes as randomBytes8 } from "node:crypto";
+import { existsSync as existsSync10, mkdirSync as mkdirSync7, mkdtempSync as mkdtempSync5, readFileSync as readFileSync8, realpathSync as realpathSync4, rmSync as rmSync7, writeFileSync as writeFileSync4 } from "node:fs";
 import { basename as basename3, join as join18, resolve as resolve9 } from "node:path";
 
 // src/core/agent-container.ts
@@ -90155,7 +91037,7 @@ var describeProgress = (event) => {
 };
 
 // src/adapters/agent-container.ts
-import { randomBytes as randomBytes6 } from "node:crypto";
+import { randomBytes as randomBytes7 } from "node:crypto";
 var hostContainerUser = (platform = process.platform, uid = process.getuid?.(), gid = process.getgid?.()) => platform === "linux" && uid !== void 0 && gid !== void 0 && uid !== 0 ? `${String(uid)}:${String(gid)}` : void 0;
 var HARNESS_MODE2 = {
   probe: "probe",
@@ -90225,7 +91107,7 @@ var createContainerSandboxRunner = (options) => {
       if (mergedProblems.length > 0) {
         return notStarted(`Refused to start the agent container: ${mergedProblems.join(" ")}`);
       }
-      const containerName = `sandcastle-agent-${randomBytes6(8).toString("hex")}`;
+      const containerName = `sandcastle-agent-${randomBytes7(8).toString("hex")}`;
       const cliEnv = containerCliEnvironment(options.hostEnv);
       const started = performance.now();
       const run6 = await exec3({
@@ -90328,7 +91210,7 @@ var activeAssignments2 = ({ roles }) => [
 var resolveMounts = (config2, host, problems) => {
   const resolveAll = (mounts) => mounts.map((mount) => {
     const source = expandMountSource(mount.source, host);
-    if (!existsSync9(source)) {
+    if (!existsSync10(source)) {
       problems.push(`Mount source "${mount.source}" does not exist (${source}).`);
       return mount;
     }
@@ -90369,12 +91251,12 @@ var acquireLock = (file) => {
   if (!attempt4()) {
     const pid = Number(readFileSync8(file, "utf8"));
     if (Number.isInteger(pid) && pid > 0 && alive(pid)) return { heldBy: pid };
-    rmSync6(file, { force: true });
+    rmSync7(file, { force: true });
     if (!attempt4()) return { heldBy: Number(readFileSync8(file, "utf8")) };
   }
   return {
     release: () => {
-      rmSync6(file, { force: true });
+      rmSync7(file, { force: true });
     }
   };
 };
@@ -90445,7 +91327,7 @@ var agentRunner = (config2, runner) => async (cwd, request2) => {
   };
 };
 var createProbeDir = async (stateDir) => {
-  const dir3 = mkdtempSync4(join18(stateDir, "probe-"));
+  const dir3 = mkdtempSync5(join18(stateDir, "probe-"));
   await git(["init", "--quiet", dir3], { cwd: stateDir });
   writeFileSync4(join18(dir3, "AGENTS.md"), "# Preflight\n\nThis directory is only a connection test. Do not change anything.\n");
   return dir3;
@@ -90483,7 +91365,7 @@ var runLocalProfile = async (options) => {
   const checkCommand = options.config.checks.command?.trim() ?? "";
   if (checkCommand === "") problems.push("Missing checks.command in sandcastle-runner configuration.");
   const sandboxEnvPath = join18(repoDir, ".sandcastle", ".env");
-  if (existsSync9(sandboxEnvPath)) problems.push(...checkSandboxEnvFile(readFileSync8(sandboxEnvPath, "utf8"), options.config.registry));
+  if (existsSync10(sandboxEnvPath)) problems.push(...checkSandboxEnvFile(readFileSync8(sandboxEnvPath, "utf8"), options.config.registry));
   const runtime5 = options.runtime ?? options.config.container.runtime;
   const image = options.config.container.image ?? DEFAULT_SANDBOX_IMAGE;
   const resolved = resolveMounts(options.config, { home: env.HOME, repoDir }, problems);
@@ -90513,7 +91395,7 @@ var runLocalProfile = async (options) => {
 ${repoDir}`) : resolve9(options.cwd, options.stateDir);
   if (stateDir === void 0) problems.push("Cannot choose a state directory: set HOME or pass --state-dir.");
   if (problems.length > 0 || tracker === void 0 || defaultBranch.status === "missing" || stateDir === void 0) return refused(problems);
-  mkdirSync6(join18(stateDir, "locks"), { recursive: true, mode: 448 });
+  mkdirSync7(join18(stateDir, "locks"), { recursive: true, mode: 448 });
   const lockFile = join18(stateDir, "locks", `${ticketId.replace(/[^A-Za-z0-9._-]/g, "_")}.lock`);
   const lock = acquireLock(lockFile);
   if ("heldBy" in lock) {
@@ -90562,7 +91444,7 @@ ${repoDir}`) : resolve9(options.cwd, options.stateDir);
     };
     const authority = createLiveProofAuthority("live-sandbox-adapter");
     const hostEnv = liveHostEnvForHarnesses(env, assignments.map(({ harness }) => harness), config2.registry);
-    const runId = `local-${randomBytes7(6).toString("hex")}`;
+    const runId = `local-${randomBytes8(6).toString("hex")}`;
     const trackerPort = tracker;
     const checkpoints = createFileCheckpointStore(join18(stateDir, "checkpoints"));
     if (await releaseAbandonedClaim(trackerPort, checkpoints, { repositoryId, ticketId, policy })) {
@@ -90650,7 +91532,7 @@ ${repoDir}`) : resolve9(options.cwd, options.stateDir);
     }
     return { started: true, result: result2, usage: summariseUsage(usage.records()) };
   } finally {
-    if (probeDir !== void 0) rmSync6(probeDir, { recursive: true, force: true });
+    if (probeDir !== void 0) rmSync7(probeDir, { recursive: true, force: true });
     lock.release();
   }
 };
@@ -90663,7 +91545,7 @@ var refuseToStart = (problems, secrets, json2) => {
 `, stderr: "" } : { exitCode: 1, stdout: "", stderr: `${reasons.join("\n")}
 ` };
 };
-var exitCodeFor = (result2) => result2.outcome === "ready-for-review" || result2.outcome === "approved" || result2.outcome === "published" && result2.checkReport.status !== "failed" ? 0 : 1;
+var exitCodeFor = (result2) => result2.outcome === "ready-for-review" || result2.outcome === "needs-fix" || result2.outcome === "approved" || result2.outcome === "published" && result2.checkReport.status !== "failed" ? 0 : 1;
 var writeRunSummary = (markdown, options) => {
   if (options.writeStepSummary !== void 0) {
     options.writeStepSummary(markdown);
@@ -90692,6 +91574,19 @@ var formatRunTicketJson = (result2) => {
       reasons: result2.reasons,
       ...result2.recoveryRef === void 0 ? {} : { recoveryRef: result2.recoveryRef },
       handover: result2.handover
+    };
+  }
+  if (result2.outcome === "needs-fix") {
+    return {
+      outcome: result2.outcome,
+      ticketId: result2.ticketId,
+      displayId: result2.displayId,
+      branch: result2.branch,
+      base: result2.base,
+      head: result2.head,
+      fixCyclesRun: result2.fixCyclesRun,
+      remainingFindings: result2.remainingFindings.map((f) => f.id),
+      next: result2.next
     };
   }
   if (result2.outcome === "ready-for-review") {
@@ -90823,13 +91718,13 @@ var takeFlagValue = (args2, index, flag) => {
   return value2;
 };
 var writeJsonAtomic = (filePath, data) => {
-  const tempPath = join19(dirname7(filePath), `.checkpoint.${String(process.pid)}.${String(Date.now())}.tmp`);
+  const tempPath = join19(dirname8(filePath), `.checkpoint.${String(process.pid)}.${String(Date.now())}.tmp`);
   writeFileSync5(tempPath, `${JSON.stringify(data, null, 2)}
 `, "utf8");
-  renameSync3(tempPath, filePath);
+  renameSync4(tempPath, filePath);
 };
 var readCheckpointFile = (checkpointPath) => {
-  if (!existsSync10(checkpointPath)) {
+  if (!existsSync11(checkpointPath)) {
     return { ok: false, reason: `Checkpoint file not found: ${checkpointPath}` };
   }
   let raw;
@@ -90963,7 +91858,7 @@ var runDeliveryCommand = async (args2, options = {}) => {
       problems.push("Missing checks.command in sandcastle-runner configuration.");
     }
     const envFilePath2 = join19(cwd, ".sandcastle", ".env");
-    const sandboxEnvFile2 = existsSync10(envFilePath2) ? readFileSync9(envFilePath2, "utf8") : void 0;
+    const sandboxEnvFile2 = existsSync11(envFilePath2) ? readFileSync9(envFilePath2, "utf8") : void 0;
     problems.push(...checkSandboxEnvFile(sandboxEnvFile2, config2.registry));
     if (problems.length === 0) {
       problems.push(
@@ -90980,7 +91875,7 @@ var runDeliveryCommand = async (args2, options = {}) => {
     );
   }
   const envFilePath = join19(cwd, ".sandcastle", ".env");
-  const sandboxEnvFile = existsSync10(envFilePath) ? readFileSync9(envFilePath, "utf8") : void 0;
+  const sandboxEnvFile = existsSync11(envFilePath) ? readFileSync9(envFilePath, "utf8") : void 0;
   startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile, config2.registry));
   if (startupProblems.length > 0) {
     return refuseToStart(startupProblems, hostSecrets, json2);
@@ -91296,7 +92191,7 @@ var runReportCommand = async (args2, options = {}) => {
 };
 
 // src/cli/simulate.ts
-import { appendFileSync as appendFileSync4, existsSync as existsSync11, readFileSync as readFileSync10 } from "node:fs";
+import { appendFileSync as appendFileSync4, existsSync as existsSync12, readFileSync as readFileSync10 } from "node:fs";
 import { join as join20 } from "node:path";
 var takeFlagValue2 = (args2, index, flag) => {
   const value2 = args2[index + 1];
@@ -91418,7 +92313,7 @@ var runSimulateCommand = async (args2, options = {}) => {
     );
   }
   const envFilePath = join20(cwd, ".sandcastle", ".env");
-  const sandboxEnvFile = existsSync11(envFilePath) ? readFileSync10(envFilePath, "utf8") : void 0;
+  const sandboxEnvFile = existsSync12(envFilePath) ? readFileSync10(envFilePath, "utf8") : void 0;
   startupProblems.push(...checkSandboxEnvFile(sandboxEnvFile, config2.registry));
   if (startupProblems.length > 0) {
     const safeProblems = startupProblems.map((p) => sanitise(p, hostSecrets, 500));
@@ -91487,302 +92382,6 @@ var runSimulateCommand = async (args2, options = {}) => {
     }
   }
   return { exitCode, stdout: markdown, stderr: "" };
-};
-
-// src/core/action-stages.ts
-var ACTION_STAGES = [
-  "plan-claim",
-  "engineer",
-  "publish",
-  "report",
-  "preflight",
-  "simulate",
-  "stack"
-];
-var ENGINEER_ROLE_SCOPES = ["all", "implement", "review", "fix", "pr-writer"];
-var DELIVERY_PLAN_SCHEMA_VERSION = 1;
-var SHA_403 = /^[0-9a-f]{40}$/;
-var SHA_642 = /^[0-9a-f]{64}$/;
-var REPO_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-var ALLOWED_LIVE_EVENTS = /* @__PURE__ */ new Set(["workflow_dispatch", "schedule", "workflow_call"]);
-var PUBLISH_APP_KEYS = [
-  "SANDCASTLE_APP_CLIENT_ID",
-  "SANDCASTLE_APP_PRIVATE_KEY",
-  "FACTORY_APP_CLIENT_ID",
-  "FACTORY_APP_PRIVATE_KEY"
-];
-var REVIEW_APP_KEYS = [
-  "SANDCASTLE_REVIEW_APP_CLIENT_ID",
-  "SANDCASTLE_REVIEW_APP_PRIVATE_KEY",
-  "FACTORY_REVIEW_APP_CLIENT_ID",
-  "FACTORY_REVIEW_APP_PRIVATE_KEY"
-];
-var SAFE_GITHUB_METADATA_VARS = /* @__PURE__ */ new Set([
-  "GITHUB_ACTIONS",
-  "GITHUB_EVENT_NAME",
-  "GITHUB_REPOSITORY",
-  "GITHUB_REF",
-  "GITHUB_REF_PROTECTED",
-  "GITHUB_SHA",
-  "GITHUB_RUN_ID",
-  "GITHUB_STEP_SUMMARY",
-  "GITHUB_ACTOR",
-  "GITHUB_WORKFLOW",
-  "GITHUB_JOB",
-  "GITHUB_WORKSPACE",
-  "GITHUB_ENV",
-  "GITHUB_PATH",
-  "GITHUB_OUTPUT",
-  "GITHUB_API_URL",
-  "GITHUB_SERVER_URL",
-  "GITHUB_GRAPHQL_URL",
-  "GITHUB_EVENT_PATH",
-  "GITHUB_REF_NAME",
-  "GITHUB_REF_TYPE",
-  "GITHUB_RUN_ATTEMPT",
-  "GITHUB_RUN_NUMBER",
-  "GITHUB_RETENTION_DAYS",
-  "GITHUB_REPOSITORY_ID",
-  "GITHUB_REPOSITORY_OWNER",
-  "GITHUB_REPOSITORY_OWNER_ID",
-  "GITHUB_TRIGGERING_ACTOR",
-  "GITHUB_WORKFLOW_REF",
-  "GITHUB_WORKFLOW_SHA"
-]);
-var planProviderTopology = (config2) => {
-  const implement = config2.roles.implement.harness;
-  const review = config2.roles.review.harness;
-  const fix = config2.roles.fix.harness;
-  const prWriter = config2.prCopyMode === "llm" && config2.roles["pr-writer"] !== void 0 ? config2.roles["pr-writer"].harness : null;
-  const ordered = [implement, review, fix, ...prWriter === null ? [] : [prWriter]];
-  const activeHarnesses = [];
-  for (const harness of ordered) {
-    if (!activeHarnesses.includes(harness)) activeHarnesses.push(harness);
-  }
-  const requiresProviderSplit = activeHarnesses.length > 1;
-  return {
-    mode: requiresProviderSplit ? "provider-separated" : "single-provider",
-    requiresProviderSplit,
-    singleProvider: requiresProviderSplit ? null : activeHarnesses[0] ?? null,
-    activeHarnesses,
-    roleProviders: {
-      implement,
-      review,
-      fix,
-      prWriter
-    }
-  };
-};
-var validatePlanClaimContext = (input) => {
-  const registry = input.registry ?? getDefaultRegistry();
-  const problems = [];
-  for (const name of allProviderCredentialNames(registry)) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Plan & Claim must hold zero model provider credentials.`);
-    }
-  }
-  for (const name of REVIEW_APP_KEYS) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Plan & Claim must never hold checks-only review App credentials.`);
-    }
-  }
-  if (input.mode === "live" && input.env.GITHUB_ACTIONS === "true") {
-    const eventName = (input.env.GITHUB_EVENT_NAME ?? "").trim();
-    if (!ALLOWED_LIVE_EVENTS.has(eventName)) {
-      problems.push(
-        `Disallowed GitHub Actions event "${eventName || "(unset)"}" for live Plan & Claim. Only ${[...ALLOWED_LIVE_EVENTS].join(", ")} are permitted.`
-      );
-    }
-    const repo = (input.env.GITHUB_REPOSITORY ?? "").trim();
-    if (!REPO_SLUG.test(repo)) {
-      problems.push(`Invalid or missing GITHUB_REPOSITORY "${repo}".`);
-    }
-    const actor = (input.env.GITHUB_ACTOR ?? "").trim();
-    if (actor === "") {
-      problems.push("Missing GITHUB_ACTOR: unable to verify triggering actor for Plan & Claim.");
-    }
-    if (input.env.GITHUB_REF_PROTECTED !== "true") {
-      problems.push("Live Plan & Claim requires a protected branch (GITHUB_REF_PROTECTED=true).");
-    }
-    if (input.defaultBranch !== void 0 && input.defaultBranch.trim() !== "") {
-      const expectedRef = `refs/heads/${input.defaultBranch.trim()}`;
-      if (input.env.GITHUB_REF !== expectedRef) {
-        problems.push(
-          `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match protected default branch "${expectedRef}".`
-        );
-      }
-    }
-    if (input.env.RUNNER_DEBUG === "1") {
-      problems.push("Debug logging (RUNNER_DEBUG=1) must be off during live Plan & Claim.");
-    }
-  }
-  return problems;
-};
-var validateEngineerContext = (input) => {
-  const registry = input.registry ?? getDefaultRegistry();
-  const problems = [];
-  for (const name of [...HOST_ONLY_KEYS, ...GITHUB_APP_KEYS]) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Engineer job must hold zero GitHub or tracker credentials.`);
-    }
-  }
-  for (const name of Object.keys(input.env)) {
-    if (/^(GH|GITHUB)_/i.test(name) && !SAFE_GITHUB_METADATA_VARS.has(name) && !HOST_ONLY_KEYS.includes(name) && !GITHUB_APP_KEYS.includes(name) && /TOKEN|SECRET|KEY|PAT|AUTH|CREDENTIAL/i.test(name)) {
-      problems.push(`${name} is set. Engineer job must hold zero GitHub credentials.`);
-    }
-  }
-  const allProviderVars = allProviderCredentialNames(registry);
-  if (input.mode === "simulated") {
-    for (const name of allProviderVars) {
-      if (name in input.env) {
-        problems.push(`${name} is set. Simulated Engineer must hold zero real provider credentials.`);
-      }
-    }
-  } else {
-    if (input.env.RUNNER_DEBUG === "1") {
-      problems.push("Debug logging (RUNNER_DEBUG=1) must be off during live Engineer runs.");
-    }
-    if (input.provider !== void 0) {
-      const allowed = new Set(hostVarsFor(input.provider, registry));
-      for (const name of allProviderVars) {
-        if (name in input.env && !allowed.has(name)) {
-          problems.push(
-            `${name} is set, but this Engineer job is scoped exclusively to provider "${input.provider}" (${[...allowed].join(", ")}).`
-          );
-        }
-      }
-    }
-  }
-  problems.push(...checkSandboxEnvFile(input.sandboxEnvFile, registry));
-  return problems;
-};
-var validatePublishContext = (input) => {
-  const registry = input.registry ?? getDefaultRegistry();
-  const problems = [];
-  for (const name of allProviderCredentialNames(registry)) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Publish job must hold zero model provider credentials.`);
-    }
-  }
-  for (const name of REVIEW_APP_KEYS) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Publish job must never hold checks-only review App credentials.`);
-    }
-  }
-  return problems;
-};
-var validateReportContext = (input) => {
-  const registry = input.registry ?? getDefaultRegistry();
-  const problems = [];
-  for (const name of allProviderCredentialNames(registry)) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Report job must hold zero model provider credentials.`);
-    }
-  }
-  for (const name of PUBLISH_APP_KEYS) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Report job must never hold publish/claim App credentials.`);
-    }
-  }
-  if ("LINEAR_API_KEY" in input.env) {
-    problems.push("LINEAR_API_KEY is set. Report job must hold only checks-write GitHub credentials.");
-  }
-  return problems;
-};
-var isNonEmptyString = (value2) => typeof value2 === "string" && value2.trim() !== "";
-var parseDeliveryPlan = (raw) => {
-  if (!isRecord(raw)) return { ok: false, reason: "delivery plan must be a JSON object" };
-  if (raw.schemaVersion !== DELIVERY_PLAN_SCHEMA_VERSION) {
-    return { ok: false, reason: `unsupported delivery plan schemaVersion "${String(raw.schemaVersion)}"` };
-  }
-  if (raw.mode !== "simulated" && raw.mode !== "live") {
-    return { ok: false, reason: `invalid delivery plan mode "${String(raw.mode)}"` };
-  }
-  if (!isNonEmptyString(raw.repositoryId)) return { ok: false, reason: "delivery plan repositoryId must be non-empty" };
-  if (!isNonEmptyString(raw.defaultBranch)) return { ok: false, reason: "delivery plan defaultBranch must be non-empty" };
-  if (!isNonEmptyString(raw.runId)) return { ok: false, reason: "delivery plan runId must be non-empty" };
-  if (typeof raw.shouldRun !== "boolean") return { ok: false, reason: "delivery plan shouldRun must be boolean" };
-  if (typeof raw.stackMode !== "string" || !STACK_MODES.includes(raw.stackMode)) {
-    return { ok: false, reason: `invalid delivery plan stackMode "${String(raw.stackMode)}"` };
-  }
-  if (typeof raw.autoDrain !== "boolean") return { ok: false, reason: "delivery plan autoDrain must be boolean" };
-  if (raw.baseSha !== void 0 && (typeof raw.baseSha !== "string" || !SHA_403.test(raw.baseSha))) {
-    return { ok: false, reason: "delivery plan baseSha must be a 40-hex commit SHA" };
-  }
-  if (raw.policyDigest !== void 0 && (typeof raw.policyDigest !== "string" || !SHA_642.test(raw.policyDigest))) {
-    return { ok: false, reason: "delivery plan policyDigest must be a 64-hex SHA-256 digest" };
-  }
-  if (!isRecord(raw.providerTopology)) {
-    return { ok: false, reason: "delivery plan providerTopology must be an object" };
-  }
-  const topo = raw.providerTopology;
-  if (topo.mode !== "single-provider" && topo.mode !== "provider-separated") {
-    return { ok: false, reason: `invalid providerTopology.mode "${String(topo.mode)}"` };
-  }
-  if (typeof topo.requiresProviderSplit !== "boolean") {
-    return { ok: false, reason: "providerTopology.requiresProviderSplit must be boolean" };
-  }
-  if (topo.singleProvider !== null && (typeof topo.singleProvider !== "string" || !isHarnessId(topo.singleProvider))) {
-    return { ok: false, reason: "providerTopology.singleProvider must be null or a valid harness ID" };
-  }
-  if (!Array.isArray(topo.activeHarnesses) || !topo.activeHarnesses.every((h2) => typeof h2 === "string" && isHarnessId(h2))) {
-    return { ok: false, reason: "providerTopology.activeHarnesses must contain valid harness IDs" };
-  }
-  if (!isRecord(topo.roleProviders)) {
-    return { ok: false, reason: "providerTopology.roleProviders must be an object" };
-  }
-  const rp = topo.roleProviders;
-  if (typeof rp.implement !== "string" || !isHarnessId(rp.implement) || typeof rp.review !== "string" || !isHarnessId(rp.review) || typeof rp.fix !== "string" || !isHarnessId(rp.fix) || rp.prWriter !== null && (typeof rp.prWriter !== "string" || !isHarnessId(rp.prWriter))) {
-    return { ok: false, reason: "providerTopology.roleProviders must contain valid harness IDs" };
-  }
-  const plan = {
-    schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
-    mode: raw.mode,
-    repositoryId: raw.repositoryId,
-    defaultBranch: raw.defaultBranch,
-    runId: raw.runId,
-    shouldRun: raw.shouldRun,
-    ...isNonEmptyString(raw.skipReason) ? { skipReason: raw.skipReason } : {},
-    ...isNonEmptyString(raw.ticketId) ? { ticketId: raw.ticketId } : {},
-    ...isNonEmptyString(raw.displayId) ? { displayId: raw.displayId } : {},
-    ...isNonEmptyString(raw.branch) ? { branch: raw.branch } : {},
-    ...isNonEmptyString(raw.baseBranch) ? { baseBranch: raw.baseBranch } : {},
-    ...typeof raw.baseSha === "string" ? { baseSha: raw.baseSha } : {},
-    ...typeof raw.policyDigest === "string" ? { policyDigest: raw.policyDigest } : {},
-    ...isNonEmptyString(raw.configPath) ? { configPath: raw.configPath } : {},
-    providerTopology: {
-      mode: topo.mode,
-      requiresProviderSplit: topo.requiresProviderSplit,
-      singleProvider: topo.singleProvider,
-      activeHarnesses: topo.activeHarnesses,
-      roleProviders: {
-        implement: rp.implement,
-        review: rp.review,
-        fix: rp.fix,
-        prWriter: rp.prWriter
-      }
-    },
-    stackMode: raw.stackMode,
-    autoDrain: raw.autoDrain
-  };
-  return { ok: true, plan };
-};
-var errorCommand = (message) => `::error::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}
-`;
-var formatGitHubOutputs = (outputs, delimiter2 = "SANDCASTLE_EOF") => {
-  const lines = [];
-  for (const [key, value2] of Object.entries(outputs)) {
-    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(key)) {
-      throw new Error(`Invalid GitHub output name "${key}".`);
-    }
-    let safeDelimiter = delimiter2;
-    while (value2.includes(safeDelimiter)) {
-      safeDelimiter = `${safeDelimiter}_X`;
-    }
-    lines.push(`${key}<<${safeDelimiter}`, value2, safeDelimiter);
-  }
-  return lines.length === 0 ? "" : `${lines.join("\n")}
-`;
 };
 
 // src/core/workflow-audit.ts
@@ -92046,6 +92645,484 @@ var syncNativeStacks = async (input) => {
   return results;
 };
 
+// src/core/settle-ticket.ts
+var JOB_RESULTS = ["success", "failure", "cancelled", "skipped"];
+var parseSettleJobs = (text3) => {
+  let raw;
+  try {
+    raw = JSON.parse(text3);
+  } catch {
+    return { ok: false, reason: "the job results are not valid JSON" };
+  }
+  if (!isRecord(raw)) return { ok: false, reason: "the job results must be a JSON object" };
+  const jobs = /* @__PURE__ */ new Map();
+  for (const [id3, job] of Object.entries(raw)) {
+    const result2 = isRecord(job) ? JOB_RESULTS.find((known) => known === job.result) : void 0;
+    if (!isRecord(job) || result2 === void 0) return { ok: false, reason: `job "${id3}" has no recognised result` };
+    jobs.set(id3, { result: result2, outputs: isRecord(job.outputs) ? job.outputs : {} });
+  }
+  const planClaim = jobs.get("plan-claim");
+  const publish = jobs.get("publish");
+  const report = jobs.get("report");
+  if (planClaim === void 0 || publish === void 0 || report === void 0) {
+    return { ok: false, reason: "the job results must include plan-claim, publish, and report" };
+  }
+  const engineers = new Map([...jobs].filter(([id3]) => id3.startsWith("engineer-")));
+  return { ok: true, jobs: { planClaim, engineers, publish, report } };
+};
+var PULL_REQUEST_URL = /^https:\/\/[A-Za-z0-9./_-]+\/pull\/\d+$/;
+var decideSettlement = (jobs) => {
+  const { planClaim, engineers, publish, report } = jobs;
+  const url3 = publish.outputs.pr_url;
+  const pr = typeof url3 === "string" && PULL_REQUEST_URL.test(url3) ? { prUrl: url3 } : {};
+  const published = publish.result === "success" && publish.outputs.published === "true";
+  if (published && report.result === "success") return { stage: "awaiting-human", ...pr };
+  const stoppedBy = (stoppedAt, job, result2) => ({
+    stage: "blocked",
+    stoppedAt,
+    reason: result2 === "cancelled" ? "cancelled" : "failed",
+    jobs: result2 === "cancelled" ? [] : [job],
+    ...pr
+  });
+  if (published) return stoppedBy("Report", "report", report.result);
+  if (planClaim.result !== "success") return stoppedBy("Plan & Claim", "plan-claim", planClaim.result);
+  const failed2 = [...engineers].filter(([, job]) => job.result === "failure").map(([id3]) => id3);
+  if (failed2.length > 0) return { stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: failed2 };
+  if ([...engineers.values()].some((job) => job.result === "cancelled")) {
+    return { stage: "blocked", stoppedAt: "Engineer", reason: "cancelled", jobs: [] };
+  }
+  if (publish.result === "skipped") return { stage: "blocked", stoppedAt: "Engineer", reason: "not-approved", jobs: [] };
+  return stoppedBy("Publish", "publish", publish.result);
+};
+var whyItStopped = ({ stoppedAt, reason, jobs, prUrl }) => {
+  if (reason === "not-approved") {
+    return "The **Engineer** stage finished, but the independent review did not approve the change. Nothing was published.";
+  }
+  const how = reason === "cancelled" ? "was cancelled" : "failed";
+  const names = jobs.length === 0 ? "" : ` (${jobs.map((job) => `\`${job}\``).join(", ")})`;
+  const stopped = `The **${stoppedAt}** stage ${how}${names}.`;
+  if (stoppedAt === "Report") {
+    return `${stopped} The pull request${prUrl === void 0 ? "" : ` ${prUrl}`} is published, but it has no independent review check yet.`;
+  }
+  if (prUrl !== void 0) return `${stopped} The pull request ${prUrl} was already open by then.`;
+  if (stoppedAt === "Publish") return `${stopped} The change was approved, but its pull request may not exist yet.`;
+  return `${stopped} Nothing was published.`;
+};
+var whatToDoNext = ({ stoppedAt, reason }, labels, branch) => {
+  const handBack = `remove \`${labels.blocked}\` from this ticket. The next delivery then starts it again`;
+  if (reason === "not-approved" || stoppedAt === "Plan & Claim") {
+    const look = reason === "not-approved" ? "Read the review in the run below and clarify the ticket if it needs it." : "Open the run below and correct the cause.";
+    return [`${look} To hand the ticket back, ${handBack}.`];
+  }
+  const rerun = "Open the run below, correct the cause, and choose **Re-run failed jobs**. Do it within a day, because the run's files are deleted after that.";
+  const onSuccess = `If the re-run succeeds, this ticket moves to \`${labels.awaitingHuman}\` by itself.`;
+  if (stoppedAt === "Report") return [`${rerun} ${onSuccess}`];
+  if (stoppedAt === "Publish") {
+    const pushed = branch === void 0 ? "the ticket's branch" : `\`${branch}\``;
+    return [`${rerun} ${onSuccess}`, "", `To start over instead, delete ${pushed} and its pull request if they exist, then ${handBack}.`];
+  }
+  return [`${rerun} ${onSuccess}`, "", `To start over instead, ${handBack}.`];
+};
+var renderSettleHandover = (settlement, options) => {
+  const { displayId, labels, secrets, branch, runUrl, labelError } = options;
+  const lines = [
+    `## Delivery handover: ${displayId} is blocked`,
+    "",
+    ...renderBlockedNotice(labels, secrets, labelError),
+    "",
+    "### Why it stopped",
+    "",
+    whyItStopped(settlement),
+    "",
+    "### What to do next",
+    "",
+    ...whatToDoNext(settlement, labels, branch),
+    ...runUrl === void 0 ? [] : ["", `Run: ${runUrl}`]
+  ];
+  return `${lines.join("\n")}
+`;
+};
+
+// src/action/live-engineer.ts
+import { randomBytes as randomBytes9 } from "node:crypto";
+import { existsSync as existsSync13, mkdirSync as mkdirSync8, mkdtempSync as mkdtempSync6, readFileSync as readFileSync11, renameSync as renameSync5, rmSync as rmSync8, writeFileSync as writeFileSync6 } from "node:fs";
+import { tmpdir as tmpdir8 } from "node:os";
+import { join as join21, resolve as resolve10 } from "node:path";
+var RUNTIME_QUERY_MS2 = 2e4;
+var writeJsonAtomic2 = (filePath, value2) => {
+  mkdirSync8(resolve10(filePath, ".."), { recursive: true });
+  const tempPath = `${filePath}.${randomBytes9(6).toString("hex")}.tmp`;
+  writeFileSync6(tempPath, `${JSON.stringify(value2, null, 2)}
+`, "utf8");
+  renameSync5(tempPath, filePath);
+};
+var readCheckpointJsonFile = (checkpointPath) => {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync11(checkpointPath, "utf8"));
+  } catch (error3) {
+    return {
+      ok: false,
+      reason: `Invalid JSON in checkpoint.json: ${error3 instanceof Error ? error3.message : String(error3)}`
+    };
+  }
+  return parseCheckpointRecord(raw);
+};
+var createArtifactCheckpointStore = (checkpointPath) => ({
+  load: () => {
+    if (!existsSync13(checkpointPath)) return Promise.resolve(null);
+    const parsed = readCheckpointJsonFile(checkpointPath);
+    if (!parsed.ok) return Promise.reject(new Error(`Invalid checkpoint at ${checkpointPath}: ${parsed.reason}`));
+    return Promise.resolve(parsed.record);
+  },
+  save: (record) => {
+    writeJsonAtomic2(checkpointPath, record);
+    return Promise.resolve();
+  },
+  clear: () => {
+    rmSync8(checkpointPath, { force: true });
+    return Promise.resolve();
+  }
+});
+var createOfflineTicketTracker = (trackerType, repositoryId, context5) => {
+  const trackedTicket = {
+    id: context5.ticket.id,
+    displayId: context5.ticket.displayId,
+    title: context5.ticket.title,
+    body: context5.ticket.body,
+    ...context5.ticket.url === void 0 ? {} : { url: context5.ticket.url },
+    state: context5.ticket.state,
+    labels: context5.ticket.labels,
+    parentId: context5.ticket.parentId,
+    subIssueCount: 0,
+    blockedBy: { status: "loaded", items: [] },
+    blocking: { status: "loaded", items: [] }
+  };
+  return {
+    trackerType,
+    readQueueSnapshot: (readOptions = {}) => {
+      const explicitTicketId = readOptions.explicitTicketId ?? null;
+      return Promise.resolve({
+        trackerType,
+        scope: repositoryId,
+        policy: readOptions.policy ?? DEFAULT_QUEUE_POLICY,
+        tickets: [trackedTicket],
+        explicit: explicitTicketId === null ? null : explicitTicketId === trackedTicket.id ? { id: trackedTicket.id, displayId: trackedTicket.displayId, status: "found" } : { id: explicitTicketId, displayId: explicitTicketId, status: "not-found" },
+        defaultBranch: loaded(context5.defaultBranch),
+        pulls: loaded([]),
+        stacks: loaded([])
+      });
+    },
+    readParentSpec: (parentId) => Promise.resolve(context5.parent !== null && context5.parent.id === parentId ? context5.parent : null),
+    readComments: (ticketId) => Promise.resolve(ticketId === context5.ticket.id ? context5.comments : [])
+  };
+};
+var createProbeDir2 = async (workDir) => {
+  const dir3 = mkdtempSync6(join21(workDir, "probe-"));
+  await git(["-c", "core.hooksPath=/dev/null", "init", "--quiet", dir3], { cwd: workDir });
+  writeFileSync6(join21(dir3, "AGENTS.md"), "# Preflight\n\nThis directory is only a connection test. Do not change anything.\n");
+  return dir3;
+};
+var redactJson = (value2, secrets) => JSON.parse(redactSecrets(JSON.stringify(value2), secrets));
+var extractCheckOutcome = (result2) => {
+  if (result2.outcome === "refused") return void 0;
+  return result2.check ?? void 0;
+};
+var extractReviewRecord = (result2, config2) => {
+  if (result2.outcome === "approved" || result2.outcome === "published" || result2.outcome === "needs-fix") {
+    return result2.review;
+  }
+  if (result2.outcome === "blocked" || result2.outcome === "ready-for-review") {
+    if (result2.review !== void 0) return result2.review;
+    const rs = result2.checkpoint?.reviewState;
+    if (rs !== void 0) {
+      return {
+        status: rs.approvedEvidence !== void 0 ? "approved" : result2.outcome === "blocked" ? "blocked" : "changes-requested",
+        fixCyclesRun: rs.fixCyclesRun,
+        maxFixCycles: config2.maxFixCycles,
+        maxReviewParseRetries: config2.maxReviewParseRetries,
+        rounds: rs.rounds,
+        remainingFindings: rs.outstandingFindings
+      };
+    }
+  }
+  return void 0;
+};
+var runLiveEngineer = async (options) => {
+  const { cwd, env, config: config2, plan, roleScope, provider, artifactDir, writeOutputs: writeOutputs2 } = options;
+  const secrets = secretValuesFrom(env);
+  const failClosed = (message) => {
+    writeOutputs2({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    const safe = redactSecrets(message, secrets);
+    return { exitCode: 1, stdout: errorCommand(safe), stderr: `${safe}
+` };
+  };
+  if (artifactDir === void 0 || artifactDir.trim() === "") {
+    return failClosed("Live Engineer requires INPUT_ARTIFACT-DIR pointing to the plan/stage artifact directory.");
+  }
+  const outDir = resolve10(cwd, artifactDir);
+  if (plan === void 0) {
+    return failClosed("Live Engineer requires a validated delivery-plan.json (pass INPUT_PLAN-PATH).");
+  }
+  if (!plan.shouldRun || plan.ticketId === void 0 || plan.branch === void 0 || plan.baseBranch === void 0 || plan.baseSha === void 0) {
+    return failClosed("Delivery plan is missing ticketId, branch, baseBranch, or baseSha (or shouldRun is false).");
+  }
+  const checkCommand = config2.checks.command?.trim() ?? "";
+  if (checkCommand === "") {
+    return failClosed("Missing checks.command in sandcastle-runner configuration.");
+  }
+  if (provider !== void 0) {
+    const scopeProblems = checkProviderMatchesScope(provider, roleScope, config2);
+    if (scopeProblems.length > 0) {
+      return failClosed(scopeProblems.join(" "));
+    }
+  }
+  const ticketContextPath = join21(outDir, "ticket-context.json");
+  if (!existsSync13(ticketContextPath)) {
+    return failClosed(`Missing ticket-context.json at "${ticketContextPath}". Plan & Claim must export ticket context for live Engineer.`);
+  }
+  let rawTicketContext;
+  try {
+    rawTicketContext = JSON.parse(readFileSync11(ticketContextPath, "utf8"));
+  } catch (error3) {
+    return failClosed(`Invalid JSON in ticket-context.json: ${error3 instanceof Error ? error3.message : String(error3)}`);
+  }
+  const parsedContext = parseTicketContext(rawTicketContext);
+  if (!parsedContext.ok) {
+    return failClosed(`Invalid ticket-context.json: ${parsedContext.reason}`);
+  }
+  const ticketContext = parsedContext.context;
+  if (ticketContext.ticket.id !== plan.ticketId) {
+    return failClosed(
+      `Ticket context ID "${ticketContext.ticket.id}" does not match delivery plan ticket "${plan.ticketId}".`
+    );
+  }
+  const parentCheck = validateParentSpecification(ticketContext.parent);
+  if (!parentCheck.ok) {
+    return failClosed(`Refused live Engineer: ${parentCheck.reason}`);
+  }
+  const checkpointPath = join21(outDir, "checkpoint.json");
+  const candidateBundlePath = join21(outDir, "candidate.bundle");
+  let expectedPriorHead;
+  if (roleScope === "review" || roleScope === "fix" || roleScope === "pr-writer") {
+    if (!existsSync13(checkpointPath)) {
+      return failClosed(`Role scope "${roleScope}" requires a prior checkpoint.json in "${outDir}".`);
+    }
+    if (!existsSync13(candidateBundlePath)) {
+      return failClosed(`Role scope "${roleScope}" requires a prior candidate.bundle in "${outDir}".`);
+    }
+    const parsedCp = readCheckpointJsonFile(checkpointPath);
+    if (!parsedCp.ok) {
+      return failClosed(`Invalid prior checkpoint.json: ${parsedCp.reason}`);
+    }
+    if (parsedCp.record.headSha === null) {
+      return failClosed(`Prior checkpoint.json for role scope "${roleScope}" has null headSha.`);
+    }
+    expectedPriorHead = parsedCp.record.headSha;
+  }
+  const runtime5 = config2.container.runtime;
+  const image = config2.container.image ?? DEFAULT_SANDBOX_IMAGE;
+  const effectiveConfig = { ...config2, container: { ...config2.container, runtime: runtime5, image } };
+  const exec3 = createContainerCliExec();
+  const info3 = await exec3({
+    command: runtime5,
+    args: ["info"],
+    env: containerCliEnvironment(env),
+    timeoutMs: RUNTIME_QUERY_MS2
+  });
+  if (info3.exitCode !== 0) {
+    return failClosed(
+      `${runtime5} is not available for live Engineer: ${info3.error ?? (info3.lines.slice(-1).join("") || "`info` failed")}.`
+    );
+  }
+  const workDir = mkdtempSync6(join21(tmpdir8(), "sandcastle-live-engineer-"));
+  try {
+    const unpacked = await unpackEngineerOrigin({
+      workDir,
+      baseBundlePath: join21(outDir, "repo-base.bundle"),
+      baseBranch: plan.baseBranch,
+      baseSha: plan.baseSha,
+      ...existsSync13(candidateBundlePath) ? {
+        candidateBundlePath,
+        branch: plan.branch,
+        ...expectedPriorHead === void 0 ? {} : { expectedHeadSha: expectedPriorHead }
+      } : {}
+    });
+    if (!unpacked.ok) {
+      return failClosed(unpacked.reason);
+    }
+    const bundledSandboxEnv = await gitTry(["-c", "core.hooksPath=/dev/null", "show", `${plan.baseSha}:.sandcastle/.env`], {
+      cwd: unpacked.originDir
+    });
+    if (bundledSandboxEnv.code === 0) {
+      const envProblems = checkSandboxEnvFile(bundledSandboxEnv.stdout, effectiveConfig.registry);
+      if (envProblems.length > 0) {
+        return failClosed(envProblems.join(" "));
+      }
+    }
+    const instructions = await gitTry(["-c", "core.hooksPath=/dev/null", "show", `${plan.baseSha}:AGENTS.md`], {
+      cwd: unpacked.originDir
+    });
+    const scopedRoles = rolesForEngineerScope(roleScope, effectiveConfig);
+    const activeHarnesses = [
+      ...new Set(
+        scopedRoles.map((role) => effectiveConfig.roles[role]?.harness).filter((h2) => h2 !== void 0)
+      )
+    ];
+    const hostEnv = liveHostEnvForHarnesses(env, activeHarnesses, effectiveConfig.registry);
+    if (env === process.env) {
+      for (const name of allProviderCredentialNames(effectiveConfig.registry)) {
+        Reflect.deleteProperty(process.env, name);
+      }
+    }
+    const user = hostContainerUser();
+    const sandboxRunner = createContainerSandboxRunner({
+      runtime: runtime5,
+      exec: exec3,
+      hostEnv: env,
+      ...user === void 0 ? {} : { user }
+    });
+    const checkRunner = createContainerCheckRunner({
+      runtime: runtime5,
+      image,
+      exec: exec3,
+      hostEnv: env,
+      resources: effectiveConfig.container.resources,
+      selinuxLabel: runtime5 === "podman",
+      ...user === void 0 ? {} : { user }
+    });
+    const probeDir = await createProbeDir2(workDir);
+    const authority = createLiveProofAuthority("live-sandbox-adapter");
+    const probe = createLiveSandboxProbe({
+      repoDir: probeDir,
+      config: effectiveConfig,
+      runner: sandboxRunner,
+      branchPrefix: "probe",
+      authority
+    });
+    const policy = queuePolicyFromConfig(effectiveConfig);
+    const tracker = createOfflineTicketTracker(effectiveConfig.tracker.type, plan.repositoryId, ticketContext);
+    const noopWriter = {
+      setStage: (ticketId, stage) => Promise.resolve({ ticketId, stage, changed: false, addedLabels: [], removedLabels: [] }),
+      postHandover: (ticketId) => Promise.resolve({ ticketId })
+    };
+    const checkpoints = createArtifactCheckpointStore(checkpointPath);
+    const planBase = { branch: plan.baseBranch, sha: plan.baseSha };
+    const result2 = await runTicket({
+      mode: "live",
+      repositoryId: plan.repositoryId,
+      ticketId: plan.ticketId,
+      runId: plan.runId,
+      config: effectiveConfig,
+      queuePolicy: policy,
+      roleScope,
+      stopAfterPrCopy: roleScope === "all" || roleScope === "pr-writer" || roleScope === "review" && effectiveConfig.prCopyMode === "deterministic",
+      tracker,
+      writer: brandLiveWriter(noopWriter),
+      verifyLiveProof: authority.verifyPreflightProof,
+      workspace: gitWorkspace({
+        repoDir: unpacked.repoDir,
+        worktreeRoot: join21(workDir, "worktrees"),
+        branchPrefix: policy.branchPrefix,
+        checkCommand,
+        checkLimitMs: effectiveConfig.checks.timeoutMs,
+        checkRunner,
+        runAgent: agentRunner(effectiveConfig, sandboxRunner)
+      }),
+      checkpoints,
+      secrets,
+      preflight: {
+        kind: "run",
+        hostEnv,
+        probe,
+        verifyRoleProof: authority.verifyRoleProof,
+        mintPreflightProof: authority.mintPreflightProof
+      },
+      prompt: {
+        skills: loadBundledSkills(),
+        checkCommand,
+        ...instructions.code === 0 ? { repoInstructions: instructions.stdout } : {}
+      },
+      selectTicket: (snapshot, ticketId) => {
+        const ticket = snapshot.tickets.find((candidate) => candidate.id === ticketId);
+        if (ticket === void 0) {
+          return { ok: false, reason: `Planned ticket "${ticketId}" was not found in ticket-context.json.` };
+        }
+        return { ok: true, ticket, base: planBase };
+      }
+    });
+    const finalCheckpoint = result2.outcome !== "refused" ? result2.checkpoint : void 0;
+    if (finalCheckpoint !== void 0) {
+      writeJsonAtomic2(checkpointPath, finalCheckpoint);
+    }
+    const succeeded = result2.outcome === "approved" || result2.outcome === "ready-for-review" || result2.outcome === "needs-fix" || result2.outcome === "published";
+    const branchRefCheck = await gitTry(
+      ["-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "--quiet", `refs/heads/${plan.branch}^{commit}`],
+      { cwd: unpacked.originDir }
+    );
+    if (branchRefCheck.code === 0) {
+      const exported = await exportCandidateBundle({
+        originDir: unpacked.originDir,
+        branch: plan.branch,
+        bundlePath: candidateBundlePath
+      });
+      if (!exported.ok && succeeded) {
+        return failClosed(`Failed to export candidate.bundle: ${exported.reason}`);
+      }
+    } else if (succeeded) {
+      return failClosed(`Expected branch "${plan.branch}" was not present in Engineer origin after ${roleScope}.`);
+    }
+    const checkEvidencePath = join21(outDir, "check-evidence.json");
+    const ranChecksInScope = roleScope === "all" || roleScope === "implement" || roleScope === "fix";
+    const check2 = extractCheckOutcome(result2);
+    if (ranChecksInScope || !existsSync13(checkEvidencePath)) {
+      const headSha2 = result2.outcome === "refused" ? null : result2.head;
+      writeJsonAtomic2(
+        checkEvidencePath,
+        redactJson(
+          {
+            outcome: result2.outcome,
+            roleScope,
+            provider: provider ?? plan.providerTopology.singleProvider ?? effectiveConfig.roles.implement.harness,
+            branch: plan.branch,
+            baseBranch: plan.baseBranch,
+            baseSha: plan.baseSha,
+            headSha: headSha2,
+            checkCommand,
+            ...check2 === void 0 ? {} : { check: check2 }
+          },
+          secrets
+        )
+      );
+    }
+    const review = extractReviewRecord(result2, effectiveConfig);
+    if (review !== void 0) {
+      writeJsonAtomic2(join21(outDir, "review-record.json"), redactJson(review, secrets));
+    }
+    const approved = result2.outcome === "approved" || result2.outcome === "published";
+    const needsFix = result2.outcome === "needs-fix";
+    writeOutputs2({
+      outcome: result2.outcome,
+      approved: approved ? "true" : "false",
+      needs_fix: needsFix ? "true" : "false",
+      checkpoint_path: existsSync13(checkpointPath) ? checkpointPath : ""
+    });
+    const markdown = [
+      `## Sandcastle engineer (${roleScope}, ${result2.displayId})`,
+      "",
+      ...describeResult(result2, secrets, policy.labels),
+      ""
+    ].join("\n");
+    return {
+      exitCode: succeeded ? 0 : 1,
+      stdout: succeeded ? markdown : `${errorCommand(`Live Engineer (${roleScope}) finished with outcome "${result2.outcome}".`)}${markdown}`,
+      stderr: ""
+    };
+  } finally {
+    removeTree(workDir);
+  }
+};
+
 // src/action/stages.ts
 var actionInput = (env, name) => {
   const value2 = env[`INPUT_${name.toUpperCase()}`]?.trim();
@@ -92059,14 +93136,14 @@ var writeOutputs = (env, outputs) => {
   }
 };
 var writeJsonFile = (filePath, value2) => {
-  mkdirSync7(resolve10(filePath, ".."), { recursive: true });
-  writeFileSync6(filePath, `${JSON.stringify(value2, null, 2)}
+  mkdirSync9(resolve11(filePath, ".."), { recursive: true });
+  writeFileSync7(filePath, `${JSON.stringify(value2, null, 2)}
 `, "utf8");
 };
 var CONFIG_SNAPSHOT_FILENAME = "runner-config.json";
 var writeConfigSnapshot = (outDir, sourcePath) => {
-  const raw = sourcePath === void 0 ? { schemaVersion: CONFIG_SCHEMA_VERSION } : JSON.parse(readFileSync11(sourcePath, "utf8"));
-  writeJsonFile(join21(outDir, CONFIG_SNAPSHOT_FILENAME), raw);
+  const raw = sourcePath === void 0 ? { schemaVersion: CONFIG_SCHEMA_VERSION } : JSON.parse(readFileSync12(sourcePath, "utf8"));
+  writeJsonFile(join23(outDir, CONFIG_SNAPSHOT_FILENAME), raw);
 };
 var configIssuesResult = (issues) => {
   const lines = issues.map((i2) => `[${i2.code}] ${i2.path || "<root>"}: ${i2.message}`);
@@ -92074,8 +93151,8 @@ var configIssuesResult = (issues) => {
 ` };
 };
 var loadStageConfig = (cwd, configPath, artifactDir) => {
-  const snapshotDir = configPath === void 0 && artifactDir !== void 0 ? resolve10(cwd, artifactDir) : void 0;
-  if (snapshotDir === void 0 || !existsSync12(join21(snapshotDir, CONFIG_SNAPSHOT_FILENAME))) {
+  const snapshotDir = configPath === void 0 && artifactDir !== void 0 ? resolve11(cwd, artifactDir) : void 0;
+  if (snapshotDir === void 0 || !existsSync14(join23(snapshotDir, CONFIG_SNAPSHOT_FILENAME))) {
     const loaded3 = loadRunnerConfig({
       rootDir: cwd,
       allowMissingDefaults: configPath === void 0,
@@ -92085,9 +93162,9 @@ var loadStageConfig = (cwd, configPath, artifactDir) => {
   }
   const loaded2 = loadRunnerConfig({ rootDir: snapshotDir, configPath: CONFIG_SNAPSHOT_FILENAME });
   if (!loaded2.ok) return { ok: false, result: configIssuesResult(loaded2.issues) };
-  const planFile = join21(snapshotDir, "delivery-plan.json");
-  if (existsSync12(planFile)) {
-    const parsed = parseDeliveryPlan(JSON.parse(readFileSync11(planFile, "utf8")));
+  const planFile = join23(snapshotDir, "delivery-plan.json");
+  if (existsSync14(planFile)) {
+    const parsed = parseDeliveryPlan(JSON.parse(readFileSync12(planFile, "utf8")));
     if (!parsed.ok) {
       return { ok: false, result: { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsed.reason}`), stderr: "" } };
     }
@@ -92122,7 +93199,7 @@ var parseRoleScope = (raw) => {
   }
   throw new Error(`Invalid role-scope "${value2}". Use one of: ${ENGINEER_ROLE_SCOPES.join(", ")}.`);
 };
-var planOutputs = (plan, planPath) => ({
+var planOutputs = (plan, config2, planPath) => ({
   should_run: plan.shouldRun ? "true" : "false",
   ticket_id: plan.ticketId ?? "",
   branch: plan.branch ?? "",
@@ -92135,6 +93212,8 @@ var planOutputs = (plan, planPath) => ({
   fix_provider: plan.providerTopology.roleProviders.fix,
   pr_writer_provider: plan.providerTopology.roleProviders.prWriter ?? "",
   stack_mode: plan.stackMode,
+  // Settle Ticket reads this instead of the plan artifact, so it still works if that upload failed.
+  tracker_config: JSON.stringify(config2.tracker),
   ...planPath === void 0 ? {} : { plan_path: planPath }
 });
 var readHeadSha = async (cwd) => {
@@ -92144,18 +93223,23 @@ var readHeadSha = async (cwd) => {
 };
 var createBaseBundle = async (options) => {
   const { cwd, bundlePath, baseBranch, baseSha, token } = options;
+  const authEnv = gitHttpAuthEnv(token);
+  const authOpts = Object.keys(authEnv).length === 0 ? {} : { env: authEnv };
+  const shallow = await gitTry(["rev-parse", "--is-shallow-repository"], { cwd });
+  if (shallow.code === 0 && shallow.stdout.trim() === "true") {
+    const unshallowed = await gitTry(["fetch", "--quiet", "--no-tags", "--unshallow", "origin"], { cwd, ...authOpts });
+    if (unshallowed.code !== 0) {
+      return {
+        ok: false,
+        reason: `Failed to unshallow checkout before creating base bundle: ${unshallowed.stderr.trim() || "git fetch --unshallow failed"}.`
+      };
+    }
+  }
   const hasBase = async () => (await gitTry(["cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
   if (!await hasBase()) {
-    const auth = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
     const fetched = await gitTry(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseBranch}`], {
       cwd,
-      ...token === "" ? {} : {
-        env: {
-          GIT_CONFIG_COUNT: "1",
-          GIT_CONFIG_KEY_0: "http.extraHeader",
-          GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}`
-        }
-      }
+      ...authOpts
     });
     if (!await hasBase()) {
       return {
@@ -92237,12 +93321,12 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       stackMode: config2.stack.mode,
       autoDrain: config2.stack.autoDrain
     };
-    const planPath2 = artifactDir !== void 0 ? join21(resolve10(cwd, artifactDir), "delivery-plan.json") : void 0;
+    const planPath2 = artifactDir !== void 0 ? join23(resolve11(cwd, artifactDir), "delivery-plan.json") : void 0;
     if (planPath2 !== void 0) {
       writeJsonFile(planPath2, plan2);
-      writeConfigSnapshot(resolve10(planPath2, ".."), loadedConfig.sourcePath);
+      writeConfigSnapshot(resolve11(planPath2, ".."), loadedConfig.sourcePath);
     }
-    writeOutputs(env, planOutputs(plan2, planPath2));
+    writeOutputs(env, planOutputs(plan2, config2, planPath2));
     return { exitCode: 0, stdout: `${JSON.stringify(plan2, null, 2)}
 `, stderr: "" };
   }
@@ -92301,17 +93385,18 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       stackMode: config2.stack.mode,
       autoDrain: config2.stack.autoDrain
     };
-    const planPath2 = artifactDir !== void 0 ? join21(resolve10(cwd, artifactDir), "delivery-plan.json") : void 0;
+    const planPath2 = artifactDir !== void 0 ? join23(resolve11(cwd, artifactDir), "delivery-plan.json") : void 0;
     if (planPath2 !== void 0) {
       writeJsonFile(planPath2, plan2);
-      writeConfigSnapshot(resolve10(planPath2, ".."), loadedConfig.sourcePath);
+      writeConfigSnapshot(resolve11(planPath2, ".."), loadedConfig.sourcePath);
     }
-    writeOutputs(env, planOutputs(plan2, planPath2));
+    writeOutputs(env, planOutputs(plan2, config2, planPath2));
     return { exitCode: 0, stdout: `${JSON.stringify(plan2, null, 2)}
 `, stderr: "" };
   }
   const selected = preview.next;
   const selectedTicket = snapshot.tickets.find((t2) => t2.id === selected.id);
+  let loadedParent = null;
   if (selectedTicket !== void 0 && selectedTicket.parentId !== null) {
     const parent = await tracker.readParentSpec(selectedTicket.parentId);
     const parentValidation = validateParentSpecification(parent);
@@ -92322,12 +93407,21 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
         stderr: ""
       };
     }
+    loadedParent = parent;
   }
-  await tracker.setStage(selected.id, "implementing");
-  const numericId = /^\d+$/.test(selected.id) ? Number(selected.id) : 1;
-  const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(numericId);
-  const baseBranch = selected.action.kind === "start" ? selected.action.base.branch : snapshot.defaultBranch.status === "loaded" ? snapshot.defaultBranch.value.name : defaultBranch;
-  const baseSha = selected.action.kind === "start" ? selected.action.base.sha : snapshot.defaultBranch.status === "loaded" ? snapshot.defaultBranch.value.sha : await readHeadSha(cwd);
+  const comments = await tracker.readComments(selected.id);
+  const numericId = parseNumericIssueId(selected.id);
+  if (selected.action.kind !== "repair" && numericId === null) {
+    return {
+      exitCode: 1,
+      stdout: errorCommand(`Refused Plan & Claim: ticket ID "${selected.id}" does not contain a valid positive numeric issue identifier.`),
+      stderr: ""
+    };
+  }
+  const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(numericId, policy.branchPrefix);
+  const defaultBranchRef = snapshot.defaultBranch.status === "loaded" ? snapshot.defaultBranch.value : { name: defaultBranch, sha: await readHeadSha(cwd) };
+  const baseBranch = selected.action.kind === "start" ? selected.action.base.branch : defaultBranchRef.name;
+  const baseSha = selected.action.kind === "start" ? selected.action.base.sha : defaultBranchRef.sha;
   const plan = {
     schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
     mode: "live",
@@ -92348,17 +93442,37 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   };
   let planPath;
   if (artifactDir !== void 0) {
-    const outDir = resolve10(cwd, artifactDir);
-    mkdirSync7(outDir, { recursive: true });
-    planPath = join21(outDir, "delivery-plan.json");
+    const outDir = resolve11(cwd, artifactDir);
+    mkdirSync9(outDir, { recursive: true });
+    planPath = join23(outDir, "delivery-plan.json");
     writeJsonFile(planPath, plan);
     writeConfigSnapshot(outDir, loadedConfig.sourcePath);
-    const bundled = await createBaseBundle({ cwd, bundlePath: join21(outDir, "repo-base.bundle"), baseBranch, baseSha, token });
+    if (selectedTicket !== void 0) {
+      const ticketContext = {
+        schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
+        ticket: {
+          id: selectedTicket.id,
+          displayId: selectedTicket.displayId,
+          title: selectedTicket.title,
+          body: selectedTicket.body,
+          ...selectedTicket.url === void 0 ? {} : { url: selectedTicket.url },
+          state: selectedTicket.state,
+          labels: selectedTicket.labels,
+          parentId: selectedTicket.parentId
+        },
+        comments,
+        parent: loadedParent,
+        defaultBranch: defaultBranchRef
+      };
+      writeJsonFile(join23(outDir, "ticket-context.json"), ticketContext);
+    }
+    const bundled = await createBaseBundle({ cwd, bundlePath: join23(outDir, "repo-base.bundle"), baseBranch, baseSha, token });
     if (!bundled.ok) {
       return { exitCode: 1, stdout: errorCommand(bundled.reason), stderr: "" };
     }
   }
-  writeOutputs(env, planOutputs(plan, planPath));
+  await tracker.setStage(selected.id, "implementing");
+  writeOutputs(env, planOutputs(plan, config2, planPath));
   return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}
 `, stderr: "" };
 };
@@ -92373,8 +93487,8 @@ var runEngineerStage = async ({ cwd, env }) => {
   const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
   if (!loadedConfig.ok) return loadedConfig.result;
   const { config: config2 } = loadedConfig;
-  const envFilePath = join21(cwd, ".sandcastle", ".env");
-  const sandboxEnvFile = existsSync12(envFilePath) ? readFileSync11(envFilePath, "utf8") : void 0;
+  const envFilePath = join23(cwd, ".sandcastle", ".env");
+  const sandboxEnvFile = existsSync14(envFilePath) ? readFileSync12(envFilePath, "utf8") : void 0;
   const problems = validateEngineerContext({
     mode,
     env,
@@ -92388,11 +93502,11 @@ var runEngineerStage = async ({ cwd, env }) => {
   }
   let plan;
   if (planPath !== void 0) {
-    const resolvedPlan = resolve10(cwd, planPath);
-    if (!existsSync12(resolvedPlan)) {
+    const resolvedPlan = resolve11(cwd, planPath);
+    if (!existsSync14(resolvedPlan)) {
       return { exitCode: 1, stdout: errorCommand(`Delivery plan not found at "${resolvedPlan}".`), stderr: "" };
     }
-    const parsed = parseDeliveryPlan(JSON.parse(readFileSync11(resolvedPlan, "utf8")));
+    const parsed = parseDeliveryPlan(JSON.parse(readFileSync12(resolvedPlan, "utf8")));
     if (!parsed.ok) {
       return { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsed.reason}`), stderr: "" };
     }
@@ -92417,24 +93531,24 @@ var runEngineerStage = async ({ cwd, env }) => {
       const approved = result2.outcome === "approved" || result2.outcome === "published";
       let checkpointPath = "";
       if (artifactDir !== void 0) {
-        const outDir = resolve10(cwd, artifactDir);
-        mkdirSync7(outDir, { recursive: true });
+        const outDir = resolve11(cwd, artifactDir);
+        mkdirSync9(outDir, { recursive: true });
         const checkpoint = result2.outcome !== "refused" ? result2.checkpoint : void 0;
         if (checkpoint !== void 0) {
-          checkpointPath = join21(outDir, "checkpoint.json");
+          checkpointPath = join23(outDir, "checkpoint.json");
           writeJsonFile(checkpointPath, checkpoint);
         }
-        writeJsonFile(join21(outDir, "check-evidence.json"), {
+        writeJsonFile(join23(outDir, "check-evidence.json"), {
           outcome: result2.outcome,
           roleScope,
           provider: provider ?? plan?.providerTopology.singleProvider ?? config2.roles.implement.harness
         });
         const review = result2.outcome === "approved" || result2.outcome === "published" ? result2.review : result2.outcome === "blocked" ? result2.review : void 0;
         if (review !== void 0) {
-          writeJsonFile(join21(outDir, "review-record.json"), review);
+          writeJsonFile(join23(outDir, "review-record.json"), review);
         }
-        writeFileSync6(
-          join21(outDir, "candidate.diff"),
+        writeFileSync7(
+          join23(outDir, "candidate.diff"),
           `# Simulated candidate diff (${result2.displayId}, outcome: ${result2.outcome})
 `,
           "utf8"
@@ -92459,18 +93573,28 @@ var runEngineerStage = async ({ cwd, env }) => {
       factory.cleanup();
     }
   }
-  writeOutputs(env, { outcome: "not-implemented", approved: "false", needs_fix: "false", checkpoint_path: "" });
-  const message = `Live Engineer (${roleScope}) is not implemented yet in the bundled GitHub Action. Use mode: simulated in CI, or run live delivery on your own machine with \`sandcastle-runner run --profile local\`.`;
-  return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
-` };
+  return runLiveEngineer({
+    cwd,
+    env,
+    config: config2,
+    plan,
+    roleScope,
+    ...provider !== void 0 ? { provider } : {},
+    ...artifactDir !== void 0 ? { artifactDir } : {},
+    writeOutputs: (outputs) => {
+      writeOutputs(env, outputs);
+    }
+  });
 };
-var runPublishStage = async ({ cwd, env, fetchFn }) => {
+var runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
   const mode = parseMode(actionInput(env, "mode"));
   const configPath = actionInput(env, "config-path");
   const checkpointInput = actionInput(env, "checkpoint-path");
+  const planInput = actionInput(env, "plan-path");
   const artifactDir = actionInput(env, "artifact-dir");
   const repo = actionInput(env, "repo");
-  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  const trustedPlanDir = planInput !== void 0 ? dirname9(resolve11(cwd, planInput)) : void 0;
+  const loadedConfig = loadStageConfig(cwd, configPath, trustedPlanDir ?? artifactDir);
   if (!loadedConfig.ok) return loadedConfig.result;
   const { config: config2 } = loadedConfig;
   const problems = validatePublishContext({ env, registry: config2.registry });
@@ -92478,11 +93602,11 @@ var runPublishStage = async ({ cwd, env, fetchFn }) => {
     return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}
 ` };
   }
-  const resolvedCheckpoint = checkpointInput !== void 0 ? resolve10(cwd, checkpointInput) : artifactDir !== void 0 ? join21(resolve10(cwd, artifactDir), "checkpoint.json") : void 0;
+  const resolvedCheckpoint = checkpointInput !== void 0 ? resolve11(cwd, checkpointInput) : artifactDir !== void 0 ? join23(resolve11(cwd, artifactDir), "checkpoint.json") : void 0;
   if (mode === "simulated") {
     let record;
-    if (resolvedCheckpoint !== void 0 && existsSync12(resolvedCheckpoint)) {
-      const parsed = parseCheckpointRecord(JSON.parse(readFileSync11(resolvedCheckpoint, "utf8")));
+    if (resolvedCheckpoint !== void 0 && existsSync14(resolvedCheckpoint)) {
+      const parsed = parseCheckpointRecord(JSON.parse(readFileSync12(resolvedCheckpoint, "utf8")));
       if (!parsed.ok) {
         return { exitCode: 1, stdout: errorCommand(`Invalid checkpoint: ${parsed.reason}`), stderr: "" };
       }
@@ -92503,6 +93627,106 @@ var runPublishStage = async ({ cwd, env, fetchFn }) => {
   }
   if (resolvedCheckpoint === void 0) {
     return { exitCode: 1, stdout: errorCommand("Missing checkpoint-path or artifact-dir for Publish stage."), stderr: "" };
+  }
+  if (!existsSync14(resolvedCheckpoint)) {
+    return { exitCode: 1, stdout: errorCommand(`Checkpoint file not found at "${resolvedCheckpoint}".`), stderr: "" };
+  }
+  let parsedCheckpoint;
+  try {
+    parsedCheckpoint = parseCheckpointRecord(JSON.parse(readFileSync12(resolvedCheckpoint, "utf8")));
+  } catch (error3) {
+    return {
+      exitCode: 1,
+      stdout: errorCommand(`Invalid JSON in checkpoint: ${error3 instanceof Error ? error3.message : String(error3)}`),
+      stderr: ""
+    };
+  }
+  if (!parsedCheckpoint.ok) {
+    return { exitCode: 1, stdout: errorCommand(`Invalid checkpoint: ${parsedCheckpoint.reason}`), stderr: "" };
+  }
+  const checkpoint = parsedCheckpoint.record;
+  const approval = checkpoint.reviewState?.approvedEvidence;
+  if (approval === void 0 || checkpoint.prCopyState === void 0 || checkpoint.headSha === null) {
+    const message = "Checkpoint does not contain approved review evidence, PR copy, and a valid headSha.";
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-approval" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
+` };
+  }
+  const resolvedArtifactDir = artifactDir !== void 0 ? resolve11(cwd, artifactDir) : dirname9(resolvedCheckpoint);
+  const planFile = planInput !== void 0 ? resolve11(cwd, planInput) : join23(resolvedArtifactDir, "delivery-plan.json");
+  if (!existsSync14(planFile)) {
+    const message = `Missing delivery-plan.json at "${planFile}". Publish requires the planned base commit from Plan & Claim.`;
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "missing-plan" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
+` };
+  }
+  let parsedPlan;
+  try {
+    parsedPlan = parseDeliveryPlan(JSON.parse(readFileSync12(planFile, "utf8")));
+  } catch (error3) {
+    const message = `Invalid JSON in delivery plan: ${error3 instanceof Error ? error3.message : String(error3)}`;
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
+` };
+  }
+  if (!parsedPlan.ok) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsedPlan.reason}`), stderr: "" };
+  }
+  const plan = parsedPlan.plan;
+  if (!plan.shouldRun || plan.baseBranch === void 0 || plan.baseSha === void 0 || plan.branch === void 0 || plan.ticketId === void 0) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand("Delivery plan is incomplete for Publish stage."), stderr: "" };
+  }
+  if (plan.repositoryId.toLowerCase() !== checkpoint.repositoryId.toLowerCase() || plan.ticketId !== checkpoint.ticketId || plan.branch !== checkpoint.branch || plan.baseBranch !== checkpoint.baseBranch || plan.baseSha !== checkpoint.baseSha || plan.policyDigest !== void 0 && plan.policyDigest !== checkpoint.policyDigest) {
+    const message = "Checkpoint does not match the planned ticket, branch, base commit, or policy digest.";
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "plan-mismatch" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
+` };
+  }
+  const plannedBaseBranch = plan.baseBranch;
+  const plannedBaseSha = plan.baseSha;
+  const defaultBranch = plan.defaultBranch;
+  const approvalCheck = validateReviewApproval(approval, {
+    baseBranch: plannedBaseBranch,
+    baseSha: plannedBaseSha,
+    headSha: checkpoint.headSha,
+    policyDigest: checkpoint.policyDigest
+  });
+  if (!approvalCheck.valid) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: approvalCheck.reasonCode });
+    return { exitCode: 1, stdout: errorCommand(approvalCheck.detail), stderr: `${approvalCheck.detail}
+` };
+  }
+  const targetRepo = repo ?? env.GITHUB_REPOSITORY ?? checkpoint.repositoryId;
+  const serverUrl = (env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "");
+  const remoteUrl = gitRemoteUrl ?? `${serverUrl}/${targetRepo}.git`;
+  const publishToken = (env.GITHUB_PUBLISH_TOKEN ?? env.GITHUB_TOKEN ?? "").trim();
+  if (gitRemoteUrl === void 0 && publishToken === "") {
+    const message = "Missing GitHub publish token: set GITHUB_PUBLISH_TOKEN (or GITHUB_TOKEN).";
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "publish-api-error" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
+` };
+  }
+  const bundlePath = join23(resolvedArtifactDir, "candidate.bundle");
+  const trustedBaseBundlePath = join23(dirname9(planFile), "repo-base.bundle");
+  const fallbackBaseBundlePath = join23(resolvedArtifactDir, "repo-base.bundle");
+  const baseBundlePath = existsSync14(trustedBaseBundlePath) ? trustedBaseBundlePath : existsSync14(fallbackBaseBundlePath) ? fallbackBaseBundlePath : void 0;
+  const pushed = await importAndPushCandidateBundle({
+    bundlePath,
+    ...baseBundlePath !== void 0 ? { baseBundlePath } : {},
+    branch: checkpoint.branch,
+    baseBranch: plannedBaseBranch,
+    baseSha: plannedBaseSha,
+    defaultBranch,
+    expectedHeadSha: checkpoint.headSha,
+    remoteUrl,
+    ...publishToken === "" ? {} : { token: publishToken }
+  });
+  if (!pushed.ok) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: pushed.code });
+    return { exitCode: 1, stdout: errorCommand(pushed.reason), stderr: `${pushed.reason}
+` };
   }
   const result2 = await runPublishCommand(
     ["--checkpoint", resolvedCheckpoint, ...optionalFlag2("--repo", repo), "--json"],
@@ -92539,10 +93763,10 @@ var runReportStage = async ({ cwd, env, fetchFn }) => {
     return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}
 ` };
   }
-  const resolvedCheckpoint = checkpointInput !== void 0 ? resolve10(cwd, checkpointInput) : artifactDir !== void 0 ? join21(resolve10(cwd, artifactDir), "checkpoint.json") : void 0;
+  const resolvedCheckpoint = checkpointInput !== void 0 ? resolve11(cwd, checkpointInput) : artifactDir !== void 0 ? join23(resolve11(cwd, artifactDir), "checkpoint.json") : void 0;
   if (mode === "simulated") {
-    if (resolvedCheckpoint !== void 0 && existsSync12(resolvedCheckpoint)) {
-      const parsed = parseCheckpointRecord(JSON.parse(readFileSync11(resolvedCheckpoint, "utf8")));
+    if (resolvedCheckpoint !== void 0 && existsSync14(resolvedCheckpoint)) {
+      const parsed = parseCheckpointRecord(JSON.parse(readFileSync12(resolvedCheckpoint, "utf8")));
       if (!parsed.ok) {
         return { exitCode: 1, stdout: errorCommand(`Invalid checkpoint: ${parsed.reason}`), stderr: "" };
       }
@@ -92573,6 +93797,108 @@ var runReportStage = async ({ cwd, env, fetchFn }) => {
   }
   writeOutputs(env, { outcome: "reported" });
   return result2;
+};
+var actionsRunUrl = (env, repo) => {
+  const runId = env.GITHUB_RUN_ID;
+  if (repo === void 0 || runId === void 0 || runId === "") return void 0;
+  const serverUrl = (env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "");
+  const attempt4 = env.GITHUB_RUN_ATTEMPT;
+  return `${serverUrl}/${repo}/actions/runs/${runId}${attempt4 === void 0 || attempt4 === "" ? "" : `/attempts/${attempt4}`}`;
+};
+var runSettleStage = async ({ cwd, env, fetchFn }) => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const ticketId = actionInput(env, "ticket");
+  const repo = actionInput(env, "repo") ?? env.GITHUB_REPOSITORY;
+  if (ticketId === void 0) {
+    return { exitCode: 1, stdout: errorCommand("Missing ticket: Settle Ticket needs the ticket ID from Plan & Claim."), stderr: "" };
+  }
+  const displayId = /^\d+$/.test(ticketId) ? `#${ticketId}` : ticketId;
+  const secrets = secretValuesFrom(env);
+  let labels = resolveLabelVocabulary();
+  let stage = "blocked";
+  const unsettled = (reason) => {
+    const label2 = stageLabelFor(stage, labels);
+    return errorCommand(
+      `Ticket ${displayId} could not be labelled "${label2}". Add "${label2}" by hand and remove any other stage label, such as "${labels.implementing}". Until then the queue may refuse every other ticket. Cause: ${reason}`
+    );
+  };
+  const refuse = (reason) => ({ exitCode: 1, stdout: unsettled(reason), stderr: "" });
+  const parsedJobs = parseSettleJobs(actionInput(env, "job-results") ?? "");
+  if (!parsedJobs.ok) return refuse(`${parsedJobs.reason}.`);
+  const settlement = decideSettlement(parsedJobs.jobs);
+  stage = settlement.stage;
+  let trackerConfig;
+  try {
+    trackerConfig = JSON.parse(actionInput(env, "tracker-config") ?? "");
+  } catch {
+    return refuse("the tracker settings from Plan & Claim are missing or are not valid JSON.");
+  }
+  const parsedConfig = parseRunnerConfig({ schemaVersion: CONFIG_SCHEMA_VERSION, tracker: trackerConfig });
+  if (!parsedConfig.ok) return refuse(parsedConfig.issues.map((issue) => issue.message).join(" "));
+  const { config: config2 } = parsedConfig;
+  labels = resolveLabelVocabulary(config2.tracker);
+  const label = stageLabelFor(stage, labels);
+  const problems = validateSettleContext({ env, registry: config2.registry });
+  if (problems.length > 0) return refuse(problems.join(" "));
+  const branch = parsedJobs.jobs.planClaim.outputs.branch;
+  const runUrl = actionsRunUrl(env, repo);
+  const handover = (labelError2) => settlement.stage === "blocked" ? renderSettleHandover(settlement, {
+    displayId,
+    labels,
+    secrets,
+    ...typeof branch === "string" && branch !== "" ? { branch } : {},
+    ...runUrl === void 0 ? {} : { runUrl },
+    ...labelError2 === void 0 ? {} : { labelError: labelError2 }
+  }) : void 0;
+  if (mode === "simulated") {
+    writeOutputs(env, { outcome: `simulated-${settlement.stage}` });
+    const comment2 = handover();
+    const plan = `Simulated: would label ticket ${displayId} "${label}"${comment2 === void 0 ? " and post no comment" : " and post this comment"}.
+`;
+    return { exitCode: 0, stdout: comment2 === void 0 ? plan : `${plan}
+${comment2}`, stderr: "" };
+  }
+  if (config2.tracker.type === "local-markdown") {
+    writeOutputs(env, { outcome: "skipped" });
+    const notice = `Ticket ${displayId} was not updated: local-markdown tickets are files in your checkout, which this job does not have. Set its label to "${label}" in the ticket file.`;
+    return { exitCode: 0, stdout: annotationCommand("notice", notice), stderr: "" };
+  }
+  let tracker;
+  try {
+    tracker = createTrackerFromConfig({
+      config: config2,
+      cwd,
+      env,
+      ...repo === void 0 ? {} : { repo },
+      defaultBranch: () => Promise.resolve(missing("not used to settle a ticket")),
+      ...fetchFn !== void 0 ? { fetchFn } : {}
+    });
+  } catch (error3) {
+    return refuse(errorMessage(error3));
+  }
+  let labelError;
+  try {
+    await tracker.setStage(ticketId, stage);
+  } catch (error3) {
+    labelError = errorMessage(error3);
+  }
+  let stdout2 = labelError === void 0 ? `Labelled ticket ${displayId} "${label}".
+` : unsettled(labelError);
+  const comment = handover(labelError);
+  if (comment !== void 0) {
+    try {
+      await tracker.postHandover(ticketId, comment);
+      stdout2 += `Posted a handover comment on ticket ${displayId}.
+`;
+    } catch (error3) {
+      stdout2 += annotationCommand(
+        "warning",
+        `Ticket ${displayId} has no comment explaining why it is blocked, because posting it failed: ${errorMessage(error3)}`
+      );
+    }
+  }
+  writeOutputs(env, { outcome: labelError === void 0 ? settlement.stage : "label-failed" });
+  return { exitCode: labelError === void 0 ? 0 : 1, stdout: stdout2, stderr: "" };
 };
 var RUNNER_INJECTED_ACTION_TOKENS = ["ACTIONS_RUNTIME_TOKEN"];
 var runPreflightStage = async ({ cwd, env }) => {
@@ -92728,23 +94054,24 @@ var STAGES = {
   engineer: runEngineerStage,
   publish: runPublishStage,
   report: runReportStage,
+  settle: runSettleStage,
   preflight: runPreflightStage,
   simulate: runSimulateStage,
   stack: runStackStage
 };
 var runActionStage = async (context5) => {
+  const secrets = secretValuesFrom(context5.env);
   const name = actionInput(context5.env, "stage") ?? "";
   const stage = Object.hasOwn(STAGES, name) ? STAGES[name] : void 0;
   const failed2 = (message) => ({
     exitCode: 1,
-    stdout: errorCommand(sanitise(message, secretValuesFrom(context5.env), 1e3)),
+    stdout: errorCommand(sanitise(message, secrets, 1e3)),
     stderr: ""
   });
   if (stage === void 0) {
     return failed2(`Unknown stage "${name}". Use one of: ${ACTION_STAGES.join(", ")}.`);
   }
   try {
-    const secrets = secretValuesFrom(context5.env);
     const result2 = await stage(context5);
     return { ...result2, stdout: redactSecrets(result2.stdout, secrets), stderr: redactSecrets(result2.stderr, secrets) };
   } catch (error3) {

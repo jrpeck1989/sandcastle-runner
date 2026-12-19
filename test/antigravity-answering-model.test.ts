@@ -34,12 +34,22 @@ describe("withAnsweringModelReport", () => {
     rmSync(home, { recursive: true, force: true });
   });
 
+  /**
+   * `agy` writes its store while it runs, but these fixtures exist beforehand. Date them ahead, or a
+   * clock second ticking over before the run starts makes the reader skip them as leftovers.
+   */
+  const markWrittenDuringRun = (path: string): void => {
+    const soon = Date.now() / 1_000 + 60;
+    utimesSync(path, soon, soon);
+  };
+
   const writeConversation = (id: string, rows: readonly Buffer[]): string => {
     const path = join(store, `${id}.db`);
     const db = new DatabaseSync(path);
     db.exec("CREATE TABLE gen_metadata (idx integer, data blob, size integer NOT NULL DEFAULT 0, PRIMARY KEY (idx))");
     rows.forEach((data, idx) => db.prepare("INSERT INTO gen_metadata (idx, data) VALUES (?, ?)").run(idx, data));
     db.close();
+    markWrittenDuringRun(path);
     return path;
   };
 
@@ -81,6 +91,7 @@ describe("withAnsweringModelReport", () => {
 
   it("says why when the store is missing, unreadable, or Node is not installed", () => {
     writeFileSync(join(store, "c-bad.db"), "not a database");
+    markWrittenDuringRun(join(store, "c-bad.db"));
     expect(run("true").events).toEqual([
       { event: "sandcastle.answering_model", conversation_id: "c-bad", error: expect.stringContaining("could not read") as string },
     ]);

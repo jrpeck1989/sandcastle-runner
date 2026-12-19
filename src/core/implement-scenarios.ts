@@ -507,6 +507,15 @@ export const describeResult = (
       "- Next: PR copy & publication.",
     ];
   }
+  if (result.outcome === "needs-fix") {
+    return [
+      `**Needs fix.** \`${result.branch}\` at \`${shortSha(result.head)}\` has ${String(result.remainingFindings.length)} review finding(s) to address.`,
+      "",
+      `- Base: \`${result.base.branch}\` at \`${shortSha(result.base.sha)}\`.`,
+      `- Remaining findings: ${result.remainingFindings.map((f) => `\`${f.id}\``).join(", ") || "none"}.`,
+      "- Next: bounded fix cycle.",
+    ];
+  }
   if (result.outcome === "ready-for-review") {
     return [
       `**Ready for review.** \`${result.branch}\` at \`${shortSha(result.head)}\` passed verification and is published.`,
