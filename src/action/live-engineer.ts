@@ -88,24 +88,26 @@ const writeJsonAtomic = (filePath: string, value: unknown): void => {
   renameSync(tempPath, filePath);
 };
 
+const readCheckpointJsonFile = (
+  checkpointPath: string,
+): { readonly ok: true; readonly record: CheckpointRecord } | { readonly ok: false; readonly reason: string } => {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(checkpointPath, "utf8")) as unknown;
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `Invalid JSON in checkpoint.json: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  return parseCheckpointRecord(raw);
+};
+
 const createArtifactCheckpointStore = (checkpointPath: string): CheckpointStore => ({
-  load: (repositoryId, ticketId) => {
+  load: () => {
     if (!existsSync(checkpointPath)) return Promise.resolve(null);
-    let raw: unknown;
-    try {
-      raw = JSON.parse(readFileSync(checkpointPath, "utf8")) as unknown;
-    } catch (error) {
-      return Promise.reject(
-        new Error(`Corrupt checkpoint at ${checkpointPath}: ${error instanceof Error ? error.message : String(error)}`),
-      );
-    }
-    const parsed = parseCheckpointRecord(raw);
-    if (!parsed.ok) {
-      return Promise.reject(new Error(`Invalid checkpoint at ${checkpointPath}: ${parsed.reason}`));
-    }
-    if (parsed.record.repositoryId !== repositoryId || parsed.record.ticketId !== ticketId) {
-      return Promise.resolve(parsed.record);
-    }
+    const parsed = readCheckpointJsonFile(checkpointPath);
+    if (!parsed.ok) return Promise.reject(new Error(`Invalid checkpoint at ${checkpointPath}: ${parsed.reason}`));
     return Promise.resolve(parsed.record);
   },
   save: (record) => {
@@ -175,9 +177,7 @@ const redactJson = <T>(value: T, secrets: readonly string[]): T =>
 
 const extractCheckOutcome = (result: RunTicketResult): CheckOutcome | undefined => {
   if (result.outcome === "refused") return undefined;
-  if (result.outcome === "blocked") return result.check ?? undefined;
-  if (result.outcome === "ready-for-review") return result.check;
-  return result.check;
+  return result.check ?? undefined;
 };
 
 const extractReviewRecord = (result: RunTicketResult, config: ResolvedRunnerConfig): ReviewRecord | undefined => {
@@ -272,13 +272,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
     if (!existsSync(candidateBundlePath)) {
       return failClosed(`Role scope "${roleScope}" requires a prior candidate.bundle in "${outDir}".`);
     }
-    let rawCp: unknown;
-    try {
-      rawCp = JSON.parse(readFileSync(checkpointPath, "utf8")) as unknown;
-    } catch (error) {
-      return failClosed(`Invalid JSON in checkpoint.json: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    const parsedCp = parseCheckpointRecord(rawCp);
+    const parsedCp = readCheckpointJsonFile(checkpointPath);
     if (!parsedCp.ok) {
       return failClosed(`Invalid prior checkpoint.json: ${parsedCp.reason}`);
     }
@@ -470,10 +464,12 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       return failClosed(`Expected branch "${plan.branch}" was not present in Engineer origin after ${roleScope}.`);
     }
 
-    // Write check evidence (preserving prior verified evidence when review/pr-writer did not re-run checks).
+    // Write check evidence when this scope ran verification checks (`all`, `implement`, `fix`),
+    // preserving prior verified check evidence during read-only `review` / `pr-writer` jobs.
     const checkEvidencePath = join(outDir, "check-evidence.json");
+    const ranChecksInScope = roleScope === "all" || roleScope === "implement" || roleScope === "fix";
     const check = extractCheckOutcome(result);
-    if (check !== undefined || !existsSync(checkEvidencePath)) {
+    if (ranChecksInScope || !existsSync(checkEvidencePath)) {
       const headSha = result.outcome === "refused" ? null : result.head;
       writeJsonAtomic(
         checkEvidencePath,

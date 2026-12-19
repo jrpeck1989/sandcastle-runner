@@ -11421,9 +11421,10 @@ var BUNDLE_FETCH_FLAGS = [
   "--no-recurse-submodules",
   "--no-write-fetch-head"
 ];
-var gitAuthEnv = (remoteUrl, token) => {
+var gitHttpAuthEnv = (token, remoteUrl) => {
   const trimmed2 = token?.trim() ?? "";
-  if (trimmed2 === "" || !/^https?:\/\//i.test(remoteUrl)) return {};
+  if (trimmed2 === "") return {};
+  if (remoteUrl !== void 0 && !/^https?:\/\//i.test(remoteUrl)) return {};
   const auth = Buffer.from(`x-access-token:${trimmed2}`, "utf8").toString("base64");
   return {
     GIT_CONFIG_COUNT: "1",
@@ -11638,7 +11639,7 @@ var importAndPushCandidateBundle = async (options) => {
     if (!ancestry.ok) {
       return { ok: false, code: "ancestry-invalid", reason: ancestry.reason };
     }
-    const authEnv = gitAuthEnv(remoteUrl, token);
+    const authEnv = gitHttpAuthEnv(token, remoteUrl);
     const remoteOpts = {
       cwd: tempRepo,
       ...Object.keys(authEnv).length === 0 ? {} : { env: authEnv }
@@ -11655,7 +11656,14 @@ var importAndPushCandidateBundle = async (options) => {
       };
     }
     const remoteBaseSha = remoteBase.stdout.trim().split(/\s+/)[0] ?? "";
-    if (SHA_40.test(remoteBaseSha) && remoteBaseSha !== baseSha) {
+    if (!SHA_40.test(remoteBaseSha)) {
+      return {
+        ok: false,
+        code: "base-drift",
+        reason: `Remote base branch "${baseBranch}" no longer exists on the remote (planned base ${shortSha(baseSha)}).`
+      };
+    }
+    if (remoteBaseSha !== baseSha) {
       return {
         ok: false,
         code: "base-drift",
@@ -86799,16 +86807,16 @@ var runTicket = async (deps) => {
       ...lastFixResponse === void 0 ? {} : { lastFixResponse },
       ...approvedEvidence === void 0 ? {} : { approvedEvidence }
     });
-    const buildBlockedReviewRecord = () => ({
-      status: "blocked",
+    const buildReviewRecord2 = (status3, remaining = outstandingFindings) => ({
+      status: status3,
       fixCyclesRun,
       maxFixCycles,
       maxReviewParseRetries,
       rounds,
-      remainingFindings: outstandingFindings
+      remainingFindings: remaining
     });
     const parkReviewBlock = async (reasons, published = "up-to-date", recoveryRef) => {
-      const reviewRecord = buildBlockedReviewRecord();
+      const reviewRecord = buildReviewRecord2("blocked");
       const blockedCheckpoint = await saveCheckpoint("blocked", {
         base: plan.base,
         headSha: currentHead,
@@ -87178,14 +87186,7 @@ var runTicket = async (deps) => {
           return await parkReviewBlock([prePrDrift]);
         }
         const diff8 = await session2.diffAgainstBase();
-        const reviewRecord = {
-          status: "approved",
-          fixCyclesRun,
-          maxFixCycles,
-          maxReviewParseRetries,
-          rounds,
-          remainingFindings: []
-        };
+        const reviewRecord = buildReviewRecord2("approved", []);
         return await runPrCopyAndPublish({
           round: restoredReviewState.reviewRound,
           diff: diff8,
@@ -87377,14 +87378,7 @@ var runTicket = async (deps) => {
               }
             ]);
           }
-          const reviewRecord = {
-            status: "approved",
-            fixCyclesRun,
-            maxFixCycles,
-            maxReviewParseRetries,
-            rounds,
-            remainingFindings: []
-          };
+          const reviewRecord = buildReviewRecord2("approved", []);
           const approvedCheckpoint = await saveCheckpoint("reviewed", {
             base: plan.base,
             headSha: currentHead,
@@ -87439,14 +87433,7 @@ var runTicket = async (deps) => {
         });
         if (roleScope === "review") {
           if (fixCyclesRun === 0 && fixCyclesRun < maxFixCycles && outstandingFindings.length > 0) {
-            const needsFixReview = {
-              status: "changes-requested",
-              fixCyclesRun,
-              maxFixCycles,
-              maxReviewParseRetries,
-              rounds,
-              remainingFindings: outstandingFindings
-            };
+            const needsFixReview = buildReviewRecord2("changes-requested");
             return {
               outcome: "needs-fix",
               ticketId: deps.ticketId,
@@ -87604,14 +87591,7 @@ var runTicket = async (deps) => {
         reviewState: currentReviewState()
       });
       if (roleScope === "fix") {
-        const fixReviewRecord = {
-          status: "changes-requested",
-          fixCyclesRun,
-          maxFixCycles,
-          maxReviewParseRetries,
-          rounds,
-          remainingFindings: outstandingFindings
-        };
+        const fixReviewRecord = buildReviewRecord2("changes-requested");
         return {
           outcome: "ready-for-review",
           ticketId: deps.ticketId,
@@ -92771,24 +92751,23 @@ var writeJsonAtomic2 = (filePath, value2) => {
 `, "utf8");
   renameSync5(tempPath, filePath);
 };
+var readCheckpointJsonFile = (checkpointPath) => {
+  let raw;
+  try {
+    raw = JSON.parse(readFileSync11(checkpointPath, "utf8"));
+  } catch (error3) {
+    return {
+      ok: false,
+      reason: `Invalid JSON in checkpoint.json: ${error3 instanceof Error ? error3.message : String(error3)}`
+    };
+  }
+  return parseCheckpointRecord(raw);
+};
 var createArtifactCheckpointStore = (checkpointPath) => ({
-  load: (repositoryId, ticketId) => {
+  load: () => {
     if (!existsSync13(checkpointPath)) return Promise.resolve(null);
-    let raw;
-    try {
-      raw = JSON.parse(readFileSync11(checkpointPath, "utf8"));
-    } catch (error3) {
-      return Promise.reject(
-        new Error(`Corrupt checkpoint at ${checkpointPath}: ${error3 instanceof Error ? error3.message : String(error3)}`)
-      );
-    }
-    const parsed = parseCheckpointRecord(raw);
-    if (!parsed.ok) {
-      return Promise.reject(new Error(`Invalid checkpoint at ${checkpointPath}: ${parsed.reason}`));
-    }
-    if (parsed.record.repositoryId !== repositoryId || parsed.record.ticketId !== ticketId) {
-      return Promise.resolve(parsed.record);
-    }
+    const parsed = readCheckpointJsonFile(checkpointPath);
+    if (!parsed.ok) return Promise.reject(new Error(`Invalid checkpoint at ${checkpointPath}: ${parsed.reason}`));
     return Promise.resolve(parsed.record);
   },
   save: (record) => {
@@ -92842,9 +92821,7 @@ var createProbeDir2 = async (workDir) => {
 var redactJson = (value2, secrets) => JSON.parse(redactSecrets(JSON.stringify(value2), secrets));
 var extractCheckOutcome = (result2) => {
   if (result2.outcome === "refused") return void 0;
-  if (result2.outcome === "blocked") return result2.check ?? void 0;
-  if (result2.outcome === "ready-for-review") return result2.check;
-  return result2.check;
+  return result2.check ?? void 0;
 };
 var extractReviewRecord = (result2, config2) => {
   if (result2.outcome === "approved" || result2.outcome === "published" || result2.outcome === "needs-fix") {
@@ -92929,13 +92906,7 @@ var runLiveEngineer = async (options) => {
     if (!existsSync13(candidateBundlePath)) {
       return failClosed(`Role scope "${roleScope}" requires a prior candidate.bundle in "${outDir}".`);
     }
-    let rawCp;
-    try {
-      rawCp = JSON.parse(readFileSync11(checkpointPath, "utf8"));
-    } catch (error3) {
-      return failClosed(`Invalid JSON in checkpoint.json: ${error3 instanceof Error ? error3.message : String(error3)}`);
-    }
-    const parsedCp = parseCheckpointRecord(rawCp);
+    const parsedCp = readCheckpointJsonFile(checkpointPath);
     if (!parsedCp.ok) {
       return failClosed(`Invalid prior checkpoint.json: ${parsedCp.reason}`);
     }
@@ -93097,8 +93068,9 @@ var runLiveEngineer = async (options) => {
       return failClosed(`Expected branch "${plan.branch}" was not present in Engineer origin after ${roleScope}.`);
     }
     const checkEvidencePath = join21(outDir, "check-evidence.json");
+    const ranChecksInScope = roleScope === "all" || roleScope === "implement" || roleScope === "fix";
     const check2 = extractCheckOutcome(result2);
-    if (check2 !== void 0 || !existsSync13(checkEvidencePath)) {
+    if (ranChecksInScope || !existsSync13(checkEvidencePath)) {
       const headSha2 = result2.outcome === "refused" ? null : result2.head;
       writeJsonAtomic2(
         checkEvidencePath,
@@ -93244,13 +93216,8 @@ var readHeadSha = async (cwd) => {
 };
 var createBaseBundle = async (options) => {
   const { cwd, bundlePath, baseBranch, baseSha, token } = options;
-  const authOpts = token === "" ? {} : {
-    env: {
-      GIT_CONFIG_COUNT: "1",
-      GIT_CONFIG_KEY_0: "http.extraHeader",
-      GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString("base64")}`
-    }
-  };
+  const authEnv = gitHttpAuthEnv(token);
+  const authOpts = Object.keys(authEnv).length === 0 ? {} : { env: authEnv };
   const shallow = await gitTry(["rev-parse", "--is-shallow-repository"], { cwd });
   if (shallow.code === 0 && shallow.stdout.trim() === "true") {
     const unshallowed = await gitTry(["fetch", "--quiet", "--no-tags", "--unshallow", "origin"], { cwd, ...authOpts });
@@ -93437,8 +93404,15 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   }
   const comments = await tracker.readComments(selected.id);
   await tracker.setStage(selected.id, "implementing");
-  const numericId = /^\d+$/.test(selected.id) ? Number(selected.id) : 1;
-  const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(numericId);
+  const numericId = parseNumericIssueId(selected.id);
+  if (selected.action.kind !== "repair" && numericId === null) {
+    return {
+      exitCode: 1,
+      stdout: errorCommand(`Refused Plan & Claim: ticket ID "${selected.id}" does not contain a valid positive numeric issue identifier.`),
+      stderr: ""
+    };
+  }
+  const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(numericId, policy.branchPrefix);
   const defaultBranchRef = snapshot.defaultBranch.status === "loaded" ? snapshot.defaultBranch.value : { name: defaultBranch, sha: await readHeadSha(cwd) };
   const baseBranch = selected.action.kind === "start" ? selected.action.base.branch : defaultBranchRef.name;
   const baseSha = selected.action.kind === "start" ? selected.action.base.sha : defaultBranchRef.sha;
@@ -93609,9 +93583,11 @@ var runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
   const mode = parseMode(actionInput(env, "mode"));
   const configPath = actionInput(env, "config-path");
   const checkpointInput = actionInput(env, "checkpoint-path");
+  const planInput = actionInput(env, "plan-path");
   const artifactDir = actionInput(env, "artifact-dir");
   const repo = actionInput(env, "repo");
-  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  const trustedPlanDir = planInput !== void 0 ? dirname9(resolve11(cwd, planInput)) : void 0;
+  const loadedConfig = loadStageConfig(cwd, configPath, trustedPlanDir ?? artifactDir);
   if (!loadedConfig.ok) return loadedConfig.result;
   const { config: config2 } = loadedConfig;
   const problems = validatePublishContext({ env, registry: config2.registry });
@@ -93670,29 +93646,40 @@ var runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
 ` };
   }
   const resolvedArtifactDir = artifactDir !== void 0 ? resolve11(cwd, artifactDir) : dirname9(resolvedCheckpoint);
-  let plannedBaseBranch = checkpoint.baseBranch;
-  let plannedBaseSha = checkpoint.baseSha;
-  let defaultBranch = actionInput(env, "default-branch");
-  const planFile = join23(resolvedArtifactDir, "delivery-plan.json");
-  if (existsSync14(planFile)) {
-    const parsedPlan = parseDeliveryPlan(JSON.parse(readFileSync12(planFile, "utf8")));
-    if (!parsedPlan.ok) {
-      return { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsedPlan.reason}`), stderr: "" };
-    }
-    const plan = parsedPlan.plan;
-    if (!plan.shouldRun || plan.baseBranch === void 0 || plan.baseSha === void 0 || plan.branch === void 0 || plan.ticketId === void 0) {
-      return { exitCode: 1, stdout: errorCommand("Delivery plan is incomplete for Publish stage."), stderr: "" };
-    }
-    if (plan.repositoryId.toLowerCase() !== checkpoint.repositoryId.toLowerCase() || plan.ticketId !== checkpoint.ticketId || plan.branch !== checkpoint.branch || plan.baseBranch !== checkpoint.baseBranch || plan.baseSha !== checkpoint.baseSha || plan.policyDigest !== void 0 && plan.policyDigest !== checkpoint.policyDigest) {
-      const message = "Checkpoint does not match the planned ticket, branch, base commit, or policy digest.";
-      writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "plan-mismatch" });
-      return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
+  const planFile = planInput !== void 0 ? resolve11(cwd, planInput) : join23(resolvedArtifactDir, "delivery-plan.json");
+  if (!existsSync14(planFile)) {
+    const message = `Missing delivery-plan.json at "${planFile}". Publish requires the planned base commit from Plan & Claim.`;
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "missing-plan" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
 ` };
-    }
-    plannedBaseBranch = plan.baseBranch;
-    plannedBaseSha = plan.baseSha;
-    defaultBranch = plan.defaultBranch;
   }
+  let parsedPlan;
+  try {
+    parsedPlan = parseDeliveryPlan(JSON.parse(readFileSync12(planFile, "utf8")));
+  } catch (error3) {
+    const message = `Invalid JSON in delivery plan: ${error3 instanceof Error ? error3.message : String(error3)}`;
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
+` };
+  }
+  if (!parsedPlan.ok) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsedPlan.reason}`), stderr: "" };
+  }
+  const plan = parsedPlan.plan;
+  if (!plan.shouldRun || plan.baseBranch === void 0 || plan.baseSha === void 0 || plan.branch === void 0 || plan.ticketId === void 0) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand("Delivery plan is incomplete for Publish stage."), stderr: "" };
+  }
+  if (plan.repositoryId.toLowerCase() !== checkpoint.repositoryId.toLowerCase() || plan.ticketId !== checkpoint.ticketId || plan.branch !== checkpoint.branch || plan.baseBranch !== checkpoint.baseBranch || plan.baseSha !== checkpoint.baseSha || plan.policyDigest !== void 0 && plan.policyDigest !== checkpoint.policyDigest) {
+    const message = "Checkpoint does not match the planned ticket, branch, base commit, or policy digest.";
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "plan-mismatch" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}
+` };
+  }
+  const plannedBaseBranch = plan.baseBranch;
+  const plannedBaseSha = plan.baseSha;
+  const defaultBranch = plan.defaultBranch;
   const approvalCheck = validateReviewApproval(approval, {
     baseBranch: plannedBaseBranch,
     baseSha: plannedBaseSha,
@@ -93715,14 +93702,16 @@ var runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
 ` };
   }
   const bundlePath = join23(resolvedArtifactDir, "candidate.bundle");
-  const baseBundlePath = join23(resolvedArtifactDir, "repo-base.bundle");
+  const trustedBaseBundlePath = join23(dirname9(planFile), "repo-base.bundle");
+  const fallbackBaseBundlePath = join23(resolvedArtifactDir, "repo-base.bundle");
+  const baseBundlePath = existsSync14(trustedBaseBundlePath) ? trustedBaseBundlePath : existsSync14(fallbackBaseBundlePath) ? fallbackBaseBundlePath : void 0;
   const pushed = await importAndPushCandidateBundle({
     bundlePath,
-    ...existsSync14(baseBundlePath) ? { baseBundlePath } : {},
+    ...baseBundlePath !== void 0 ? { baseBundlePath } : {},
     branch: checkpoint.branch,
     baseBranch: plannedBaseBranch,
     baseSha: plannedBaseSha,
-    ...defaultBranch === void 0 ? {} : { defaultBranch },
+    defaultBranch,
     expectedHeadSha: checkpoint.headSha,
     remoteUrl,
     ...publishToken === "" ? {} : { token: publishToken }
@@ -93961,18 +93950,18 @@ var STAGES = {
   stack: runStackStage
 };
 var runActionStage = async (context5) => {
+  const secrets = secretValuesFrom(context5.env);
   const name = actionInput(context5.env, "stage") ?? "";
   const stage = Object.hasOwn(STAGES, name) ? STAGES[name] : void 0;
   const failed2 = (message) => ({
     exitCode: 1,
-    stdout: errorCommand(sanitise(message, secretValuesFrom(context5.env), 1e3)),
+    stdout: errorCommand(sanitise(message, secrets, 1e3)),
     stderr: ""
   });
   if (stage === void 0) {
     return failed2(`Unknown stage "${name}". Use one of: ${ACTION_STAGES.join(", ")}.`);
   }
   try {
-    const secrets = secretValuesFrom(context5.env);
     const result2 = await stage(context5);
     return { ...result2, stdout: redactSecrets(result2.stdout, secrets), stderr: redactSecrets(result2.stderr, secrets) };
   } catch (error3) {

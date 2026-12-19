@@ -1686,13 +1686,16 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       ...(approvedEvidence === undefined ? {} : { approvedEvidence }),
     });
 
-    const buildBlockedReviewRecord = (): ReviewRecord => ({
-      status: "blocked",
+    const buildReviewRecord = (
+      status: ReviewRecord["status"],
+      remaining: readonly ReviewFinding[] = outstandingFindings,
+    ): ReviewRecord => ({
+      status,
       fixCyclesRun,
       maxFixCycles,
       maxReviewParseRetries,
       rounds,
-      remainingFindings: outstandingFindings,
+      remainingFindings: remaining,
     });
 
     const parkReviewBlock = async (
@@ -1700,7 +1703,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       published: PublishResult["status"] | "not-attempted" = "up-to-date",
       recoveryRef?: string,
     ): Promise<BlockedResult> => {
-      const reviewRecord = buildBlockedReviewRecord();
+      const reviewRecord = buildReviewRecord("blocked");
       const blockedCheckpoint = await saveCheckpoint("blocked", {
         base: plan.base,
         headSha: currentHead,
@@ -2114,14 +2117,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           return await parkReviewBlock([prePrDrift]);
         }
         const diff = await session.diffAgainstBase();
-        const reviewRecord: ReviewRecord = {
-          status: "approved",
-          fixCyclesRun,
-          maxFixCycles,
-          maxReviewParseRetries,
-          rounds,
-          remainingFindings: [],
-        };
+        const reviewRecord = buildReviewRecord("approved", []);
         return await runPrCopyAndPublish({
           round: restoredReviewState.reviewRound,
           diff,
@@ -2341,14 +2337,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             ]);
           }
 
-          const reviewRecord: ReviewRecord = {
-            status: "approved",
-            fixCyclesRun,
-            maxFixCycles,
-            maxReviewParseRetries,
-            rounds,
-            remainingFindings: [],
-          };
+          const reviewRecord = buildReviewRecord("approved", []);
 
           const approvedCheckpoint = await saveCheckpoint("reviewed", {
             base: plan.base,
@@ -2413,14 +2402,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         // or zero actionable findings fails closed so unapproved code never reaches Publish.
         if (roleScope === "review") {
           if (fixCyclesRun === 0 && fixCyclesRun < maxFixCycles && outstandingFindings.length > 0) {
-            const needsFixReview: ReviewRecord = {
-              status: "changes-requested",
-              fixCyclesRun,
-              maxFixCycles,
-              maxReviewParseRetries,
-              rounds,
-              remainingFindings: outstandingFindings,
-            };
+            const needsFixReview = buildReviewRecord("changes-requested");
             return {
               outcome: "needs-fix",
               ticketId: deps.ticketId,
@@ -2613,14 +2595,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       });
 
       if (roleScope === "fix") {
-        const fixReviewRecord: ReviewRecord = {
-          status: "changes-requested",
-          fixCyclesRun,
-          maxFixCycles,
-          maxReviewParseRetries,
-          rounds,
-          remainingFindings: outstandingFindings,
-        };
+        const fixReviewRecord = buildReviewRecord("changes-requested");
         return {
           outcome: "ready-for-review",
           ticketId: deps.ticketId,

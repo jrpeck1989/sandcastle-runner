@@ -202,4 +202,44 @@ describe("candidate-bundle adapter", () => {
     // Remote tip must remain completely untouched
     expect(await sh(["rev-parse", "refs/heads/factory/issue-19"], remote)).toBe(existingRemoteTip);
   }, 30_000);
+
+  it("refuses push with base-drift when the planned remote base branch has been deleted", async () => {
+    const root = makeTemp("sandcastle-bundle-deleted-base-");
+    const { remote, dev, baseSha, baseBundlePath } = await makeBaseRepo(root);
+
+    // Create a stacked base branch, build a candidate off it, then delete the base branch on remote
+    await sh(["checkout", "--quiet", "-b", "factory/issue-1"], dev);
+    writeFileSync(join(dev, "parent.txt"), "parent\n");
+    await sh(["add", "parent.txt"], dev);
+    await sh(["commit", "--quiet", "-m", "Parent commit"], dev);
+    await sh(["push", "--quiet", "origin", "HEAD:refs/heads/factory/issue-1"], dev);
+    const stackedBaseSha = await sh(["rev-parse", "HEAD"], dev);
+
+    await sh(["checkout", "--quiet", "-b", "factory/issue-19"], dev);
+    writeFileSync(join(dev, "child.txt"), "child\n");
+    await sh(["add", "child.txt"], dev);
+    await sh(["commit", "--quiet", "-m", "Child commit"], dev);
+    const candidateHead = await sh(["rev-parse", "HEAD"], dev);
+    const candidateBundle = join(root, "candidate.bundle");
+    await sh(["bundle", "create", candidateBundle, "refs/heads/factory/issue-19"], dev);
+
+    // Delete the remote stacked base branch before Publish pushes
+    await sh(["push", "--quiet", "origin", ":refs/heads/factory/issue-1"], dev);
+    expect(baseSha).not.toBe(stackedBaseSha);
+    expect(baseBundlePath).toBeTruthy();
+
+    const res = await importAndPushCandidateBundle({
+      bundlePath: candidateBundle,
+      branch: "factory/issue-19",
+      baseBranch: "factory/issue-1",
+      baseSha: stackedBaseSha,
+      defaultBranch: "main",
+      expectedHeadSha: candidateHead,
+      remoteUrl: remote,
+    });
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.code).toBe("base-drift");
+    expect(await sh(["for-each-ref", "refs/heads/factory/issue-19"], remote)).toBe("");
+  }, 30_000);
 });

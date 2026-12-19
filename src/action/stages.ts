@@ -16,7 +16,7 @@
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { importAndPushCandidateBundle } from "../adapters/candidate-bundle.ts";
+import { gitHttpAuthEnv, importAndPushCandidateBundle } from "../adapters/candidate-bundle.ts";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
 import { gitTry } from "../adapters/git.ts";
 import { readGitHubBranchProtection } from "../adapters/github-branch-protection.ts";
@@ -53,6 +53,7 @@ import {
 } from "../core/checkpoint.ts";
 import { validateParentSpecification, type RunMode } from "../core/claim-gate.ts";
 import { CONFIG_SCHEMA_VERSION, type ConfigIssue, type ResolvedRunnerConfig } from "../core/config-schema.ts";
+import { parseNumericIssueId } from "../core/delivery-engine.ts";
 import { evaluateBranchProtection } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
@@ -209,16 +210,8 @@ export const createBaseBundle = async (options: {
   readonly token: string;
 }): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> => {
   const { cwd, bundlePath, baseBranch, baseSha, token } = options;
-  const authOpts =
-    token === ""
-      ? {}
-      : {
-          env: {
-            GIT_CONFIG_COUNT: "1",
-            GIT_CONFIG_KEY_0: "http.extraHeader",
-            GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString("base64")}`,
-          },
-        };
+  const authEnv = gitHttpAuthEnv(token);
+  const authOpts = Object.keys(authEnv).length === 0 ? {} : { env: authEnv };
   // Shallow checkouts (e.g. default actions/checkout fetch-depth: 1) produce incomplete git bundles that fail to unpack.
   const shallow = await gitTry(["rev-parse", "--is-shallow-repository"], { cwd });
   if (shallow.code === 0 && shallow.stdout.trim() === "true") {
@@ -416,8 +409,18 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
 
   await tracker.setStage(selected.id, "implementing");
 
-  const numericId = /^\d+$/.test(selected.id) ? Number(selected.id) : 1;
-  const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(numericId);
+  const numericId = parseNumericIssueId(selected.id);
+  if (selected.action.kind !== "repair" && numericId === null) {
+    return {
+      exitCode: 1,
+      stdout: errorCommand(`Refused Plan & Claim: ticket ID "${selected.id}" does not contain a valid positive numeric issue identifier.`),
+      stderr: "",
+    };
+  }
+  const branch =
+    selected.action.kind === "repair"
+      ? selected.action.branch
+      : factoryBranch(numericId as number, policy.branchPrefix);
   const defaultBranchRef =
     snapshot.defaultBranch.status === "loaded"
       ? snapshot.defaultBranch.value
@@ -608,10 +611,13 @@ const runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContex
   const mode = parseMode(actionInput(env, "mode"));
   const configPath = actionInput(env, "config-path");
   const checkpointInput = actionInput(env, "checkpoint-path");
+  const planInput = actionInput(env, "plan-path");
   const artifactDir = actionInput(env, "artifact-dir");
   const repo = actionInput(env, "repo");
 
-  const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
+  // Prefer the trusted Plan & Claim directory (from `plan-path`) for config snapshot verification when provided.
+  const trustedPlanDir = planInput !== undefined ? dirname(resolve(cwd, planInput)) : undefined;
+  const loadedConfig = loadStageConfig(cwd, configPath, trustedPlanDir ?? artifactDir);
   if (!loadedConfig.ok) return loadedConfig.result;
   const { config } = loadedConfig;
 
@@ -678,36 +684,46 @@ const runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContex
   }
 
   const resolvedArtifactDir = artifactDir !== undefined ? resolve(cwd, artifactDir) : dirname(resolvedCheckpoint);
-  let plannedBaseBranch = checkpoint.baseBranch;
-  let plannedBaseSha = checkpoint.baseSha;
-  let defaultBranch = actionInput(env, "default-branch");
-
-  const planFile = join(resolvedArtifactDir, "delivery-plan.json");
-  if (existsSync(planFile)) {
-    const parsedPlan = parseDeliveryPlan(JSON.parse(readFileSync(planFile, "utf8")) as unknown);
-    if (!parsedPlan.ok) {
-      return { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsedPlan.reason}`), stderr: "" };
-    }
-    const plan = parsedPlan.plan;
-    if (!plan.shouldRun || plan.baseBranch === undefined || plan.baseSha === undefined || plan.branch === undefined || plan.ticketId === undefined) {
-      return { exitCode: 1, stdout: errorCommand("Delivery plan is incomplete for Publish stage."), stderr: "" };
-    }
-    if (
-      plan.repositoryId.toLowerCase() !== checkpoint.repositoryId.toLowerCase() ||
-      plan.ticketId !== checkpoint.ticketId ||
-      plan.branch !== checkpoint.branch ||
-      plan.baseBranch !== checkpoint.baseBranch ||
-      plan.baseSha !== checkpoint.baseSha ||
-      (plan.policyDigest !== undefined && plan.policyDigest !== checkpoint.policyDigest)
-    ) {
-      const message = "Checkpoint does not match the planned ticket, branch, base commit, or policy digest.";
-      writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "plan-mismatch" });
-      return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
-    }
-    plannedBaseBranch = plan.baseBranch;
-    plannedBaseSha = plan.baseSha;
-    defaultBranch = plan.defaultBranch;
+  const planFile =
+    planInput !== undefined ? resolve(cwd, planInput) : join(resolvedArtifactDir, "delivery-plan.json");
+  if (!existsSync(planFile)) {
+    const message = `Missing delivery-plan.json at "${planFile}". Publish requires the planned base commit from Plan & Claim.`;
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "missing-plan" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
   }
+
+  let parsedPlan: ReturnType<typeof parseDeliveryPlan>;
+  try {
+    parsedPlan = parseDeliveryPlan(JSON.parse(readFileSync(planFile, "utf8")) as unknown);
+  } catch (error) {
+    const message = `Invalid JSON in delivery plan: ${error instanceof Error ? error.message : String(error)}`;
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
+  }
+  if (!parsedPlan.ok) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsedPlan.reason}`), stderr: "" };
+  }
+  const plan = parsedPlan.plan;
+  if (!plan.shouldRun || plan.baseBranch === undefined || plan.baseSha === undefined || plan.branch === undefined || plan.ticketId === undefined) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-plan" });
+    return { exitCode: 1, stdout: errorCommand("Delivery plan is incomplete for Publish stage."), stderr: "" };
+  }
+  if (
+    plan.repositoryId.toLowerCase() !== checkpoint.repositoryId.toLowerCase() ||
+    plan.ticketId !== checkpoint.ticketId ||
+    plan.branch !== checkpoint.branch ||
+    plan.baseBranch !== checkpoint.baseBranch ||
+    plan.baseSha !== checkpoint.baseSha ||
+    (plan.policyDigest !== undefined && plan.policyDigest !== checkpoint.policyDigest)
+  ) {
+    const message = "Checkpoint does not match the planned ticket, branch, base commit, or policy digest.";
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "plan-mismatch" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
+  }
+  const plannedBaseBranch = plan.baseBranch;
+  const plannedBaseSha = plan.baseSha;
+  const defaultBranch = plan.defaultBranch;
 
   const approvalCheck = validateReviewApproval(approval, {
     baseBranch: plannedBaseBranch,
@@ -732,14 +748,20 @@ const runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContex
 
   // Import candidate.bundle, verify it descends from the planned base commit, and push non-force before opening the PR.
   const bundlePath = join(resolvedArtifactDir, "candidate.bundle");
-  const baseBundlePath = join(resolvedArtifactDir, "repo-base.bundle");
+  const trustedBaseBundlePath = join(dirname(planFile), "repo-base.bundle");
+  const fallbackBaseBundlePath = join(resolvedArtifactDir, "repo-base.bundle");
+  const baseBundlePath = existsSync(trustedBaseBundlePath)
+    ? trustedBaseBundlePath
+    : existsSync(fallbackBaseBundlePath)
+      ? fallbackBaseBundlePath
+      : undefined;
   const pushed = await importAndPushCandidateBundle({
     bundlePath,
-    ...(existsSync(baseBundlePath) ? { baseBundlePath } : {}),
+    ...(baseBundlePath !== undefined ? { baseBundlePath } : {}),
     branch: checkpoint.branch,
     baseBranch: plannedBaseBranch,
     baseSha: plannedBaseSha,
-    ...(defaultBranch === undefined ? {} : { defaultBranch }),
+    defaultBranch,
     expectedHeadSha: checkpoint.headSha,
     remoteUrl,
     ...(publishToken === "" ? {} : { token: publishToken }),
@@ -1012,11 +1034,13 @@ const STAGES: Readonly<Record<string, StageHandler>> = {
 };
 
 export const runActionStage = async (context: ActionContext): Promise<CliResult> => {
+  // Capture secret values BEFORE any stage runs (some stages strip provider credentials from process.env).
+  const secrets = secretValuesFrom(context.env);
   const name = actionInput(context.env, "stage") ?? "";
   const stage = Object.hasOwn(STAGES, name) ? STAGES[name] : undefined;
   const failed = (message: string): CliResult => ({
     exitCode: 1,
-    stdout: errorCommand(sanitise(message, secretValuesFrom(context.env), 1_000)),
+    stdout: errorCommand(sanitise(message, secrets, 1_000)),
     stderr: "",
   });
   if (stage === undefined) {
@@ -1024,7 +1048,6 @@ export const runActionStage = async (context: ActionContext): Promise<CliResult>
   }
   try {
     // Stages return text built from tool output and config; redact it on the way out, as for thrown errors.
-    const secrets = secretValuesFrom(context.env);
     const result = await stage(context);
     return { ...result, stdout: redactSecrets(result.stdout, secrets), stderr: redactSecrets(result.stderr, secrets) };
   } catch (error) {

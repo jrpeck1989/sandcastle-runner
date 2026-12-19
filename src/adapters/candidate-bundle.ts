@@ -33,9 +33,17 @@ const BUNDLE_FETCH_FLAGS = [
   "--no-write-fetch-head",
 ] as const;
 
-const gitAuthEnv = (remoteUrl: string, token: string | undefined): Readonly<Record<string, string>> => {
+/**
+ * Builds git `http.extraHeader` basic-auth env vars for `http(s)://` remotes.
+ * Never passes tokens in CLI arguments, URLs, or `.git/config`.
+ */
+export const gitHttpAuthEnv = (
+  token: string | undefined,
+  remoteUrl?: string,
+): Readonly<Record<string, string>> => {
   const trimmed = token?.trim() ?? "";
-  if (trimmed === "" || !/^https?:\/\//i.test(remoteUrl)) return {};
+  if (trimmed === "") return {};
+  if (remoteUrl !== undefined && !/^https?:\/\//i.test(remoteUrl)) return {};
   const auth = Buffer.from(`x-access-token:${trimmed}`, "utf8").toString("base64");
   return {
     GIT_CONFIG_COUNT: "1",
@@ -346,13 +354,13 @@ export const importAndPushCandidateBundle = async (
       return { ok: false, code: "ancestry-invalid", reason: ancestry.reason };
     }
 
-    const authEnv = gitAuthEnv(remoteUrl, token);
+    const authEnv = gitHttpAuthEnv(token, remoteUrl);
     const remoteOpts: GitOptions = {
       cwd: tempRepo,
       ...(Object.keys(authEnv).length === 0 ? {} : { env: authEnv }),
     };
 
-    // Refuse before pushing if the remote base branch moved away from the planned base commit.
+    // Refuse before pushing if the remote base branch was deleted or moved away from the planned base commit.
     const remoteBase = await gitTry(
       [...ORCHESTRATOR_GIT_FLAGS, "ls-remote", remoteUrl, `refs/heads/${baseBranch}`],
       remoteOpts,
@@ -365,7 +373,14 @@ export const importAndPushCandidateBundle = async (
       };
     }
     const remoteBaseSha = remoteBase.stdout.trim().split(/\s+/)[0] ?? "";
-    if (SHA_40.test(remoteBaseSha) && remoteBaseSha !== baseSha) {
+    if (!SHA_40.test(remoteBaseSha)) {
+      return {
+        ok: false,
+        code: "base-drift",
+        reason: `Remote base branch "${baseBranch}" no longer exists on the remote (planned base ${shortSha(baseSha)}).`,
+      };
+    }
+    if (remoteBaseSha !== baseSha) {
       return {
         ok: false,
         code: "base-drift",

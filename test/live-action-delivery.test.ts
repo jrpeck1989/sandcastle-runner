@@ -591,18 +591,24 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     expect(fix.res.exitCode, fix.res.stdout + fix.res.stderr).toBe(0);
     expect(fix.outputs.outcome).toBe("ready-for-review");
 
-    // 2D. Re-review (Codex-only) -> approves!
+    // 2D. Re-review (Codex-only) -> approves without overwriting check-evidence.json!
     const rev2 = await runEng("review", "codex", { SANDCASTLE_CODEX_API_KEY: CODEX_KEY });
     expect(rev2.res.exitCode, rev2.res.stdout + rev2.res.stderr).toBe(0);
     expect(rev2.outputs.approved).toBe("true");
     expect(rev2.outputs.needs_fix).toBe("false");
 
-    // 2E. PR-writer (Codex-only) -> writes PR copy!
+    // 2E. PR-writer (Codex-only) -> writes PR copy while preserving fix's check-evidence.json!
     const prWriter = await runEng("pr-writer", "codex", { SANDCASTLE_CODEX_API_KEY: CODEX_KEY });
     expect(prWriter.res.exitCode, prWriter.res.stdout + prWriter.res.stderr).toBe(0);
     expect(prWriter.outputs.approved).toBe("true");
+    const preservedCheckEvidence = JSON.parse(readFileSync(join(artifactDir, "check-evidence.json"), "utf8")) as {
+      roleScope: string;
+      provider: string;
+    };
+    expect(preservedCheckEvidence.roleScope).toBe("fix");
+    expect(preservedCheckEvidence.provider).toBe("claude-code");
 
-    // 3. Publish -> imports candidate.bundle, pushes non-force, opens PR
+    // 3. Publish -> reads trusted delivery-plan via INPUT_PLAN-PATH, imports candidate.bundle, pushes non-force, opens PR
     const published = await runActionStage({
       cwd: emptyCwd,
       fetchFn: github.fetchFn,
@@ -612,6 +618,7 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
         HOME: scratch,
         INPUT_STAGE: "publish",
         INPUT_MODE: "live",
+        "INPUT_PLAN-PATH": join(artifactDir, "delivery-plan.json"),
         "INPUT_ARTIFACT-DIR": artifactDir,
         GITHUB_ACTIONS: "true",
         GITHUB_REPOSITORY: REPO,
@@ -715,6 +722,7 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
         HOME: scratch,
         INPUT_STAGE: "publish",
         INPUT_MODE: "live",
+        "INPUT_PLAN-PATH": join(artifactDir, "delivery-plan.json"),
         "INPUT_ARTIFACT-DIR": artifactDir,
         GITHUB_ACTIONS: "true",
         GITHUB_REPOSITORY: REPO,
@@ -727,6 +735,26 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     // Remote must NOT have the rogue branch and GitHub must NOT have any PR created!
     expect(await remoteTipOrNull(project.remoteDir, "factory/issue-7")).toBeNull();
     expect(github.pulls).toHaveLength(0);
+
+    // Also verify Publish fails closed when delivery-plan.json is missing (never trusts checkpoint.baseSha alone)
+    rmSync(join(artifactDir, "delivery-plan.json"));
+    const missingPlan = await runActionStage({
+      cwd: emptyCwd,
+      fetchFn: github.fetchFn,
+      gitRemoteUrl: project.remoteDir,
+      env: {
+        PATH: process.env.PATH,
+        HOME: scratch,
+        INPUT_STAGE: "publish",
+        INPUT_MODE: "live",
+        "INPUT_ARTIFACT-DIR": artifactDir,
+        GITHUB_ACTIONS: "true",
+        GITHUB_REPOSITORY: REPO,
+        GITHUB_PUBLISH_TOKEN: PUBLISH_TOKEN,
+      },
+    });
+    expect(missingPlan.exitCode).toBe(1);
+    expect(missingPlan.stdout).toMatch(/delivery-plan\.json/i);
   }, 60_000);
 
   it("refuses live Engineer when the base bundle contains a forbidden .sandcastle/.env secret before starting any container", async () => {
