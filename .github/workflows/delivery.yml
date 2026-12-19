@@ -17,8 +17,8 @@ name: Sandcastle Delivery (Reusable)
 #      provider, and expands into provider-separated jobs (1 bounded fix ->
 #      re-review cycle per run, failing closed if unapproved so unapproved code
 #      never reaches PR copy or Publish) when roles use different providers.
-#      NOTE: live Engineer is not implemented yet and fails closed; only
-#      `mode: simulated` runs end to end in CI today.
+#      Exports checkpoint.json, candidate.bundle, check evidence, and review
+#      record into its artifact.
 #   3. Publish: trusted release bundle only; short-lived GitHub App token scoped
 #      to contents:write, pull-requests:write, issues:write (NEVER checks:write);
 #      validates ancestry, remote tips, redaction, and PR copy; saves branch and
@@ -157,6 +157,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: workspace
+          fetch-depth: 0
           token: ${{ inputs.mode == 'live' && steps.app-token.outputs.token || github.token }}
           persist-credentials: false
 
@@ -2007,6 +2008,10 @@ jobs:
           path: ${{ runner.temp }}/sandcastle-runner
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/trusted-plan
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
           name: engineer-output
           path: ${{ runner.temp }}/publish-artifacts
 
@@ -2027,6 +2032,7 @@ jobs:
         env:
           INPUT_STAGE: publish
           INPUT_MODE: simulated
+          INPUT_PLAN-PATH: ${{ runner.temp }}/trusted-plan/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/publish-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
 
@@ -2036,6 +2042,7 @@ jobs:
         env:
           INPUT_STAGE: publish
           INPUT_MODE: live
+          INPUT_PLAN-PATH: ${{ runner.temp }}/trusted-plan/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/publish-artifacts
           GITHUB_PUBLISH_TOKEN: ${{ steps.app-token.outputs.token }}
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
@@ -2076,7 +2083,12 @@ jobs:
   report:
     name: Report
     needs: [plan-claim, publish]
+    # always() is required: GitHub otherwise skips this job because the unused
+    # provider Engineer jobs further up the chain were skipped.
     if: >-
+      always() &&
+      needs.plan-claim.result == 'success' &&
+      needs.publish.result == 'success' &&
       needs.plan-claim.outputs.should_run == 'true' &&
       needs.publish.outputs.published == 'true'
     runs-on: ubuntu-24.04

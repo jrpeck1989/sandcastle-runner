@@ -300,6 +300,29 @@ describe("reusable 4-job delivery workflow (.github/workflows/delivery.yml)", ()
     expect(tokenWith["permission-issues"]).toBeUndefined();
   });
 
+  it("uses always() on every job that has a conditional job anywhere upstream", () => {
+    // Without a status function GitHub adds an implicit success(), which skips a job when ANY
+    // ancestor was skipped. Unused provider jobs are always skipped, so Report never ran.
+    const { jobs } = parsed;
+    const ancestorsOf = (jobId: string, seen = new Set<string>()): ReadonlySet<string> => {
+      for (const parent of [jobs[jobId]?.needs ?? []].flat()) {
+        if (seen.has(parent)) continue;
+        seen.add(parent);
+        ancestorsOf(parent, seen);
+      }
+      return seen;
+    };
+    const affected = Object.keys(jobs).filter((jobId) =>
+      [...ancestorsOf(jobId)].some((ancestor) => jobs[ancestor]?.if !== undefined),
+    );
+    expect(affected).toEqual(expect.arrayContaining(["publish", "report"]));
+    for (const jobId of affected) {
+      expect(jobs[jobId]?.if, `${jobId} would be skipped with its skipped ancestors`).toMatch(/^always\(\) &&/);
+    }
+    // always() also runs after failures, so Report must require a successful Publish itself.
+    expect(jobs.report?.if).toContain("needs.publish.result == 'success'");
+  });
+
   it("matches every input and secret emitted by buildInitScaffold() caller workflows", () => {
     const callConfig = parsed.on.workflow_call as {
       readonly inputs: Record<string, unknown>;
