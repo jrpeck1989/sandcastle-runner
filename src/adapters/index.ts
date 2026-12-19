@@ -43,3 +43,4 @@ export * from "./github-stacks.ts";
 export * from "./simulated-factory.ts";
 export * from "./github-branch-protection.ts";
 export * from "./doctor-repo.ts";
+export * from "./candidate-bundle.ts";

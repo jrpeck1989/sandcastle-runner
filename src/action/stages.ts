@@ -15,7 +15,8 @@
  * - `stack`: opt-in `github-native` stack automation / queue drain entrypoint.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { importAndPushCandidateBundle } from "../adapters/candidate-bundle.ts";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
 import { gitTry } from "../adapters/git.ts";
 import { readGitHubBranchProtection } from "../adapters/github-branch-protection.ts";
@@ -42,6 +43,7 @@ import {
   validateReportContext,
   type DeliveryPlanRecord,
   type EngineerRoleScope,
+  type TicketContextRecord,
 } from "../core/action-stages.ts";
 import { errorMessage } from "../core/bounded-sandbox.ts";
 import {
@@ -55,11 +57,13 @@ import { evaluateBranchProtection } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
 import { factoryBranch } from "../core/issue-branch.ts";
-import { queuePolicyFromConfig, type QueueSnapshot } from "../core/issue-tracker.ts";
+import { queuePolicyFromConfig, type ParentSpec, type QueueSnapshot } from "../core/issue-tracker.ts";
 import { syncNativeStacks, type GitHubStackRegistrar } from "../core/native-stacks.ts";
 import { parseRepositorySlug, previewQueue } from "../core/queue-preview.ts";
 import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts";
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
+import { validateReviewApproval } from "../core/review-verdict.ts";
+import { runLiveEngineer } from "./live-engineer.ts";
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
 
@@ -67,6 +71,8 @@ export interface ActionContext {
   readonly cwd: string;
   readonly env: HostEnv;
   readonly fetchFn?: typeof fetch;
+  /** Optional git remote URL override for Publish bundle push (used in integration tests). */
+  readonly gitRemoteUrl?: string;
 }
 
 /** GitHub Actions passes input `config-path` as `INPUT_CONFIG-PATH`. */
@@ -203,20 +209,32 @@ export const createBaseBundle = async (options: {
   readonly token: string;
 }): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> => {
   const { cwd, bundlePath, baseBranch, baseSha, token } = options;
+  const authOpts =
+    token === ""
+      ? {}
+      : {
+          env: {
+            GIT_CONFIG_COUNT: "1",
+            GIT_CONFIG_KEY_0: "http.extraHeader",
+            GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${token}`, "utf8").toString("base64")}`,
+          },
+        };
+  // Shallow checkouts (e.g. default actions/checkout fetch-depth: 1) produce incomplete git bundles that fail to unpack.
+  const shallow = await gitTry(["rev-parse", "--is-shallow-repository"], { cwd });
+  if (shallow.code === 0 && shallow.stdout.trim() === "true") {
+    const unshallowed = await gitTry(["fetch", "--quiet", "--no-tags", "--unshallow", "origin"], { cwd, ...authOpts });
+    if (unshallowed.code !== 0) {
+      return {
+        ok: false,
+        reason: `Failed to unshallow checkout before creating base bundle: ${unshallowed.stderr.trim() || "git fetch --unshallow failed"}.`,
+      };
+    }
+  }
   const hasBase = async (): Promise<boolean> => (await gitTry(["cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
   if (!(await hasBase())) {
-    const auth = Buffer.from(`x-access-token:${token}`, "utf8").toString("base64");
     const fetched = await gitTry(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseBranch}`], {
       cwd,
-      ...(token === ""
-        ? {}
-        : {
-            env: {
-              GIT_CONFIG_COUNT: "1",
-              GIT_CONFIG_KEY_0: "http.extraHeader",
-              GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${auth}`,
-            },
-          }),
+      ...authOpts,
     });
     if (!(await hasBase())) {
       return {
@@ -381,6 +399,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
 
   const selected = preview.next;
   const selectedTicket = snapshot.tickets.find((t) => t.id === selected.id);
+  let loadedParent: ParentSpec | null = null;
   if (selectedTicket !== undefined && selectedTicket.parentId !== null) {
     const parent = await tracker.readParentSpec(selectedTicket.parentId);
     const parentValidation = validateParentSpecification(parent);
@@ -391,24 +410,22 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
         stderr: "",
       };
     }
+    loadedParent = parent;
   }
+  const comments = await tracker.readComments(selected.id);
 
   await tracker.setStage(selected.id, "implementing");
 
   const numericId = /^\d+$/.test(selected.id) ? Number(selected.id) : 1;
   const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(numericId);
+  const defaultBranchRef =
+    snapshot.defaultBranch.status === "loaded"
+      ? snapshot.defaultBranch.value
+      : { name: defaultBranch, sha: await readHeadSha(cwd) };
   const baseBranch =
-    selected.action.kind === "start"
-      ? selected.action.base.branch
-      : snapshot.defaultBranch.status === "loaded"
-        ? snapshot.defaultBranch.value.name
-        : defaultBranch;
+    selected.action.kind === "start" ? selected.action.base.branch : defaultBranchRef.name;
   const baseSha =
-    selected.action.kind === "start"
-      ? selected.action.base.sha
-      : snapshot.defaultBranch.status === "loaded"
-        ? snapshot.defaultBranch.value.sha
-        : await readHeadSha(cwd);
+    selected.action.kind === "start" ? selected.action.base.sha : defaultBranchRef.sha;
   const plan: DeliveryPlanRecord = {
     schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
     mode: "live",
@@ -435,6 +452,25 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     planPath = join(outDir, "delivery-plan.json");
     writeJsonFile(planPath, plan);
     writeConfigSnapshot(outDir, loadedConfig.sourcePath);
+    if (selectedTicket !== undefined) {
+      const ticketContext: TicketContextRecord = {
+        schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
+        ticket: {
+          id: selectedTicket.id,
+          displayId: selectedTicket.displayId,
+          title: selectedTicket.title,
+          body: selectedTicket.body,
+          ...(selectedTicket.url === undefined ? {} : { url: selectedTicket.url }),
+          state: selectedTicket.state,
+          labels: selectedTicket.labels,
+          parentId: selectedTicket.parentId,
+        },
+        comments,
+        parent: loadedParent,
+        defaultBranch: defaultBranchRef,
+      };
+      writeJsonFile(join(outDir, "ticket-context.json"), ticketContext);
+    }
     // Export a git bundle of the verified base commit so Engineer runs with ZERO GitHub credentials.
     const bundled = await createBaseBundle({ cwd, bundlePath: join(outDir, "repo-base.bundle"), baseBranch, baseSha, token });
     if (!bundled.ok) {
@@ -554,18 +590,21 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
     }
   }
 
-  // Live Engineer is not built yet: it must unpack repo-base.bundle, run the
-  // role scope through the delivery engine in hardened containers, and export a
-  // candidate bundle that Publish pushes. Until then it fails closed, so a live
-  // run can never report a fake approval or reach Publish.
-  writeOutputs(env, { outcome: "not-implemented", approved: "false", needs_fix: "false", checkpoint_path: "" });
-  const message =
-    `Live Engineer (${roleScope}) is not implemented yet in the bundled GitHub Action. ` +
-    "Use mode: simulated in CI, or run live delivery on your own machine with `sandcastle-runner run --profile local`.";
-  return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
+  return runLiveEngineer({
+    cwd,
+    env,
+    config,
+    plan,
+    roleScope,
+    ...(provider !== undefined ? { provider } : {}),
+    ...(artifactDir !== undefined ? { artifactDir } : {}),
+    writeOutputs: (outputs) => {
+      writeOutputs(env, outputs);
+    },
+  });
 };
 
-const runPublishStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
+const runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContext): Promise<CliResult> => {
   const mode = parseMode(actionInput(env, "mode"));
   const configPath = actionInput(env, "config-path");
   const checkpointInput = actionInput(env, "checkpoint-path");
@@ -612,6 +651,102 @@ const runPublishStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<Cl
 
   if (resolvedCheckpoint === undefined) {
     return { exitCode: 1, stdout: errorCommand("Missing checkpoint-path or artifact-dir for Publish stage."), stderr: "" };
+  }
+  if (!existsSync(resolvedCheckpoint)) {
+    return { exitCode: 1, stdout: errorCommand(`Checkpoint file not found at "${resolvedCheckpoint}".`), stderr: "" };
+  }
+
+  let parsedCheckpoint: ReturnType<typeof parseCheckpointRecord>;
+  try {
+    parsedCheckpoint = parseCheckpointRecord(JSON.parse(readFileSync(resolvedCheckpoint, "utf8")) as unknown);
+  } catch (error) {
+    return {
+      exitCode: 1,
+      stdout: errorCommand(`Invalid JSON in checkpoint: ${error instanceof Error ? error.message : String(error)}`),
+      stderr: "",
+    };
+  }
+  if (!parsedCheckpoint.ok) {
+    return { exitCode: 1, stdout: errorCommand(`Invalid checkpoint: ${parsedCheckpoint.reason}`), stderr: "" };
+  }
+  const checkpoint = parsedCheckpoint.record;
+  const approval = checkpoint.reviewState?.approvedEvidence;
+  if (approval === undefined || checkpoint.prCopyState === undefined || checkpoint.headSha === null) {
+    const message = "Checkpoint does not contain approved review evidence, PR copy, and a valid headSha.";
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "invalid-approval" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
+  }
+
+  const resolvedArtifactDir = artifactDir !== undefined ? resolve(cwd, artifactDir) : dirname(resolvedCheckpoint);
+  let plannedBaseBranch = checkpoint.baseBranch;
+  let plannedBaseSha = checkpoint.baseSha;
+  let defaultBranch = actionInput(env, "default-branch");
+
+  const planFile = join(resolvedArtifactDir, "delivery-plan.json");
+  if (existsSync(planFile)) {
+    const parsedPlan = parseDeliveryPlan(JSON.parse(readFileSync(planFile, "utf8")) as unknown);
+    if (!parsedPlan.ok) {
+      return { exitCode: 1, stdout: errorCommand(`Invalid delivery plan: ${parsedPlan.reason}`), stderr: "" };
+    }
+    const plan = parsedPlan.plan;
+    if (!plan.shouldRun || plan.baseBranch === undefined || plan.baseSha === undefined || plan.branch === undefined || plan.ticketId === undefined) {
+      return { exitCode: 1, stdout: errorCommand("Delivery plan is incomplete for Publish stage."), stderr: "" };
+    }
+    if (
+      plan.repositoryId.toLowerCase() !== checkpoint.repositoryId.toLowerCase() ||
+      plan.ticketId !== checkpoint.ticketId ||
+      plan.branch !== checkpoint.branch ||
+      plan.baseBranch !== checkpoint.baseBranch ||
+      plan.baseSha !== checkpoint.baseSha ||
+      (plan.policyDigest !== undefined && plan.policyDigest !== checkpoint.policyDigest)
+    ) {
+      const message = "Checkpoint does not match the planned ticket, branch, base commit, or policy digest.";
+      writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "plan-mismatch" });
+      return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
+    }
+    plannedBaseBranch = plan.baseBranch;
+    plannedBaseSha = plan.baseSha;
+    defaultBranch = plan.defaultBranch;
+  }
+
+  const approvalCheck = validateReviewApproval(approval, {
+    baseBranch: plannedBaseBranch,
+    baseSha: plannedBaseSha,
+    headSha: checkpoint.headSha,
+    policyDigest: checkpoint.policyDigest,
+  });
+  if (!approvalCheck.valid) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: approvalCheck.reasonCode });
+    return { exitCode: 1, stdout: errorCommand(approvalCheck.detail), stderr: `${approvalCheck.detail}\n` };
+  }
+
+  const targetRepo = repo ?? env.GITHUB_REPOSITORY ?? checkpoint.repositoryId;
+  const serverUrl = (env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "");
+  const remoteUrl = gitRemoteUrl ?? `${serverUrl}/${targetRepo}.git`;
+  const publishToken = (env.GITHUB_PUBLISH_TOKEN ?? env.GITHUB_TOKEN ?? "").trim();
+  if (gitRemoteUrl === undefined && publishToken === "") {
+    const message = "Missing GitHub publish token: set GITHUB_PUBLISH_TOKEN (or GITHUB_TOKEN).";
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: "publish-api-error" });
+    return { exitCode: 1, stdout: errorCommand(message), stderr: `${message}\n` };
+  }
+
+  // Import candidate.bundle, verify it descends from the planned base commit, and push non-force before opening the PR.
+  const bundlePath = join(resolvedArtifactDir, "candidate.bundle");
+  const baseBundlePath = join(resolvedArtifactDir, "repo-base.bundle");
+  const pushed = await importAndPushCandidateBundle({
+    bundlePath,
+    ...(existsSync(baseBundlePath) ? { baseBundlePath } : {}),
+    branch: checkpoint.branch,
+    baseBranch: plannedBaseBranch,
+    baseSha: plannedBaseSha,
+    ...(defaultBranch === undefined ? {} : { defaultBranch }),
+    expectedHeadSha: checkpoint.headSha,
+    remoteUrl,
+    ...(publishToken === "" ? {} : { token: publishToken }),
+  });
+  if (!pushed.ok) {
+    writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: pushed.code });
+    return { exitCode: 1, stdout: errorCommand(pushed.reason), stderr: `${pushed.reason}\n` };
   }
 
   const result = await runPublishCommand(

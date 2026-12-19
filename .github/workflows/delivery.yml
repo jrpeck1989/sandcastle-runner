@@ -17,8 +17,8 @@ name: Sandcastle Delivery (Reusable)
 #      provider, and expands into provider-separated jobs (1 bounded fix ->
 #      re-review cycle per run, failing closed if unapproved so unapproved code
 #      never reaches PR copy or Publish) when roles use different providers.
-#      NOTE: live Engineer is not implemented yet and fails closed; only
-#      `mode: simulated` runs end to end in CI today.
+#      Exports checkpoint.json, candidate.bundle, check evidence, and review
+#      record into its artifact.
 #   3. Publish: trusted release bundle only; short-lived GitHub App token scoped
 #      to contents:write, pull-requests:write, issues:write (NEVER checks:write);
 #      validates ancestry, remote tips, redaction, and PR copy; saves branch and
@@ -157,6 +157,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: workspace
+          fetch-depth: 0
           token: ${{ inputs.mode == 'live' && steps.app-token.outputs.token || github.token }}
           persist-credentials: false
 

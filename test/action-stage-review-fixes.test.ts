@@ -27,7 +27,7 @@ const jsonResponse = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 describe("live engineer stage (SPEC-1 / STD-3)", () => {
-  it("fails closed instead of reporting fake ready-for-publish outputs", async () => {
+  it("fails closed when invoked without a delivery plan instead of reporting fake ready-for-publish outputs", async () => {
     const dir = tempDir("sandcastle-live-engineer-");
     writeFileSync(join(dir, "sandcastle-runner.config.json"), JSON.stringify({ schemaVersion: 1, checks: { command: "true" } }));
     const outputFile = join(dir, "github-output.txt");
@@ -46,7 +46,7 @@ describe("live engineer stage (SPEC-1 / STD-3)", () => {
     });
     expect(result.exitCode).toBe(1);
     expect(result.stdout).toContain("::error::");
-    expect(result.stdout).toMatch(/not (yet )?implemented/i);
+    expect(result.stdout).toMatch(/delivery-plan\.json/i);
     expect(readFileSync(outputFile, "utf8")).not.toContain("ready-for-publish");
   });
 });
