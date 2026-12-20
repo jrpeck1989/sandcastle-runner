@@ -187,6 +187,8 @@ describe.each(CONVENIENCE_IMAGE_VARIANTS)("convenience Dockerfile: %s", (variant
 
     expect(content).toContain("/home/agent/workspace");
     expect(content).toContain("HOME=/home/agent");
+    // GitHub's machines run the container as user 1001, who does not own the home directory.
+    expect(content).toContain("chmod -R a+rwX /home/agent\n");
 
     const entrypoints = instructions.filter((i) => i.keyword === "ENTRYPOINT");
     expect(entrypoints[entrypoints.length - 1]?.args).toBe('["sleep", "infinity"]');
