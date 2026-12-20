@@ -50,7 +50,6 @@ import { allProviderCredentialNames } from "../core/credential-guard.ts";
 import { runTicket, type RunTicketResult } from "../core/delivery-engine.ts";
 import { checkSandboxEnvFile } from "../core/env-guard.ts";
 import type { HarnessId } from "../core/harness-registry.ts";
-import { describeResult } from "../core/implement-scenarios.ts";
 import {
   DEFAULT_QUEUE_POLICY,
   queuePolicyFromConfig,
@@ -65,6 +64,7 @@ import { loaded } from "../core/pull-evidence.ts";
 import { redactSecrets, secretValuesFrom } from "../core/redaction.ts";
 import type { ReviewRecord } from "../core/review-verdict.ts";
 import { DEFAULT_SANDBOX_IMAGE } from "../core/sandbox-policy.ts";
+import { finishEngineerJob } from "./engineer-result.ts";
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
 
@@ -505,18 +505,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       checkpoint_path: existsSync(checkpointPath) ? checkpointPath : "",
     });
 
-    const markdown = [
-      `## Sandcastle engineer (${roleScope}, ${result.displayId})`,
-      "",
-      ...describeResult(result, secrets, policy.labels),
-      "",
-    ].join("\n");
-
-    return {
-      exitCode: succeeded ? 0 : 1,
-      stdout: succeeded ? markdown : `${errorCommand(`Live Engineer (${roleScope}) finished with outcome "${result.outcome}".`)}${markdown}`,
-      stderr: "",
-    };
+    return finishEngineerJob({ result, roleScope, env, secrets, labels: policy.labels });
   } finally {
     removeTree(workDir);
   }
