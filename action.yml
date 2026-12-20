@@ -62,6 +62,10 @@ inputs:
   job-results:
     description: "GitHub's toJSON(needs) for the settle stage: the result and outputs of every earlier job."
     required: false
+  simulated-review:
+    description: "What the scripted reviewer does in a simulated plan-claim stage: approve or reject."
+    required: false
+    default: approve
 outputs:
   should_run:
     description: "Whether downstream delivery stages should run ('true' or 'false')."

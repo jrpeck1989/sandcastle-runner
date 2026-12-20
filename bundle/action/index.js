@@ -82323,6 +82323,7 @@ var ACTION_STAGES = [
   "stack"
 ];
 var ENGINEER_ROLE_SCOPES = ["all", "implement", "review", "fix", "pr-writer"];
+var SIMULATED_REVIEWS = ["approve", "reject"];
 var DELIVERY_PLAN_SCHEMA_VERSION = 1;
 var rolesForEngineerScope = (scope5, config2) => {
   if (scope5 === "implement") return ["implement"];
@@ -82578,6 +82579,10 @@ var parseDeliveryPlan = (raw) => {
   if (raw.policyDigest !== void 0 && (typeof raw.policyDigest !== "string" || !SHA_64.test(raw.policyDigest))) {
     return { ok: false, reason: "delivery plan policyDigest must be a 64-hex SHA-256 digest" };
   }
+  const simulatedReview = SIMULATED_REVIEWS.find((known) => known === raw.simulatedReview);
+  if (raw.simulatedReview !== void 0 && (simulatedReview === void 0 || raw.mode !== "simulated")) {
+    return { ok: false, reason: "delivery plan simulatedReview must be approve or reject, on a simulated plan only" };
+  }
   if (!isRecord(raw.providerTopology)) {
     return { ok: false, reason: "delivery plan providerTopology must be an object" };
   }
@@ -82629,7 +82634,8 @@ var parseDeliveryPlan = (raw) => {
       }
     },
     stackMode: raw.stackMode,
-    autoDrain: raw.autoDrain
+    autoDrain: raw.autoDrain,
+    ...simulatedReview === void 0 ? {} : { simulatedReview }
   };
   return { ok: true, plan };
 };
@@ -89151,6 +89157,7 @@ var createSimulatedFactory = async (options = {}) => {
       ...runOptions.stopAfterVerify === void 0 ? {} : { stopAfterVerify: runOptions.stopAfterVerify },
       ...runOptions.stopAfterReview === void 0 ? {} : { stopAfterReview: runOptions.stopAfterReview },
       ...runOptions.stopAfterPrCopy === void 0 ? {} : { stopAfterPrCopy: runOptions.stopAfterPrCopy },
+      ...runOptions.roleScope === void 0 ? {} : { roleScope: runOptions.roleScope },
       ...runOptions.runUrl === void 0 ? {} : { runUrl: runOptions.runUrl }
     });
     return withRunLedger(
@@ -93199,6 +93206,17 @@ var parseRoleScope = (raw) => {
   }
   throw new Error(`Invalid role-scope "${value2}". Use one of: ${ENGINEER_ROLE_SCOPES.join(", ")}.`);
 };
+var parseSimulatedReview = (raw, mode) => {
+  const value2 = (raw ?? "approve").trim();
+  const review = SIMULATED_REVIEWS.find((known) => known === value2);
+  if (review === void 0) {
+    throw new Error(`Invalid simulated-review "${value2}". Use one of: ${SIMULATED_REVIEWS.join(", ")}.`);
+  }
+  if (review !== "approve" && mode !== "simulated") {
+    throw new Error(`simulated-review "${review}" only works in simulated mode. A live run uses the real reviewer.`);
+  }
+  return review;
+};
 var planOutputs = (plan, config2, planPath) => ({
   should_run: plan.shouldRun ? "true" : "false",
   ticket_id: plan.ticketId ?? "",
@@ -93264,6 +93282,7 @@ var createBaseBundle = async (options) => {
 };
 var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   const mode = parseMode(actionInput(env, "mode"));
+  const simulatedReview = parseSimulatedReview(actionInput(env, "simulated-review"), mode);
   const configPath = actionInput(env, "config-path");
   const ticketInput = actionInput(env, "ticket");
   const defaultBranch = actionInput(env, "default-branch") ?? "main";
@@ -93319,7 +93338,8 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       ...configPath !== void 0 ? { configPath } : {},
       providerTopology: topology,
       stackMode: config2.stack.mode,
-      autoDrain: config2.stack.autoDrain
+      autoDrain: config2.stack.autoDrain,
+      simulatedReview
     };
     const planPath2 = artifactDir !== void 0 ? join23(resolve11(cwd, artifactDir), "delivery-plan.json") : void 0;
     if (planPath2 !== void 0) {
@@ -93476,6 +93496,26 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}
 `, stderr: "" };
 };
+var priorCheckpointStage = (cwd, artifactDir) => {
+  if (artifactDir === void 0) return void 0;
+  const path2 = join23(resolve11(cwd, artifactDir), "checkpoint.json");
+  if (!existsSync14(path2)) return void 0;
+  const parsed = parseCheckpointRecord(JSON.parse(readFileSync12(path2, "utf8")));
+  return parsed.ok ? parsed.record.stage : void 0;
+};
+var runRejectedSimulation = async (factory, ticketId, roleScope, isRereview) => {
+  const runScope = (scope5, config2 = factory.config) => factory.run({ ticketId, behaviour: "complete", reviewerBehaviour: "exhaust-fixes", roleScope: scope5, config: config2 });
+  if (roleScope === "review" && isRereview) return runScope("all", { ...factory.config, maxFixCycles: 1 });
+  if (roleScope === "all" || roleScope === "pr-writer") return runScope("all");
+  let result2 = await runScope("implement");
+  const laterRoles = { implement: [], review: ["review"], fix: ["review", "fix"] };
+  for (const role of laterRoles[roleScope]) {
+    if (result2.outcome === "refused" || result2.outcome === "blocked") break;
+    await factory.tracker.setStage(ticketId, null);
+    result2 = await runScope(role);
+  }
+  return result2;
+};
 var runEngineerStage = async ({ cwd, env }) => {
   const mode = parseMode(actionInput(env, "mode"));
   const provider = parseProvider(actionInput(env, "provider"));
@@ -93519,8 +93559,9 @@ var runEngineerStage = async ({ cwd, env }) => {
       ...plan !== void 0 ? { repo: plan.repositoryId } : {}
     });
     try {
-      const result2 = await factory.run({
-        ticketId: ticketInput ?? plan?.ticketId ?? SIMULATED_ISSUE_ID,
+      const ticketId = ticketInput ?? plan?.ticketId ?? SIMULATED_ISSUE_ID;
+      const result2 = plan?.simulatedReview === "reject" ? await runRejectedSimulation(factory, ticketId, roleScope, priorCheckpointStage(cwd, artifactDir) === "fixed") : await factory.run({
+        ticketId,
         behaviour: "complete",
         reviewerBehaviour: "approve-first",
         stopAfterVerify: roleScope === "implement",
@@ -93543,7 +93584,7 @@ var runEngineerStage = async ({ cwd, env }) => {
           roleScope,
           provider: provider ?? plan?.providerTopology.singleProvider ?? config2.roles.implement.harness
         });
-        const review = result2.outcome === "approved" || result2.outcome === "published" ? result2.review : result2.outcome === "blocked" ? result2.review : void 0;
+        const review = "review" in result2 ? result2.review : void 0;
         if (review !== void 0) {
           writeJsonFile(join23(outDir, "review-record.json"), review);
         }
@@ -93557,7 +93598,7 @@ var runEngineerStage = async ({ cwd, env }) => {
       writeOutputs(env, {
         outcome: result2.outcome,
         approved: approved ? "true" : "false",
-        needs_fix: "false",
+        needs_fix: result2.outcome === "needs-fix" ? "true" : "false",
         checkpoint_path: checkpointPath
       });
       const redactList = [...secretValuesFrom(env), ...Object.values(dummyHostEnvForConfig(config2))];
@@ -93567,7 +93608,7 @@ var runEngineerStage = async ({ cwd, env }) => {
         ...describeResult(result2, redactList),
         ""
       ].join("\n");
-      const exitCode = result2.outcome === "approved" || result2.outcome === "ready-for-review" || result2.outcome === "published" ? 0 : 1;
+      const exitCode = result2.outcome === "blocked" || result2.outcome === "refused" ? 1 : 0;
       return { exitCode, stdout: markdown, stderr: "" };
     } finally {
       factory.cleanup();

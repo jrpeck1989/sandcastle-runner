@@ -25,7 +25,7 @@ import { readGitHubBranchProtection } from "../adapters/github-branch-protection
 import { createGitHubHttpClient, createGitHubReadOnlyTransport } from "../adapters/github-http.ts";
 import { createGitHubStackRegistrar } from "../adapters/github-stacks.ts";
 import { runPreflightCommand } from "../adapters/preflight-runner.ts";
-import { createSimulatedFactory, dummyHostEnvForConfig } from "../adapters/simulated-factory.ts";
+import { createSimulatedFactory, dummyHostEnvForConfig, type SimulatedFactory } from "../adapters/simulated-factory.ts";
 import { loadBundledSkills } from "../adapters/skills-loader.ts";
 import { createTrackerFromConfig } from "../adapters/tracker-factory.ts";
 import type { CliResult } from "../cli/index.ts";
@@ -40,6 +40,7 @@ import {
   formatGitHubOutputs,
   parseDeliveryPlan,
   planProviderTopology,
+  SIMULATED_REVIEWS,
   validateEngineerContext,
   validatePlanClaimContext,
   validatePublishContext,
@@ -47,6 +48,7 @@ import {
   validateSettleContext,
   type DeliveryPlanRecord,
   type EngineerRoleScope,
+  type SimulatedReview,
   type TicketContextRecord,
 } from "../core/action-stages.ts";
 import { errorMessage } from "../core/bounded-sandbox.ts";
@@ -62,7 +64,7 @@ import {
   type ConfigIssue,
   type ResolvedRunnerConfig,
 } from "../core/config-schema.ts";
-import { parseNumericIssueId } from "../core/delivery-engine.ts";
+import { parseNumericIssueId, type RunTicketResult } from "../core/delivery-engine.ts";
 import { evaluateBranchProtection } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
@@ -190,6 +192,18 @@ const parseRoleScope = (raw: string | undefined): EngineerRoleScope => {
   throw new Error(`Invalid role-scope "${value}". Use one of: ${ENGINEER_ROLE_SCOPES.join(", ")}.`);
 };
 
+const parseSimulatedReview = (raw: string | undefined, mode: RunMode): SimulatedReview => {
+  const value = (raw ?? "approve").trim();
+  const review = SIMULATED_REVIEWS.find((known) => known === value);
+  if (review === undefined) {
+    throw new Error(`Invalid simulated-review "${value}". Use one of: ${SIMULATED_REVIEWS.join(", ")}.`);
+  }
+  if (review !== "approve" && mode !== "simulated") {
+    throw new Error(`simulated-review "${review}" only works in simulated mode. A live run uses the real reviewer.`);
+  }
+  return review;
+};
+
 const planOutputs = (
   plan: DeliveryPlanRecord,
   config: ResolvedRunnerConfig,
@@ -278,6 +292,7 @@ export const createBaseBundle = async (options: {
 
 const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
   const mode = parseMode(actionInput(env, "mode"));
+  const simulatedReview = parseSimulatedReview(actionInput(env, "simulated-review"), mode);
   const configPath = actionInput(env, "config-path");
   const ticketInput = actionInput(env, "ticket");
   const defaultBranch = actionInput(env, "default-branch") ?? "main";
@@ -335,6 +350,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       providerTopology: topology,
       stackMode: config.stack.mode,
       autoDrain: config.stack.autoDrain,
+      simulatedReview,
     };
     const planPath = artifactDir !== undefined ? join(resolve(cwd, artifactDir), "delivery-plan.json") : undefined;
     if (planPath !== undefined) {
@@ -508,6 +524,43 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
 };
 
+const priorCheckpointStage = (cwd: string, artifactDir: string | undefined): CheckpointRecord["stage"] | undefined => {
+  if (artifactDir === undefined) return undefined;
+  const path = join(resolve(cwd, artifactDir), "checkpoint.json");
+  if (!existsSync(path)) return undefined;
+  const parsed = parseCheckpointRecord(JSON.parse(readFileSync(path, "utf8")) as unknown);
+  return parsed.ok ? parsed.record.stage : undefined;
+};
+
+/**
+ * Runs one Engineer job of a simulated delivery whose reviewer never approves.
+ * Each job starts from a fresh temporary repository, so it first replays the
+ * earlier roles to reach the state a live job would load from its artifact.
+ */
+const runRejectedSimulation = async (
+  factory: SimulatedFactory,
+  ticketId: string,
+  roleScope: EngineerRoleScope,
+  isRereview: boolean,
+): Promise<RunTicketResult> => {
+  const runScope = (scope: EngineerRoleScope, config: ResolvedRunnerConfig = factory.config): Promise<RunTicketResult> =>
+    factory.run({ ticketId, behaviour: "complete", reviewerBehaviour: "exhaust-fixes", roleScope: scope, config });
+
+  // The provider-separated workflow allows one fix, then the re-review decides.
+  if (roleScope === "review" && isRereview) return runScope("all", { ...factory.config, maxFixCycles: 1 });
+  if (roleScope === "all" || roleScope === "pr-writer") return runScope("all");
+
+  let result = await runScope("implement");
+  const laterRoles = { implement: [], review: ["review"], fix: ["review", "fix"] } as const;
+  for (const role of laterRoles[roleScope]) {
+    if (result.outcome === "refused" || result.outcome === "blocked") break;
+    // The previous role left its stage label on the practice ticket, which would stop the next one selecting it.
+    await factory.tracker.setStage(ticketId, null);
+    result = await runScope(role);
+  }
+  return result;
+};
+
 const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult> => {
   const mode = parseMode(actionInput(env, "mode"));
   const provider = parseProvider(actionInput(env, "provider"));
@@ -554,15 +607,19 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
       ...(plan !== undefined ? { repo: plan.repositoryId } : {}),
     });
     try {
-      const result = await factory.run({
-        ticketId: ticketInput ?? plan?.ticketId ?? SIMULATED_ISSUE_ID,
-        behaviour: "complete",
-        reviewerBehaviour: "approve-first",
-        stopAfterVerify: roleScope === "implement",
-        stopAfterReview: roleScope === "review",
-        // Publish runs in its own job, so the engineer stops once the PR copy is written.
-        stopAfterPrCopy: roleScope === "all" || roleScope === "pr-writer",
-      });
+      const ticketId = ticketInput ?? plan?.ticketId ?? SIMULATED_ISSUE_ID;
+      const result =
+        plan?.simulatedReview === "reject"
+          ? await runRejectedSimulation(factory, ticketId, roleScope, priorCheckpointStage(cwd, artifactDir) === "fixed")
+          : await factory.run({
+              ticketId,
+              behaviour: "complete",
+              reviewerBehaviour: "approve-first",
+              stopAfterVerify: roleScope === "implement",
+              stopAfterReview: roleScope === "review",
+              // Publish runs in its own job, so the engineer stops once the PR copy is written.
+              stopAfterPrCopy: roleScope === "all" || roleScope === "pr-writer",
+            });
 
       const approved = result.outcome === "approved" || result.outcome === "published";
       let checkpointPath = "";
@@ -579,12 +636,7 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
           roleScope,
           provider: provider ?? plan?.providerTopology.singleProvider ?? config.roles.implement.harness,
         });
-        const review =
-          result.outcome === "approved" || result.outcome === "published"
-            ? result.review
-            : result.outcome === "blocked"
-              ? result.review
-              : undefined;
+        const review = "review" in result ? result.review : undefined;
         if (review !== undefined) {
           writeJsonFile(join(outDir, "review-record.json"), review);
         }
@@ -598,7 +650,7 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
       writeOutputs(env, {
         outcome: result.outcome,
         approved: approved ? "true" : "false",
-        needs_fix: "false",
+        needs_fix: result.outcome === "needs-fix" ? "true" : "false",
         checkpoint_path: checkpointPath,
       });
 
@@ -609,7 +661,7 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
         ...describeResult(result, redactList),
         "",
       ].join("\n");
-      const exitCode = result.outcome === "approved" || result.outcome === "ready-for-review" || result.outcome === "published" ? 0 : 1;
+      const exitCode = result.outcome === "blocked" || result.outcome === "refused" ? 1 : 0;
       return { exitCode, stdout: markdown, stderr: "" };
     } finally {
       factory.cleanup();

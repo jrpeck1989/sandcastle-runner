@@ -364,6 +364,11 @@ describe("action-stages pure core", () => {
 
       const bad = parseDeliveryPlan({ ...plan, baseSha: "not-a-sha" });
       expect(bad.ok).toBe(false);
+
+      const rejecting = { ...plan, mode: "simulated", simulatedReview: "reject" } as const;
+      expect(parseDeliveryPlan(rejecting)).toEqual({ ok: true, plan: rejecting });
+      expect(parseDeliveryPlan({ ...rejecting, mode: "live" }).ok).toBe(false);
+      expect(parseDeliveryPlan({ ...rejecting, simulatedReview: "maybe" }).ok).toBe(false);
     });
 
     it("escapes error annotations and formats safe multiline GitHub outputs", () => {
