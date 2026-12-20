@@ -278,7 +278,7 @@ const settleTicket = (
   });
 
 /** Installs a scripted `codex` CLI and fix-aware `claude` CLI for provider-separated live tests. */
-const installFakeSplitHarnesses = (runtimeRoot: string): void => {
+const installFakeSplitHarnesses = (runtimeRoot: string, rereview: "approves" | "rejects"): void => {
   const claudeFixScript = String.raw`
 const { readFileSync, mkdirSync, writeFileSync, existsSync } = require("node:fs");
 const { execFileSync } = require("node:child_process");
@@ -362,6 +362,13 @@ if (prompt.includes("SANDCASTLE-PREFLIGHT-OK")) {
         suggestedFix: "Add a short comment line",
       }],
       priorFindings: [],
+    }));
+  } else if (${JSON.stringify(rereview)} === "rejects") {
+    emit(JSON.stringify({
+      verdict: "request-changes",
+      summary: "The comment does not say what the script prints.",
+      findings: [],
+      priorFindings: [{ id: "F-1", status: "still-open", evidence: "greeting.sh:2 is vague" }],
     }));
   } else {
     emit(JSON.stringify({
@@ -593,13 +600,13 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     expect(next.outputs).toMatchObject({ should_run: "true", ticket_id: "8" });
   }, 60_000);
 
-  it("chains provider-separated live Engineer jobs (implement -> review -> fix -> rereview -> pr-writer) -> Publish", async () => {
+  it.each(["approves", "rejects"] as const)("chains provider-separated live Engineer jobs (implement -> review -> fix -> rereview) when the re-review %s", async (rereview) => {
     const project = await createTempProject();
     cleanups.push(project.cleanup);
     const scratch = makeTempDir("sandcastle-live-split-");
     const runtimeRoot = join(scratch, "runtime");
     const runtime = createFakeContainerRuntime(runtimeRoot, { images: ["sandbox:test"] });
-    installFakeSplitHarnesses(runtimeRoot);
+    installFakeSplitHarnesses(runtimeRoot, rereview);
 
     writeFileSync(
       join(project.repoDir, "sandcastle-runner.config.json"),
@@ -693,6 +700,13 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     // 2D. Re-review (Codex-only) -> approves without overwriting check-evidence.json!
     const rev2 = await runEng("review", "codex", { SANDCASTLE_CODEX_API_KEY: CODEX_KEY });
     expect(rev2.res.exitCode, rev2.res.stdout + rev2.res.stderr).toBe(0);
+    if (rereview === "rejects") {
+      // The job passes unapproved, so GitHub does not offer to review the same commit again.
+      expect(rev2.outputs).toMatchObject({ outcome: "blocked", approved: "false", needs_fix: "false" });
+      expect(rev2.res.stdout).toContain("::warning::The independent review did not approve this change");
+      expect(rev2.res.stdout).toContain("Suggested fix: Add a short comment line");
+      return;
+    }
     expect(rev2.outputs.approved).toBe("true");
     expect(rev2.outputs.needs_fix).toBe("false");
 

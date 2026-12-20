@@ -85637,6 +85637,7 @@ var extractAddressedFindingIds = (fixResponse, expectedIds) => expectedIds.filte
 });
 
 // src/core/delivery-engine.ts
+var isReviewRejection = (result2) => result2.outcome === "blocked" && result2.reasons.length > 0 && result2.reasons.every((reason) => reason.code === "review-exhausted");
 var selectForImplementation = (snapshot, ticketId, baseOverride) => {
   const preview = previewQueue(snapshot);
   const ticket = snapshot.tickets.find((candidate) => candidate.id === ticketId);
@@ -87931,7 +87932,8 @@ var describeResult = (result2, secrets, labels = DEFAULT_LABELS) => {
     ...result2.base === null ? [] : [`- Base: \`${result2.base.branch}\` at \`${shortSha(result2.base.sha)}\`.`],
     `- Verification check: ${describeCheck(result2.check)}.`,
     "",
-    ...renderReasons(result2.reasons, secrets, (code) => `\`${code}\``)
+    ...renderReasons(result2.reasons, secrets, (code) => `\`${code}\``),
+    ...renderRemainingFindings(result2.remainingFindings ?? result2.review?.remainingFindings ?? [], secrets)
   ];
 };
 var renderImplementSummary = ({
@@ -92750,6 +92752,25 @@ var renderSettleHandover = (settlement, options) => {
 `;
 };
 
+// src/action/engineer-result.ts
+var finishEngineerJob = ({ result: result2, roleScope, env, secrets, labels }) => {
+  const markdown = [
+    `## Sandcastle engineer (${roleScope}, ${result2.displayId})`,
+    "",
+    ...describeResult(result2, secrets, labels),
+    ""
+  ].join("\n");
+  if (isReviewRejection(result2)) {
+    writeRunSummary(markdown, { env });
+    const notice = annotationCommand("warning", "The independent review did not approve this change, so nothing will be published.");
+    return { exitCode: 0, stdout: `${notice}${markdown}`, stderr: "" };
+  }
+  if (result2.outcome === "blocked" || result2.outcome === "refused") {
+    return { exitCode: 1, stdout: `${errorCommand(`Engineer (${roleScope}) finished with outcome "${result2.outcome}".`)}${markdown}`, stderr: "" };
+  }
+  return { exitCode: 0, stdout: markdown, stderr: "" };
+};
+
 // src/action/live-engineer.ts
 import { randomBytes as randomBytes9 } from "node:crypto";
 import { existsSync as existsSync13, mkdirSync as mkdirSync8, mkdtempSync as mkdtempSync6, readFileSync as readFileSync11, renameSync as renameSync5, rmSync as rmSync8, writeFileSync as writeFileSync6 } from "node:fs";
@@ -93114,17 +93135,7 @@ var runLiveEngineer = async (options) => {
       needs_fix: needsFix ? "true" : "false",
       checkpoint_path: existsSync13(checkpointPath) ? checkpointPath : ""
     });
-    const markdown = [
-      `## Sandcastle engineer (${roleScope}, ${result2.displayId})`,
-      "",
-      ...describeResult(result2, secrets, policy.labels),
-      ""
-    ].join("\n");
-    return {
-      exitCode: succeeded ? 0 : 1,
-      stdout: succeeded ? markdown : `${errorCommand(`Live Engineer (${roleScope}) finished with outcome "${result2.outcome}".`)}${markdown}`,
-      stderr: ""
-    };
+    return finishEngineerJob({ result: result2, roleScope, env, secrets, labels: policy.labels });
   } finally {
     removeTree(workDir);
   }
@@ -93602,14 +93613,7 @@ var runEngineerStage = async ({ cwd, env }) => {
         checkpoint_path: checkpointPath
       });
       const redactList = [...secretValuesFrom(env), ...Object.values(dummyHostEnvForConfig(config2))];
-      const markdown = [
-        `## Sandcastle engineer (${roleScope}, ${result2.displayId})`,
-        "",
-        ...describeResult(result2, redactList),
-        ""
-      ].join("\n");
-      const exitCode = result2.outcome === "blocked" || result2.outcome === "refused" ? 1 : 0;
-      return { exitCode, stdout: markdown, stderr: "" };
+      return finishEngineerJob({ result: result2, roleScope, env, secrets: redactList });
     } finally {
       factory.cleanup();
     }

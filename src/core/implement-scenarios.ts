@@ -8,7 +8,7 @@
  * Pure core module: zero I/O and zero `@ai-hero/sandcastle` imports.
  */
 import type { BlockedResult, RefusalStage, RunTicketResult } from "./delivery-engine.ts";
-import { describeCheck, describePublished, renderReasons } from "./implement-handover.ts";
+import { describeCheck, describePublished, renderReasons, renderRemainingFindings } from "./implement-handover.ts";
 import type { BlockCode } from "./implement-outcome.ts";
 import { factoryBranch } from "./issue-branch.ts";
 import {
@@ -534,6 +534,7 @@ export const describeResult = (
     `- Verification check: ${describeCheck(result.check)}.`,
     "",
     ...renderReasons(result.reasons, secrets, (code) => `\`${code}\``),
+    ...renderRemainingFindings(result.remainingFindings ?? result.review?.remainingFindings ?? [], secrets),
   ];
 };
 

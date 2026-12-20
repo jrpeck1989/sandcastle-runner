@@ -67,7 +67,7 @@ import {
 import { parseNumericIssueId, type RunTicketResult } from "../core/delivery-engine.ts";
 import { evaluateBranchProtection } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
-import { describeResult, SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
+import { SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
 import { factoryBranch } from "../core/issue-branch.ts";
 import {
   queuePolicyFromConfig,
@@ -83,6 +83,7 @@ import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts"
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
 import { validateReviewApproval } from "../core/review-verdict.ts";
 import { decideSettlement, parseSettleJobs, renderSettleHandover } from "../core/settle-ticket.ts";
+import { finishEngineerJob } from "./engineer-result.ts";
 import { runLiveEngineer } from "./live-engineer.ts";
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
@@ -655,14 +656,7 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
       });
 
       const redactList = [...secretValuesFrom(env), ...Object.values(dummyHostEnvForConfig(config))];
-      const markdown = [
-        `## Sandcastle engineer (${roleScope}, ${result.displayId})`,
-        "",
-        ...describeResult(result, redactList),
-        "",
-      ].join("\n");
-      const exitCode = result.outcome === "blocked" || result.outcome === "refused" ? 1 : 0;
-      return { exitCode, stdout: markdown, stderr: "" };
+      return finishEngineerJob({ result, roleScope, env, secrets: redactList });
     } finally {
       factory.cleanup();
     }
