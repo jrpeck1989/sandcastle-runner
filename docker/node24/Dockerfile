@@ -33,7 +33,8 @@ ENV HOME=/home/agent \
     AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 # Align non-root UID/GID for both rootless Podman (default 1000:1000 keep-id)
-# and GitHub-hosted Ubuntu runners (override AGENT_UID/AGENT_GID at build time).
+# and GitHub-hosted Ubuntu runners. The container runs as whichever user owns the
+# checkout (1001 on GitHub), so the home directory is writable by every user.
 ARG AGENT_UID=1000
 ARG AGENT_GID=1000
 RUN set -eu; \
@@ -41,7 +42,7 @@ RUN set -eu; \
   usermod -o -u "${AGENT_UID}" -g "${AGENT_GID}" -d /home/agent -m -l agent node; \
   mkdir -p /home/agent/workspace /home/agent/.local/bin; \
   chown -R "${AGENT_UID}:${AGENT_GID}" /home/agent; \
-  chmod 0775 /home/agent /home/agent/workspace
+  chmod -R a+rwX /home/agent
 
 USER ${AGENT_UID}:${AGENT_GID}
 WORKDIR /home/agent
