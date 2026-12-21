@@ -214,7 +214,7 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     return json(404, { message: `Unhandled ${method} ${path}` });
   }) as typeof fetch;
 
-  return { requests, pulls, checkRuns, comments, refuse, labelsOf, fetchFn };
+  return { requests, pulls, checkRuns, comments, refuse, tickets, labelsOf, fetchFn };
 };
 
 type FakeGitHub = ReturnType<typeof createFakeGitHub>;
@@ -1059,5 +1059,132 @@ describe("live Settle Ticket", () => {
     const { result } = await planAndClaim(project, github, makeTempDir("sandcastle-settle-unclaimed-"));
     expect(result.exitCode).toBe(1);
     expect(github.labelsOf(7)).toEqual(["factory:run", "ready-for-agent"]);
+  }, 60_000);
+});
+
+describe("live Plan & Claim run-page summary when no ticket starts", () => {
+  const runLivePlanClaim = async (
+    project: TempProject,
+    github: FakeGitHub,
+    extraEnv: Record<string, string> = {},
+  ) => {
+    const scratch = makeTempDir("sandcastle-plan-skip-");
+    const artifactDir = join(scratch, "artifacts");
+    const outFile = join(scratch, "out.txt");
+    const summaryFile = join(scratch, "summary.md");
+    writeFileSync(outFile, "");
+    writeFileSync(summaryFile, "");
+    const result = await runActionStage({
+      cwd: project.repoDir,
+      fetchFn: github.fetchFn,
+      env: {
+        ...PLAN_ENV,
+        "INPUT_ARTIFACT-DIR": artifactDir,
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        ...extraEnv,
+      },
+    });
+    return {
+      result,
+      outputs: parseGitHubOutputs(readFileSync(outFile, "utf8")),
+      summary: readFileSync(summaryFile, "utf8"),
+      plan: JSON.parse(readFileSync(join(artifactDir, "delivery-plan.json"), "utf8")) as Record<string, unknown>,
+    };
+  };
+
+  it("writes a run summary and warning naming the refused ticket, stays green, sanitises ticket text, and leaves the ticket untouched", async () => {
+    const project = await createTempProject();
+    cleanups.push(project.cleanup);
+    const baseSha = await sh(["rev-parse", "HEAD"], project.repoDir);
+    const github = createFakeGitHub(project, baseSha);
+
+    // Put a secret and @mention in the requested ticket title, and fill all 3 stack slots so #7 is refused.
+    const ticket7 = github.tickets.get(7);
+    expect(ticket7).toBeDefined();
+    if (ticket7 !== undefined) {
+      ticket7.title = `Add greeting for @maintainer with ${PLAN_TOKEN} <details>spoof</details>`;
+    }
+    for (const [index, issueNumber] of [101, 102, 103].entries()) {
+      github.pulls.push({
+        number: 50 + index,
+        html_url: `https://github.com/${REPO}/pull/${50 + index}`,
+        state: "open",
+        draft: false,
+        title: `PR for #${issueNumber}`,
+        body: "",
+        created_at: `2026-12-1${index}T00:00:00Z`,
+        head: { ref: `factory/issue-${issueNumber}`, sha: baseSha, repo: { full_name: REPO } },
+        base: { ref: "main", sha: baseSha },
+      });
+    }
+
+    const { result, outputs, summary, plan } = await runLivePlanClaim(project, github, { INPUT_TICKET: "7" });
+
+    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    expect(outputs.should_run).toBe("false");
+    expect(result.stdout).toMatch(/^::warning::#7 was requested but cannot run: 3 of 3 stacks are open/m);
+    expect(summary).toContain("## Sandcastle plan & claim");
+    expect(summary).toContain("No ticket was started.");
+    expect(summary).toContain("#7");
+    expect(summary).toContain("3 of 3 stacks are open");
+    expect(summary).not.toContain(PLAN_TOKEN);
+    expect(summary).not.toMatch(/(^|[^A-Za-z0-9_])@[A-Za-z0-9]/);
+    expect(summary).not.toMatch(/<\/?\s*(?:details|summary)\b/i);
+    expect(summary).toContain("[redacted]");
+    expect(summary).toContain("@\u200bmaintainer");
+    expect(plan.shouldRun).toBe(false);
+    expect(String(plan.skipReason)).toContain("#7 was requested but cannot run");
+
+    // Ticket gets zero comment or label mutations.
+    expect(github.comments).toEqual([]);
+    expect(github.labelsOf(7)).toEqual(["factory:run", "ready-for-agent"]);
+    expect(github.requests.filter((r) => r.method !== "GET")).toEqual([]);
+  }, 60_000);
+
+  it("writes a plain note with no warning when no ticket was requested and the queue is empty", async () => {
+    const project = await createTempProject();
+    cleanups.push(project.cleanup);
+    const baseSha = await sh(["rev-parse", "HEAD"], project.repoDir);
+    const github = createFakeGitHub(project, baseSha);
+    github.tickets.clear();
+
+    const { result, outputs, summary, plan } = await runLivePlanClaim(project, github);
+
+    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    expect(outputs.should_run).toBe("false");
+    expect(result.stdout).not.toContain("::warning::");
+    expect(summary).toContain("## Sandcastle plan & claim");
+    expect(summary).toContain("No ticket was started.");
+    expect(summary).toContain("The queue is empty");
+    expect(plan.shouldRun).toBe(false);
+    expect(github.comments).toEqual([]);
+    expect(github.requests.filter((r) => r.method !== "GET")).toEqual([]);
+  }, 60_000);
+
+  it("writes a plain queue breakdown with no warning when no ticket was requested and queued tickets are blocked", async () => {
+    const project = await createTempProject();
+    cleanups.push(project.cleanup);
+    const baseSha = await sh(["rev-parse", "HEAD"], project.repoDir);
+    const github = createFakeGitHub(project, baseSha);
+    for (const ticket of github.tickets.values()) {
+      ticket.labels.add("factory:blocked");
+      ticket.title = `Blocked task for @ops with ${PLAN_TOKEN}`;
+    }
+
+    const { result, outputs, summary } = await runLivePlanClaim(project, github);
+
+    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    expect(outputs.should_run).toBe("false");
+    expect(result.stdout).not.toContain("::warning::");
+    expect(summary).toContain("No ticket was started.");
+    expect(summary).toContain("### Queue");
+    expect(summary).toContain("#7");
+    expect(summary).toContain("factory-blocked");
+    expect(summary).not.toContain(PLAN_TOKEN);
+    expect(summary).not.toMatch(/(^|[^A-Za-z0-9_])@[A-Za-z0-9]/);
+    expect(summary).toContain("@\u200bops");
+    expect(github.comments).toEqual([]);
+    expect(github.requests.filter((r) => r.method !== "GET")).toEqual([]);
   }, 60_000);
 });

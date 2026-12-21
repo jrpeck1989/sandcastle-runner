@@ -29,6 +29,7 @@ import { createSimulatedFactory, dummyHostEnvForConfig, type SimulatedFactory } 
 import { loadBundledSkills } from "../adapters/skills-loader.ts";
 import { createTrackerFromConfig } from "../adapters/tracker-factory.ts";
 import type { CliResult } from "../cli/index.ts";
+import { writeRunSummary } from "../cli/run-output.ts";
 import { runDeliveryCommand, runPublishCommand, runReportCommand } from "../cli/run.ts";
 import { runSimulateCommand } from "../cli/simulate.ts";
 import {
@@ -78,6 +79,7 @@ import {
   type TicketStage,
 } from "../core/issue-tracker.ts";
 import { syncNativeStacks, type GitHubStackRegistrar } from "../core/native-stacks.ts";
+import { describeSkippedPlanClaim } from "../core/plan-claim-summary.ts";
 import { parseRepositorySlug, previewQueue } from "../core/queue-preview.ts";
 import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts";
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
@@ -406,7 +408,10 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   });
   const preview = previewQueue(snapshot);
   if (preview.next === null) {
-    const skipReason = preview.nextReason || "No eligible ticket in queue.";
+    const summary = describeSkippedPlanClaim({
+      preview,
+      secrets: secretValuesFrom(env),
+    });
     const plan: DeliveryPlanRecord = {
       schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
       mode: "live",
@@ -414,7 +419,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       defaultBranch,
       runId,
       shouldRun: false,
-      skipReason,
+      skipReason: summary.skipReason,
       policyDigest,
       ...(configPath !== undefined ? { configPath } : {}),
       providerTopology: topology,
@@ -427,7 +432,9 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
     }
     writeOutputs(env, planOutputs(plan, config, planPath));
-    return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+    writeRunSummary(summary.markdown, { env });
+    const notice = summary.warning === undefined ? "" : annotationCommand("warning", summary.warning);
+    return { exitCode: 0, stdout: `${notice}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
 
   const selected = preview.next;

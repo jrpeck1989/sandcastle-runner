@@ -90513,6 +90513,113 @@ var createTrackerFromConfig = (options) => {
   }
 };
 
+// src/cli/run-output.ts
+import { appendFileSync as appendFileSync2 } from "node:fs";
+var refuseToStart = (problems, secrets, json2) => {
+  const reasons = problems.map((problem) => sanitise(problem, secrets, 1e3));
+  return json2 ? { exitCode: 1, stdout: `${JSON.stringify({ outcome: "refused", stage: "startup", reasons }, null, 2)}
+`, stderr: "" } : { exitCode: 1, stdout: "", stderr: `${reasons.join("\n")}
+` };
+};
+var exitCodeFor = (result2) => result2.outcome === "ready-for-review" || result2.outcome === "needs-fix" || result2.outcome === "approved" || result2.outcome === "published" && result2.checkReport.status !== "failed" ? 0 : 1;
+var writeRunSummary = (markdown, options) => {
+  if (options.writeStepSummary !== void 0) {
+    options.writeStepSummary(markdown);
+    return;
+  }
+  const summaryPath = (options.env ?? process.env).GITHUB_STEP_SUMMARY;
+  if (summaryPath !== void 0 && summaryPath !== "") appendFileSync2(summaryPath, markdown);
+};
+var formatRunTicketJson = (result2) => {
+  if (result2.outcome === "refused") {
+    return {
+      outcome: result2.outcome,
+      ticketId: result2.ticketId,
+      displayId: result2.displayId,
+      stage: result2.stage,
+      reasons: result2.reasons
+    };
+  }
+  if (result2.outcome === "blocked") {
+    return {
+      outcome: result2.outcome,
+      ticketId: result2.ticketId,
+      displayId: result2.displayId,
+      branch: result2.branch,
+      head: result2.head,
+      reasons: result2.reasons,
+      ...result2.recoveryRef === void 0 ? {} : { recoveryRef: result2.recoveryRef },
+      handover: result2.handover
+    };
+  }
+  if (result2.outcome === "needs-fix") {
+    return {
+      outcome: result2.outcome,
+      ticketId: result2.ticketId,
+      displayId: result2.displayId,
+      branch: result2.branch,
+      base: result2.base,
+      head: result2.head,
+      fixCyclesRun: result2.fixCyclesRun,
+      remainingFindings: result2.remainingFindings.map((f) => f.id),
+      next: result2.next
+    };
+  }
+  if (result2.outcome === "ready-for-review") {
+    return {
+      outcome: result2.outcome,
+      ticketId: result2.ticketId,
+      displayId: result2.displayId,
+      branch: result2.branch,
+      base: result2.base,
+      head: result2.head,
+      next: result2.next
+    };
+  }
+  if (result2.outcome === "approved") {
+    return {
+      outcome: result2.outcome,
+      ticketId: result2.ticketId,
+      displayId: result2.displayId,
+      branch: result2.branch,
+      base: result2.base,
+      head: result2.head,
+      fixCyclesRun: result2.fixCyclesRun,
+      approval: result2.approval,
+      next: result2.next
+    };
+  }
+  return {
+    outcome: result2.outcome,
+    ticketId: result2.ticketId,
+    displayId: result2.displayId,
+    branch: result2.branch,
+    base: result2.base,
+    head: result2.head,
+    fixCyclesRun: result2.fixCyclesRun,
+    publishAction: result2.publishAction,
+    autoMerge: result2.autoMerge,
+    pull: {
+      number: result2.pull.number,
+      url: result2.pull.url,
+      title: result2.pull.title,
+      baseRef: result2.pull.baseRef,
+      baseSha: result2.pull.baseSha,
+      headRef: result2.pull.headRef,
+      headSha: result2.pull.headSha
+    },
+    prCopy: {
+      mode: result2.prCopy.mode,
+      reviewRecordIncluded: result2.prCopy.reviewRecordIncluded,
+      warnings: result2.prCopy.warnings,
+      neutralisedClosingKeywords: result2.prCopy.neutralisedClosingKeywords
+    },
+    checkReport: result2.checkReport,
+    stageUpdated: result2.stageUpdated,
+    next: result2.next
+  };
+};
+
 // src/cli/run.ts
 import { existsSync as existsSync11, readFileSync as readFileSync9, renameSync as renameSync4, writeFileSync as writeFileSync5 } from "node:fs";
 import { dirname as dirname8, join as join19 } from "node:path";
@@ -90656,7 +90763,7 @@ var createGitHubReviewCheckReporter = (options) => {
 };
 
 // src/adapters/notifiers.ts
-import { appendFileSync as appendFileSync2, existsSync as existsSync9, mkdirSync as mkdirSync6, realpathSync as realpathSync3 } from "node:fs";
+import { appendFileSync as appendFileSync3, existsSync as existsSync9, mkdirSync as mkdirSync6, realpathSync as realpathSync3 } from "node:fs";
 import { dirname as dirname7, relative as relative3, resolve as resolve8 } from "node:path";
 
 // src/core/notifier.ts
@@ -90802,7 +90909,7 @@ var onAlert = (deliver) => ({
   }
 });
 var createStepSummaryNotifier = ({ summaryPath, secrets }) => onAlert((event) => {
-  appendFileSync2(summaryPath, `${renderStepSummaryAlert(event, secrets)}
+  appendFileSync3(summaryPath, `${renderStepSummaryAlert(event, secrets)}
 `);
 });
 var createWebhookNotifier = (options) => {
@@ -90846,7 +90953,7 @@ var createLocalAlertNotifier = (options) => onAlert(async (event) => {
   } else {
     try {
       mkdirSync6(dirname7(options.file), { recursive: true });
-      appendFileSync2(options.file, renderLocalAlertEntry(event, options.secrets), { mode: 384 });
+      appendFileSync3(options.file, renderLocalAlertEntry(event, options.secrets), { mode: 384 });
     } catch (error3) {
       problems.push(`could not write ${options.file}: ${error3 instanceof Error ? error3.message : String(error3)}`);
     }
@@ -91544,113 +91651,6 @@ ${repoDir}`) : resolve9(options.cwd, options.stateDir);
     if (probeDir !== void 0) rmSync7(probeDir, { recursive: true, force: true });
     lock.release();
   }
-};
-
-// src/cli/run-output.ts
-import { appendFileSync as appendFileSync3 } from "node:fs";
-var refuseToStart = (problems, secrets, json2) => {
-  const reasons = problems.map((problem) => sanitise(problem, secrets, 1e3));
-  return json2 ? { exitCode: 1, stdout: `${JSON.stringify({ outcome: "refused", stage: "startup", reasons }, null, 2)}
-`, stderr: "" } : { exitCode: 1, stdout: "", stderr: `${reasons.join("\n")}
-` };
-};
-var exitCodeFor = (result2) => result2.outcome === "ready-for-review" || result2.outcome === "needs-fix" || result2.outcome === "approved" || result2.outcome === "published" && result2.checkReport.status !== "failed" ? 0 : 1;
-var writeRunSummary = (markdown, options) => {
-  if (options.writeStepSummary !== void 0) {
-    options.writeStepSummary(markdown);
-    return;
-  }
-  const summaryPath = (options.env ?? process.env).GITHUB_STEP_SUMMARY;
-  if (summaryPath !== void 0 && summaryPath !== "") appendFileSync3(summaryPath, markdown);
-};
-var formatRunTicketJson = (result2) => {
-  if (result2.outcome === "refused") {
-    return {
-      outcome: result2.outcome,
-      ticketId: result2.ticketId,
-      displayId: result2.displayId,
-      stage: result2.stage,
-      reasons: result2.reasons
-    };
-  }
-  if (result2.outcome === "blocked") {
-    return {
-      outcome: result2.outcome,
-      ticketId: result2.ticketId,
-      displayId: result2.displayId,
-      branch: result2.branch,
-      head: result2.head,
-      reasons: result2.reasons,
-      ...result2.recoveryRef === void 0 ? {} : { recoveryRef: result2.recoveryRef },
-      handover: result2.handover
-    };
-  }
-  if (result2.outcome === "needs-fix") {
-    return {
-      outcome: result2.outcome,
-      ticketId: result2.ticketId,
-      displayId: result2.displayId,
-      branch: result2.branch,
-      base: result2.base,
-      head: result2.head,
-      fixCyclesRun: result2.fixCyclesRun,
-      remainingFindings: result2.remainingFindings.map((f) => f.id),
-      next: result2.next
-    };
-  }
-  if (result2.outcome === "ready-for-review") {
-    return {
-      outcome: result2.outcome,
-      ticketId: result2.ticketId,
-      displayId: result2.displayId,
-      branch: result2.branch,
-      base: result2.base,
-      head: result2.head,
-      next: result2.next
-    };
-  }
-  if (result2.outcome === "approved") {
-    return {
-      outcome: result2.outcome,
-      ticketId: result2.ticketId,
-      displayId: result2.displayId,
-      branch: result2.branch,
-      base: result2.base,
-      head: result2.head,
-      fixCyclesRun: result2.fixCyclesRun,
-      approval: result2.approval,
-      next: result2.next
-    };
-  }
-  return {
-    outcome: result2.outcome,
-    ticketId: result2.ticketId,
-    displayId: result2.displayId,
-    branch: result2.branch,
-    base: result2.base,
-    head: result2.head,
-    fixCyclesRun: result2.fixCyclesRun,
-    publishAction: result2.publishAction,
-    autoMerge: result2.autoMerge,
-    pull: {
-      number: result2.pull.number,
-      url: result2.pull.url,
-      title: result2.pull.title,
-      baseRef: result2.pull.baseRef,
-      baseSha: result2.pull.baseSha,
-      headRef: result2.pull.headRef,
-      headSha: result2.pull.headSha
-    },
-    prCopy: {
-      mode: result2.prCopy.mode,
-      reviewRecordIncluded: result2.prCopy.reviewRecordIncluded,
-      warnings: result2.prCopy.warnings,
-      neutralisedClosingKeywords: result2.prCopy.neutralisedClosingKeywords
-    },
-    checkReport: result2.checkReport,
-    stageUpdated: result2.stageUpdated,
-    next: result2.next
-  };
 };
 
 // src/cli/run-local.ts
@@ -92654,6 +92654,74 @@ var syncNativeStacks = async (input) => {
   return results;
 };
 
+// src/core/plan-claim-summary.ts
+var MAX_QUEUE_ROWS = 25;
+var MAX_ID_CHARS = 120;
+var MAX_TITLE_CHARS2 = 300;
+var MAX_REASON_CHARS2 = 1e3;
+var MAX_CELL_REASON_CHARS = 300;
+var cleanInline = (text3, secrets, maxChars) => escapeDetailsTags(defuseMentions(sanitise(text3, secrets, maxChars))).replace(/\s+/g, " ").trim();
+var cleanCell = (text3, secrets, maxChars) => cleanInline(text3, secrets, maxChars).replaceAll("|", "\\|");
+var formatVerdict = (verdict, secrets) => verdict.kind === "eligible" ? "eligible" : `skip (${verdict.code}): ${cleanCell(verdict.reason, secrets, MAX_CELL_REASON_CHARS)}`;
+var formatExplicitReason = (rawDisplayId, rawReason, secrets) => {
+  const displayId = cleanInline(rawDisplayId, secrets, MAX_ID_CHARS);
+  const trimmedReason = rawReason.trim();
+  if (trimmedReason === "") return `${displayId} was requested but cannot run.`;
+  const reason = cleanInline(trimmedReason, secrets, MAX_REASON_CHARS2);
+  if (reason.startsWith(`${displayId} `) || reason.startsWith(`${displayId}:`)) return reason;
+  return `${displayId} was requested but cannot run: ${reason}`;
+};
+var appendEvidenceGaps = (lines, evidenceGaps, secrets) => {
+  if (evidenceGaps.length === 0) return;
+  lines.push("### Evidence gaps", "");
+  for (const gap of evidenceGaps) {
+    lines.push(`- ${cleanInline(gap, secrets, MAX_REASON_CHARS2)}`);
+  }
+  lines.push("");
+};
+var describeSkippedPlanClaim = ({ preview, secrets }) => {
+  const rawReason = preview.nextReason.trim();
+  const lines = ["## Sandcastle plan & claim", ""];
+  if (preview.explicit !== null) {
+    const displayId = cleanInline(preview.explicit.displayId, secrets, MAX_ID_CHARS);
+    const title = cleanInline(preview.explicit.title, secrets, MAX_TITLE_CHARS2);
+    const skipReason2 = formatExplicitReason(preview.explicit.displayId, rawReason, secrets);
+    const label = title === "" ? displayId : `${displayId} \u2014 ${title}`;
+    lines.push("No ticket was started.", "", `- **Requested ticket:** ${label}`, `- **Reason:** ${skipReason2}`, "");
+    appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
+    return {
+      skipReason: skipReason2,
+      markdown: lines.join("\n"),
+      warning: skipReason2
+    };
+  }
+  const skipReason = rawReason === "" ? "No eligible ticket in queue." : cleanInline(rawReason, secrets, MAX_REASON_CHARS2);
+  if (preview.order.length === 0) {
+    lines.push("No ticket was started. The queue is empty \u2014 no ticket carries a tracked queue or stage label.", "");
+    appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
+    return {
+      skipReason,
+      markdown: lines.join("\n")
+    };
+  }
+  lines.push(`No ticket was started. ${skipReason}`, "", "### Queue", "", "| Ticket | Title | Decision |", "| --- | --- | --- |");
+  for (const entry of preview.order.slice(0, MAX_QUEUE_ROWS)) {
+    lines.push(
+      `| ${cleanCell(entry.displayId, secrets, MAX_ID_CHARS)} | ${cleanCell(entry.title, secrets, MAX_TITLE_CHARS2)} | ${formatVerdict(entry.verdict, secrets)} |`
+    );
+  }
+  const hidden = preview.order.length - MAX_QUEUE_ROWS;
+  if (hidden > 0) {
+    lines.push("", `\u2026 and ${hidden} more ticket(s).`);
+  }
+  lines.push("");
+  appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
+  return {
+    skipReason,
+    markdown: lines.join("\n")
+  };
+};
+
 // src/core/settle-ticket.ts
 var JOB_RESULTS = ["success", "failure", "cancelled", "skipped"];
 var parseSettleJobs = (text3) => {
@@ -93401,7 +93469,10 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   });
   const preview = previewQueue(snapshot);
   if (preview.next === null) {
-    const skipReason = preview.nextReason || "No eligible ticket in queue.";
+    const summary = describeSkippedPlanClaim({
+      preview,
+      secrets: secretValuesFrom(env)
+    });
     const plan2 = {
       schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
       mode: "live",
@@ -93409,7 +93480,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       defaultBranch,
       runId,
       shouldRun: false,
-      skipReason,
+      skipReason: summary.skipReason,
       policyDigest,
       ...configPath !== void 0 ? { configPath } : {},
       providerTopology: topology,
@@ -93422,7 +93493,9 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       writeConfigSnapshot(resolve11(planPath2, ".."), loadedConfig.sourcePath);
     }
     writeOutputs(env, planOutputs(plan2, config2, planPath2));
-    return { exitCode: 0, stdout: `${JSON.stringify(plan2, null, 2)}
+    writeRunSummary(summary.markdown, { env });
+    const notice = summary.warning === void 0 ? "" : annotationCommand("warning", summary.warning);
+    return { exitCode: 0, stdout: `${notice}${JSON.stringify(plan2, null, 2)}
 `, stderr: "" };
   }
   const selected = preview.next;

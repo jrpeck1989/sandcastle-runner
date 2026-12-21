@@ -1,0 +1,118 @@
+/**
+ * Renders the GitHub Actions run-page summary and optional warning annotation
+ * when Plan & Claim decides not to start a ticket.
+ *
+ * Every free-text field derived from tickets or queue reasons is secret-redacted
+ * before truncation, `@mention`-defused, and `<details>`/`<summary>`-escaped.
+ *
+ * Pure core module: zero I/O and zero `@ai-hero/sandcastle` imports.
+ */
+import { defuseMentions, escapeDetailsTags } from "./pr-copywriter.ts";
+import type { QueuePreview, TicketVerdict } from "./queue-preview.ts";
+import { sanitise } from "./redaction.ts";
+
+export interface SkippedPlanClaimInput {
+  readonly preview: QueuePreview;
+  readonly secrets: readonly string[];
+}
+
+export interface SkippedPlanClaimSummary {
+  /** Cleaned single-line reason stored in `delivery-plan.json` and logs. */
+  readonly skipReason: string;
+  /** Markdown written to `$GITHUB_STEP_SUMMARY` so the run page explains why nothing ran. */
+  readonly markdown: string;
+  /** Present only when a specific ticket was requested and refused; emitted as `::warning::`. */
+  readonly warning?: string;
+}
+
+const MAX_QUEUE_ROWS = 25;
+const MAX_ID_CHARS = 120;
+const MAX_TITLE_CHARS = 300;
+const MAX_REASON_CHARS = 1_000;
+const MAX_CELL_REASON_CHARS = 300;
+
+const cleanInline = (text: string, secrets: readonly string[], maxChars: number): string =>
+  escapeDetailsTags(defuseMentions(sanitise(text, secrets, maxChars)))
+    .replace(/\s+/g, " ")
+    .trim();
+
+const cleanCell = (text: string, secrets: readonly string[], maxChars: number): string =>
+  cleanInline(text, secrets, maxChars).replaceAll("|", "\\|");
+
+const formatVerdict = (verdict: TicketVerdict, secrets: readonly string[]): string =>
+  verdict.kind === "eligible"
+    ? "eligible"
+    : `skip (${verdict.code}): ${cleanCell(verdict.reason, secrets, MAX_CELL_REASON_CHARS)}`;
+
+const formatExplicitReason = (
+  rawDisplayId: string,
+  rawReason: string,
+  secrets: readonly string[],
+): string => {
+  const displayId = cleanInline(rawDisplayId, secrets, MAX_ID_CHARS);
+  const trimmedReason = rawReason.trim();
+  if (trimmedReason === "") return `${displayId} was requested but cannot run.`;
+  const reason = cleanInline(trimmedReason, secrets, MAX_REASON_CHARS);
+  if (reason.startsWith(`${displayId} `) || reason.startsWith(`${displayId}:`)) return reason;
+  return `${displayId} was requested but cannot run: ${reason}`;
+};
+
+const appendEvidenceGaps = (
+  lines: string[],
+  evidenceGaps: readonly string[],
+  secrets: readonly string[],
+): void => {
+  if (evidenceGaps.length === 0) return;
+  lines.push("### Evidence gaps", "");
+  for (const gap of evidenceGaps) {
+    lines.push(`- ${cleanInline(gap, secrets, MAX_REASON_CHARS)}`);
+  }
+  lines.push("");
+};
+
+/** Describes a skipped Plan & Claim decision for the run summary and annotations. */
+export const describeSkippedPlanClaim = ({ preview, secrets }: SkippedPlanClaimInput): SkippedPlanClaimSummary => {
+  const rawReason = preview.nextReason.trim();
+  const lines = ["## Sandcastle plan & claim", ""];
+
+  if (preview.explicit !== null) {
+    const displayId = cleanInline(preview.explicit.displayId, secrets, MAX_ID_CHARS);
+    const title = cleanInline(preview.explicit.title, secrets, MAX_TITLE_CHARS);
+    const skipReason = formatExplicitReason(preview.explicit.displayId, rawReason, secrets);
+    const label = title === "" ? displayId : `${displayId} — ${title}`;
+    lines.push("No ticket was started.", "", `- **Requested ticket:** ${label}`, `- **Reason:** ${skipReason}`, "");
+    appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
+    return {
+      skipReason,
+      markdown: lines.join("\n"),
+      warning: skipReason,
+    };
+  }
+
+  const skipReason = rawReason === "" ? "No eligible ticket in queue." : cleanInline(rawReason, secrets, MAX_REASON_CHARS);
+  if (preview.order.length === 0) {
+    lines.push("No ticket was started. The queue is empty — no ticket carries a tracked queue or stage label.", "");
+    appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
+    return {
+      skipReason,
+      markdown: lines.join("\n"),
+    };
+  }
+
+  lines.push(`No ticket was started. ${skipReason}`, "", "### Queue", "", "| Ticket | Title | Decision |", "| --- | --- | --- |");
+  for (const entry of preview.order.slice(0, MAX_QUEUE_ROWS)) {
+    lines.push(
+      `| ${cleanCell(entry.displayId, secrets, MAX_ID_CHARS)} | ${cleanCell(entry.title, secrets, MAX_TITLE_CHARS)} | ${formatVerdict(entry.verdict, secrets)} |`,
+    );
+  }
+  const hidden = preview.order.length - MAX_QUEUE_ROWS;
+  if (hidden > 0) {
+    lines.push("", `… and ${hidden} more ticket(s).`);
+  }
+  lines.push("");
+  appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
+  return {
+    skipReason,
+    markdown: lines.join("\n"),
+  };
+};
