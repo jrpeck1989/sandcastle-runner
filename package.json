@@ -34,6 +34,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "bundle": "node scripts/bundle.mjs",
+    "prepare": "npm run build",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint --max-warnings=0 .",
     "test": "vitest run",

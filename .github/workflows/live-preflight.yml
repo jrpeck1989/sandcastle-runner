@@ -1,21 +1,48 @@
 name: Live Model Preflight
 
-# Standalone, manual-only, protected live-preflight workflow.
+# Standalone, protected live-preflight workflow. It sends one short real
+# prompt to a provider to prove the credential works and that the model ID is
+# answered by the model it claims to be.
+#
+# Triggers:
+# - Manual `workflow_dispatch`: one provider per run, with the typed
+#   confirmation "run live preflight".
+# - Weekly `schedule` (Mondays 06:00 UTC): catches a retired model, a drifted
+#   model ID or an expired key before a real delivery fails. Scheduled runs
+#   have no inputs, so they:
+#     - read the providers from the repository variable
+#       `SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS`, a comma-separated list such
+#       as `claude-code,codex` (allowed: claude-code, codex, antigravity,
+#       opencode). Unset or empty: the run checks nothing and succeeds with a
+#       notice. An unknown name fails the run.
+#     - always use `check: live`, `require-verified-models: false` and the
+#       default config path.
+#     - skip the typed confirmation. That is the only guard they skip: a
+#       scheduled run only starts from a cron line committed to the default
+#       branch.
+# - Never push, pull_request, pull_request_target or workflow_call.
 #
 # Security guarantees:
-# - Triggered EXCLUSIVELY by manual `workflow_dispatch` (never push, PR,
-#   pull_request_target, schedule, or workflow_call).
-# - Verifies protected default branch, exact typed confirmation, and debug-off
-#   BEFORE requesting any protected single-provider environment.
+# - Verifies protected default branch, typed confirmation (every event except
+#   `schedule`) and debug-off BEFORE requesting any protected single-provider
+#   environment. If the default branch is not protected, every run is refused.
 # - Each provider job targets a single dedicated environment
 #   (`sandcastle-claude`, `sandcastle-codex`, `sandcastle-antigravity`,
-#   `sandcastle-opencode`) holding ONLY that provider's credential.
+#   `sandcastle-opencode`) holding ONLY that provider's credential. A scheduled
+#   run with several providers still runs one job per provider.
+# - If a provider environment has required reviewers, a scheduled run waits
+#   for someone to approve it.
 # - Holds ZERO GitHub write credentials (`permissions: { contents: read }`) and
 #   ZERO GitHub App keys.
 # - Executes strictly via the bundled Node 24 action (`./` from the protected
 #   default branch checkout).
+#
+# Note: GitHub turns off scheduled workflows in public repositories after 60
+# days with no repository activity. Re-enable the workflow from the Actions tab.
 
 on:
+  schedule:
+    - cron: "0 6 * * 1"
   workflow_dispatch:
     inputs:
       provider:
@@ -54,6 +81,14 @@ on:
 
 permissions: {}
 
+# The preflight runs each model inside a `sandcastle-runner:local` container.
+# Each provider job builds it from docker/node24 with the runner's own UID/GID
+# (the sandbox refuses an image whose user does not match the host user), on
+# top of the published harness-binaries image pinned by digest. To roll out new
+# harness CLIs, update this digest from the Container Images workflow output.
+env:
+  HARNESS_BINARIES_IMAGE: ghcr.io/jrpeck1989/sandcastle-runner-harness-binaries@sha256:901b4140ffb84f215c56d5f73c3747c67b5eb4602cf30836e690762fc577447f
+
 concurrency:
   group: sandcastle-live-preflight
   cancel-in-progress: false
@@ -64,8 +99,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 2
     permissions: {}
+    outputs:
+      claude-code: ${{ steps.guard.outputs.claude-code }}
+      codex: ${{ steps.guard.outputs.codex }}
+      antigravity: ${{ steps.guard.outputs.antigravity }}
+      opencode: ${{ steps.guard.outputs.opencode }}
+      check: ${{ steps.guard.outputs.check }}
+      require-verified-models: ${{ steps.guard.outputs.require-verified-models }}
     steps:
-      - name: Enforce manual dispatch on protected default branch with typed confirmation
+      - name: Enforce manual dispatch or schedule on protected default branch with typed confirmation
+        id: guard
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF: ${{ github.ref }}
@@ -73,38 +116,79 @@ jobs:
           REF_PROTECTED: ${{ github.ref_protected }}
           PROVIDER: ${{ inputs.provider }}
           CHECK: ${{ inputs.check }}
+          REQUIRE_VERIFIED_MODELS: ${{ inputs.require-verified-models }}
           CONFIRM: ${{ inputs.confirm }}
+          SCHEDULED_PROVIDERS: ${{ vars.SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS }}
         run: |
-          set -eu
-          if [ "$EVENT_NAME" != "workflow_dispatch" ]; then
-            echo "Live preflight requires manual workflow_dispatch."
-            exit 1
-          fi
+          set -euf
+          case "$EVENT_NAME" in
+            workflow_dispatch|schedule) ;;
+            *) echo "Live preflight runs only from manual workflow_dispatch or the weekly schedule."; exit 1 ;;
+          esac
           if [ "$REF_PROTECTED" != "true" ] || [ "$REF" != "refs/heads/${DEFAULT_BRANCH}" ]; then
             echo "Live preflight must run on the protected default branch (refs/heads/${DEFAULT_BRANCH})."
             exit 1
           fi
-          case "$PROVIDER" in
-            claude-code|codex|antigravity|opencode) ;;
-            *) echo "Unknown provider: $PROVIDER"; exit 1 ;;
-          esac
-          case "$CHECK" in
-            live|missing-access|unavailable-model) ;;
-            *) echo "Unknown check: $CHECK"; exit 1 ;;
-          esac
-          if [ "$CONFIRM" != "run live preflight" ]; then
-            echo 'Confirmation mismatch: type "run live preflight".'
-            exit 1
+          if [ "$EVENT_NAME" != "schedule" ]; then
+            if [ "$CONFIRM" != "run live preflight" ]; then
+              echo 'Confirmation mismatch: type "run live preflight".'
+              exit 1
+            fi
           fi
           if [ "${RUNNER_DEBUG:-}" = "1" ]; then
             echo "Turn off RUNNER_DEBUG before running with live provider credentials."
             exit 1
           fi
 
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            # Scheduled runs have no inputs: providers come from the repository variable.
+            CHECK=live
+            REQUIRE_VERIFIED_MODELS=false
+            SELECTED=""
+            for raw in $(printf '%s' "${SCHEDULED_PROVIDERS:-}" | tr ',' ' '); do
+              name=$(printf '%s' "$raw" | tr -d '[:space:]')
+              [ -z "$name" ] && continue
+              case "$name" in
+                claude-code|codex|antigravity|opencode) SELECTED="$SELECTED $name" ;;
+                *) echo "Unknown provider in SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS: $name"; exit 1 ;;
+              esac
+            done
+            if [ -z "$SELECTED" ]; then
+              echo "::notice title=Live preflight skipped::SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS is unset or empty, so the scheduled run checks no provider."
+            fi
+          else
+            case "$PROVIDER" in
+              claude-code|codex|antigravity|opencode) ;;
+              *) echo "Unknown provider: $PROVIDER"; exit 1 ;;
+            esac
+            SELECTED="$PROVIDER"
+          fi
+
+          case "$CHECK" in
+            live|missing-access|unavailable-model) ;;
+            *) echo "Unknown check: $CHECK"; exit 1 ;;
+          esac
+          if [ "$REQUIRE_VERIFIED_MODELS" != "true" ]; then
+            REQUIRE_VERIFIED_MODELS=false
+          fi
+
+          {
+            for name in claude-code codex antigravity opencode; do
+              case " $SELECTED " in
+                *" $name "*) echo "$name=true" ;;
+                *) echo "$name=false" ;;
+              esac
+            done
+            echo "check=$CHECK"
+            echo "require-verified-models=$REQUIRE_VERIFIED_MODELS"
+          } >> "$GITHUB_OUTPUT"
+          SELECTED="${SELECTED# }"
+          echo "Providers to check: ${SELECTED:-none}"
+
   preflight-claude:
     name: Live Preflight (Claude Code)
     needs: [verify-guard]
-    if: inputs.provider == 'claude-code'
+    if: needs.verify-guard.outputs.claude-code == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: sandcastle-claude
@@ -114,8 +198,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the sandbox image for this runner's user (no credentials)
+        run: >-
+          docker build --quiet --tag sandcastle-runner:local
+          --build-arg HARNESS_BINARIES_IMAGE="$HARNESS_BINARIES_IMAGE"
+          --build-arg AGENT_UID="$(id -u)" --build-arg AGENT_GID="$(id -g)"
+          docker/node24
       - name: Run missing-access check (zero credentials)
-        if: inputs.check == 'missing-access'
+        if: needs.verify-guard.outputs.check == 'missing-access'
         uses: ./
         env:
           SANDCASTLE_PROVIDER_MODE: live
@@ -127,9 +217,9 @@ jobs:
           confirm: ${{ inputs.confirm }}
           config-path: ${{ inputs.config-path }}
           default-branch: ${{ github.event.repository.default_branch }}
-          require-verified-models: ${{ inputs.require-verified-models }}
+          require-verified-models: ${{ needs.verify-guard.outputs.require-verified-models }}
       - name: Run live Claude preflight (Claude-only credentials)
-        if: inputs.check != 'missing-access'
+        if: needs.verify-guard.outputs.check != 'missing-access'
         uses: ./
         env:
           SANDCASTLE_PROVIDER_MODE: live
@@ -139,16 +229,16 @@ jobs:
           stage: preflight
           mode: live
           provider: claude-code
-          check: ${{ inputs.check }}
+          check: ${{ needs.verify-guard.outputs.check }}
           confirm: ${{ inputs.confirm }}
           config-path: ${{ inputs.config-path }}
           default-branch: ${{ github.event.repository.default_branch }}
-          require-verified-models: ${{ inputs.require-verified-models }}
+          require-verified-models: ${{ needs.verify-guard.outputs.require-verified-models }}
 
   preflight-codex:
     name: Live Preflight (Codex)
     needs: [verify-guard]
-    if: inputs.provider == 'codex'
+    if: needs.verify-guard.outputs.codex == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: sandcastle-codex
@@ -158,8 +248,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the sandbox image for this runner's user (no credentials)
+        run: >-
+          docker build --quiet --tag sandcastle-runner:local
+          --build-arg HARNESS_BINARIES_IMAGE="$HARNESS_BINARIES_IMAGE"
+          --build-arg AGENT_UID="$(id -u)" --build-arg AGENT_GID="$(id -g)"
+          docker/node24
       - name: Run missing-access check (zero credentials)
-        if: inputs.check == 'missing-access'
+        if: needs.verify-guard.outputs.check == 'missing-access'
         uses: ./
         env:
           SANDCASTLE_PROVIDER_MODE: live
@@ -171,9 +267,9 @@ jobs:
           confirm: ${{ inputs.confirm }}
           config-path: ${{ inputs.config-path }}
           default-branch: ${{ github.event.repository.default_branch }}
-          require-verified-models: ${{ inputs.require-verified-models }}
+          require-verified-models: ${{ needs.verify-guard.outputs.require-verified-models }}
       - name: Run live Codex preflight (Codex-only credentials)
-        if: inputs.check != 'missing-access'
+        if: needs.verify-guard.outputs.check != 'missing-access'
         uses: ./
         env:
           SANDCASTLE_PROVIDER_MODE: live
@@ -183,16 +279,16 @@ jobs:
           stage: preflight
           mode: live
           provider: codex
-          check: ${{ inputs.check }}
+          check: ${{ needs.verify-guard.outputs.check }}
           confirm: ${{ inputs.confirm }}
           config-path: ${{ inputs.config-path }}
           default-branch: ${{ github.event.repository.default_branch }}
-          require-verified-models: ${{ inputs.require-verified-models }}
+          require-verified-models: ${{ needs.verify-guard.outputs.require-verified-models }}
 
   preflight-antigravity:
     name: Live Preflight (Antigravity)
     needs: [verify-guard]
-    if: inputs.provider == 'antigravity'
+    if: needs.verify-guard.outputs.antigravity == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: sandcastle-antigravity
@@ -202,8 +298,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the sandbox image for this runner's user (no credentials)
+        run: >-
+          docker build --quiet --tag sandcastle-runner:local
+          --build-arg HARNESS_BINARIES_IMAGE="$HARNESS_BINARIES_IMAGE"
+          --build-arg AGENT_UID="$(id -u)" --build-arg AGENT_GID="$(id -g)"
+          docker/node24
       - name: Run missing-access check (zero credentials)
-        if: inputs.check == 'missing-access'
+        if: needs.verify-guard.outputs.check == 'missing-access'
         uses: ./
         env:
           SANDCASTLE_PROVIDER_MODE: live
@@ -215,9 +317,9 @@ jobs:
           confirm: ${{ inputs.confirm }}
           config-path: ${{ inputs.config-path }}
           default-branch: ${{ github.event.repository.default_branch }}
-          require-verified-models: ${{ inputs.require-verified-models }}
+          require-verified-models: ${{ needs.verify-guard.outputs.require-verified-models }}
       - name: Run live Antigravity preflight (Antigravity-only credentials)
-        if: inputs.check != 'missing-access'
+        if: needs.verify-guard.outputs.check != 'missing-access'
         uses: ./
         env:
           SANDCASTLE_PROVIDER_MODE: live
@@ -226,16 +328,16 @@ jobs:
           stage: preflight
           mode: live
           provider: antigravity
-          check: ${{ inputs.check }}
+          check: ${{ needs.verify-guard.outputs.check }}
           confirm: ${{ inputs.confirm }}
           config-path: ${{ inputs.config-path }}
           default-branch: ${{ github.event.repository.default_branch }}
-          require-verified-models: ${{ inputs.require-verified-models }}
+          require-verified-models: ${{ needs.verify-guard.outputs.require-verified-models }}
 
   preflight-opencode:
     name: Live Preflight (OpenCode)
     needs: [verify-guard]
-    if: inputs.provider == 'opencode'
+    if: needs.verify-guard.outputs.opencode == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: sandcastle-opencode
@@ -245,8 +347,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Build the sandbox image for this runner's user (no credentials)
+        run: >-
+          docker build --quiet --tag sandcastle-runner:local
+          --build-arg HARNESS_BINARIES_IMAGE="$HARNESS_BINARIES_IMAGE"
+          --build-arg AGENT_UID="$(id -u)" --build-arg AGENT_GID="$(id -g)"
+          docker/node24
       - name: Run missing-access check (zero credentials)
-        if: inputs.check == 'missing-access'
+        if: needs.verify-guard.outputs.check == 'missing-access'
         uses: ./
         env:
           SANDCASTLE_PROVIDER_MODE: live
@@ -258,9 +366,9 @@ jobs:
           confirm: ${{ inputs.confirm }}
           config-path: ${{ inputs.config-path }}
           default-branch: ${{ github.event.repository.default_branch }}
-          require-verified-models: ${{ inputs.require-verified-models }}
+          require-verified-models: ${{ needs.verify-guard.outputs.require-verified-models }}
       - name: Run live OpenCode preflight (OpenCode-only credentials)
-        if: inputs.check != 'missing-access'
+        if: needs.verify-guard.outputs.check != 'missing-access'
         uses: ./
         env:
           SANDCASTLE_PROVIDER_MODE: live
@@ -269,8 +377,8 @@ jobs:
           stage: preflight
           mode: live
           provider: opencode
-          check: ${{ inputs.check }}
+          check: ${{ needs.verify-guard.outputs.check }}
           confirm: ${{ inputs.confirm }}
           config-path: ${{ inputs.config-path }}
           default-branch: ${{ github.event.repository.default_branch }}
-          require-verified-models: ${{ inputs.require-verified-models }}
+          require-verified-models: ${{ needs.verify-guard.outputs.require-verified-models }}

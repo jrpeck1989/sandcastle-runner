@@ -74,6 +74,62 @@ describe("live preflight start guards and trusted workflow verifier", () => {
     expect(problems).toEqual([]);
   });
 
+  describe("scheduled CI runs", () => {
+    const scheduledEnv = (overrides: Record<string, string | undefined> = {}) => ({
+      SANDCASTLE_PROVIDER_MODE: "live",
+      GITHUB_ACTIONS: "true",
+      GITHUB_EVENT_NAME: "schedule",
+      GITHUB_REPOSITORY: "example-org/example-repo",
+      GITHUB_REF: "refs/heads/trunk",
+      GITHUB_REF_PROTECTED: "true",
+      SANDCASTLE_CLAUDE_API_KEY: "claude-key",
+      ...overrides,
+    });
+    const startWith = (env: Record<string, string | undefined>, profile: "ci" | "local" = "ci") =>
+      liveStartProblems({
+        profile,
+        env,
+        check: "live",
+        defaultBranch: "trunk",
+        requireVerifiedModels: false,
+        activeHarnesses: ["claude-code"],
+        registry,
+        sandboxEnvFile: undefined,
+      });
+
+    it("permits a scheduled run on the protected default branch without the typed confirmation", () => {
+      expect(startWith(scheduledEnv())).toEqual([]);
+    });
+
+    it("still refuses a scheduled run off the protected default branch or with debug logging on", () => {
+      const unprotected = startWith(scheduledEnv({ GITHUB_REF_PROTECTED: "false" }));
+      expect(unprotected.some((p) => p.includes("protected"))).toBe(true);
+      const wrongBranch = startWith(scheduledEnv({ GITHUB_REF: "refs/heads/feature" }));
+      expect(wrongBranch.some((p) => p.includes("refs/heads/trunk"))).toBe(true);
+      const debug = startWith(scheduledEnv({ RUNNER_DEBUG: "1" }));
+      expect(debug.some((p) => p.includes("Debug logging"))).toBe(true);
+    });
+
+    it("still demands the confirmation for a manual dispatch and for every other event", () => {
+      for (const event of ["workflow_dispatch", "push", "pull_request"]) {
+        const problems = startWith(scheduledEnv({ GITHUB_EVENT_NAME: event }));
+        expect(problems.some((p) => p.includes(DEFAULT_LIVE_CONFIRMATION)), event).toBe(true);
+      }
+    });
+
+    it("refuses events other than workflow_dispatch and schedule in CI", () => {
+      for (const event of ["push", "pull_request", "pull_request_target", "workflow_call"]) {
+        const problems = startWith(scheduledEnv({ GITHUB_EVENT_NAME: event, SANDCASTLE_LIVE_CONFIRM: DEFAULT_LIVE_CONFIRMATION }));
+        expect(problems.some((p) => p.includes("workflow_dispatch")), event).toBe(true);
+      }
+    });
+
+    it("never waives the confirmation for a local run that claims to be scheduled", () => {
+      const problems = startWith(scheduledEnv(), "local");
+      expect(problems.some((p) => p.includes(DEFAULT_LIVE_CONFIRMATION))).toBe(true);
+    });
+  });
+
   it("refuses a custom registry credential listed in .sandcastle/.env (STD-12)", () => {
     const customRegistry = {
       ...registry,

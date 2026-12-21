@@ -8,7 +8,7 @@
  * Pure core module: zero I/O and zero `@ai-hero/sandcastle` imports.
  */
 import type { BlockedResult, RefusalStage, RunTicketResult } from "./delivery-engine.ts";
-import { describeCheck, describePublished, renderReasons } from "./implement-handover.ts";
+import { describeCheck, describePublished, renderReasons, renderRemainingFindings } from "./implement-handover.ts";
 import type { BlockCode } from "./implement-outcome.ts";
 import { factoryBranch } from "./issue-branch.ts";
 import {
@@ -507,6 +507,15 @@ export const describeResult = (
       "- Next: PR copy & publication.",
     ];
   }
+  if (result.outcome === "needs-fix") {
+    return [
+      `**Needs fix.** \`${result.branch}\` at \`${shortSha(result.head)}\` has ${String(result.remainingFindings.length)} review finding(s) to address.`,
+      "",
+      `- Base: \`${result.base.branch}\` at \`${shortSha(result.base.sha)}\`.`,
+      `- Remaining findings: ${result.remainingFindings.map((f) => `\`${f.id}\``).join(", ") || "none"}.`,
+      "- Next: bounded fix cycle.",
+    ];
+  }
   if (result.outcome === "ready-for-review") {
     return [
       `**Ready for review.** \`${result.branch}\` at \`${shortSha(result.head)}\` passed verification and is published.`,
@@ -525,6 +534,7 @@ export const describeResult = (
     `- Verification check: ${describeCheck(result.check)}.`,
     "",
     ...renderReasons(result.reasons, secrets, (code) => `\`${code}\``),
+    ...renderRemainingFindings(result.remainingFindings ?? result.review?.remainingFindings ?? [], secrets),
   ];
 };
 

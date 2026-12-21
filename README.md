@@ -57,5 +57,6 @@ To use a different model for pull request copy while keeping `prCopyMode: "llm"`
 
 ## Docs
 
-- [Local runs, alerts, and the run ledger](docs/local-runs.md)
+- [Install the CLI from GitHub, local runs, alerts, and the run ledger](docs/local-runs.md). The runner is not on npm, and the `sandcastle-runner` name there is an unrelated package.
 - [Container images](docs/container-images.md)
+- [Live model preflight (manual and weekly)](docs/live-preflight.md)

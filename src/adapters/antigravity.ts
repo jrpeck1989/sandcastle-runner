@@ -1,30 +1,37 @@
 /**
- * Hardened Antigravity (`agy`) headless harness adapter.
+ * Hardened Antigravity (`agy`) headless harness adapter for the `agy` 1.6 protocol.
  *
  * - Authenticates strictly via `GEMINI_API_KEY` (`api-key`); subscription mode
  *   is explicitly refused until an unattended authentication path is verified.
- * - Passes inline session provider settings (`--settings '{"modelProvider":"gemini"}'`)
- *   instead of scripting temporary home settings files.
- * - Uses explicit unattended auto flags (`--mode auto --dangerously-skip-permissions`)
- *   for `implement`/`fix`, read-only plan mode (`--mode plan`) for `review` and
- *   `pr-writer`, and disabled slash commands (`--mode plan --disable-slash-commands`)
- *   for `probe`.
+ * - Passes inline session settings (`--settings`) for the Gemini provider and
+ *   permissions instead of scripting temporary home settings files.
+ * - Uses explicit unattended flags (`--mode auto --dangerously-skip-permissions`)
+ *   for `implement`/`fix`. Every other mode is read-only through deny rules.
+ * - Never uses `--mode plan`: in headless `agy` 1.6 it restricts nothing. It only
+ *   prepends a `/plan` instruction, which makes reviewers and PR writers try to
+ *   write a plan file and answer about that instead of the task.
  * - Enforces native `--json-schema` for structured outputs (e.g., review verdicts).
  * - Delivers prompts via NDJSON `stream-json` user events on stdin.
- * - Normalises effort-suffixed answering models (`-high`, `:high`, `(high)`,
- *   `models/...`) and extracts normalised token usage and reported USD cost.
+ * - Verifies the answering model from what Gemini reported, read back from
+ *   `agy`'s conversation store (see `antigravity-answering-model.ts`).
  */
+import {
+  parseAgyErrorLine,
+  readAntigravityResult,
+  readAntigravityRun,
+  type AntigravityRun,
+} from "../core/antigravity-stream.ts";
 import {
   buildLimitReport,
   classifyHarnessErrorText,
-  parseJsonObjectLines,
   resolveStructuredOutput,
   validateHarnessInvocation,
   verifyAnsweringModel,
   type HarnessAdapter,
+  type HarnessErrorCode,
   type HarnessEvidence,
   type HarnessInvocation,
-  type HarnessModelUsage,
+  type HarnessInvocationMode,
   type HarnessRawExecution,
   type HarnessRunResult,
   type HarnessStreamEvent,
@@ -32,32 +39,44 @@ import {
   type PrepareCommandResult,
 } from "../core/harness-runner.ts";
 import { isRecord } from "../core/primitives.ts";
+import { withAnsweringModelReport } from "./antigravity-answering-model.ts";
 import { shellQuote } from "./shell-quote.ts";
 
-/** Inline session settings selecting the Gemini API-key model provider for the current run only. */
-export const ANTIGRAVITY_INLINE_SETTINGS = '{"modelProvider":"gemini"}' as const;
+/**
+ * Actions refused in read-only modes. Headless `agy` already refuses anything it
+ * would have to ask about, but then ends the whole turn with an empty answer. An
+ * explicit deny rule returns the refusal to the model, which carries on.
+ */
+const READ_ONLY_DENIED_ACTIONS = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"] as const;
 
-const asString = (value: unknown): string | undefined => (typeof value === "string" ? value : undefined);
+const isReadOnly = (mode: HarnessInvocationMode): boolean => mode !== "implement" && mode !== "fix";
+
+const settingsFor = (mode: HarnessInvocationMode): string =>
+  JSON.stringify({
+    modelProvider: "gemini",
+    ...(isReadOnly(mode) ? { permissions: { deny: READ_ONLY_DENIED_ACTIONS } } : {}),
+  });
+
 const asFiniteNumber = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
-const unique = (values: readonly string[]): string[] => [...new Set(values)];
 
 /** Encodes a prompt as a single Antigravity `stream-json` user event on stdin. */
 export const antigravityStdin = (prompt: string): string =>
-  `${JSON.stringify({ type: "user", message: { role: "user", content: prompt } })}\n`;
+  `${JSON.stringify({ event: "user", message: { role: "user", content: prompt } })}\n`;
 
 /** Builds the headless `agy` CLI command for an invocation. */
 export const buildAntigravityCommand = (invocation: HarnessInvocation): string => {
   const timeoutSeconds = Math.max(1, Math.ceil(invocation.limits.timeoutMs / 1_000));
   const args: string[] = [
     "agy",
-    "-p",
+    // No `-p`: since agy 1.6 it takes the next argument as the prompt. Stdin
+    // `--input-format stream-json` is already a headless (print-mode) session.
     "--input-format",
     "stream-json",
     "--output-format",
     "stream-json",
     "--settings",
-    shellQuote(ANTIGRAVITY_INLINE_SETTINGS),
+    shellQuote(settingsFor(invocation.mode)),
     "--model",
     shellQuote(invocation.modelId),
     ...(invocation.effort !== undefined ? ["--effort", invocation.effort] : []),
@@ -65,268 +84,70 @@ export const buildAntigravityCommand = (invocation: HarnessInvocation): string =
     `${timeoutSeconds}s`,
   ];
 
-  if (invocation.mode === "implement" || invocation.mode === "fix") {
-    args.push("--mode", "auto", "--dangerously-skip-permissions");
-  } else if (invocation.mode === "probe") {
-    args.push("--mode", "plan", "--disable-slash-commands");
+  if (isReadOnly(invocation.mode)) {
+    args.push("--disable-slash-commands");
   } else {
-    args.push("--mode", "plan");
+    args.push("--mode", "auto", "--dangerously-skip-permissions");
   }
 
   if (invocation.outputSchema !== undefined) {
     args.push("--json-schema", shellQuote(JSON.stringify(invocation.outputSchema)));
   }
 
-  return args.join(" ");
+  return withAnsweringModelReport(args.join(" "));
 };
 
-const parseAgyErrorLine = (line: string): { readonly message: string; readonly code?: string } => {
-  const trimmed = line.trim();
-  const jsonStart = trimmed.indexOf("{");
-  if (jsonStart !== -1) {
-    try {
-      const parsed: unknown = JSON.parse(trimmed.slice(jsonStart));
-      if (isRecord(parsed)) {
-        const message = asString(parsed.message) ?? trimmed;
-        const code = asString(parsed.code) ?? asString(parsed.type);
-        return { message, ...(code !== undefined ? { code } : {}) };
-      }
-    } catch {
-      // Fall back to the full line text.
-    }
-  }
-  return { message: trimmed };
-};
-
-const extractTokenBlock = (
-  source: Record<string, unknown>,
-): {
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-  readonly cacheReadInputTokens: number;
-  readonly cacheCreationInputTokens: number;
-  readonly reasoningTokens?: number;
-} | undefined => {
-  const input =
-    asFiniteNumber(source.input) ??
-    asFiniteNumber(source.input_tokens) ??
-    asFiniteNumber(source.inputTokens) ??
-    asFiniteNumber(source.prompt) ??
-    asFiniteNumber(source.prompt_token_count);
-  const output =
-    asFiniteNumber(source.output) ??
-    asFiniteNumber(source.output_tokens) ??
-    asFiniteNumber(source.outputTokens) ??
-    asFiniteNumber(source.candidates) ??
-    asFiniteNumber(source.candidates_token_count);
-  const cacheRead =
-    asFiniteNumber(source.cached) ??
-    asFiniteNumber(source.cached_input_tokens) ??
-    asFiniteNumber(source.cache_read_input_tokens) ??
-    asFiniteNumber(source.cacheReadInputTokens) ??
-    asFiniteNumber(source.cached_content_token_count) ??
-    0;
-  const cacheCreation =
-    asFiniteNumber(source.cache_creation_input_tokens) ?? asFiniteNumber(source.cacheCreationInputTokens) ?? 0;
-  const reasoning =
-    asFiniteNumber(source.thoughts) ??
-    asFiniteNumber(source.thoughts_token_count) ??
-    asFiniteNumber(source.reasoning_tokens) ??
-    asFiniteNumber(source.reasoningTokens);
-
-  if (input === undefined && output === undefined && cacheRead === 0 && reasoning === undefined) {
-    return undefined;
-  }
-
+/**
+ * `agy` counts cached input separately from `input_tokens`, and counts thinking
+ * inside `output_tokens`. It reports no cost.
+ */
+const extractUsage = (result: AntigravityRun["result"]): HarnessUsage | undefined => {
+  const usage = isRecord(result?.usage) ? result.usage : undefined;
+  const inputTokens = asFiniteNumber(usage?.input_tokens);
+  const outputTokens = asFiniteNumber(usage?.output_tokens);
+  if (inputTokens === undefined || outputTokens === undefined) return undefined;
+  const cacheReadInputTokens = asFiniteNumber(usage?.cache_read_tokens) ?? 0;
+  const reasoningTokens = asFiniteNumber(usage?.thinking_tokens);
   return {
-    inputTokens: input ?? 0,
-    outputTokens: output ?? 0,
-    cacheReadInputTokens: cacheRead,
-    cacheCreationInputTokens: cacheCreation,
-    ...(reasoning !== undefined ? { reasoningTokens: reasoning } : {}),
+    inputTokens,
+    outputTokens,
+    cacheReadInputTokens,
+    cacheCreationInputTokens: 0,
+    ...(reasoningTokens !== undefined ? { reasoningTokens } : {}),
+    totalTokens: inputTokens + outputTokens + cacheReadInputTokens,
   };
 };
 
-const extractAntigravityUsage = (resultEvent: Record<string, unknown> | undefined): HarnessUsage | undefined => {
-  if (resultEvent === undefined) return undefined;
-
-  const stats = isRecord(resultEvent.stats) ? resultEvent.stats : undefined;
-  const topCost =
-    asFiniteNumber(resultEvent.total_cost_usd) ??
-    asFiniteNumber(resultEvent.cost_usd) ??
-    asFiniteNumber(stats?.total_cost_usd) ??
-    asFiniteNumber(stats?.cost_usd);
-
-  if (stats !== undefined && isRecord(stats.models)) {
-    const byModel: HarnessModelUsage[] = [];
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let cacheReadInputTokens = 0;
-    let cacheCreationInputTokens = 0;
-    let reasoningTokens = 0;
-    let hasReasoning = false;
-    let costSum = 0;
-    let hasCost = false;
-
-    for (const [modelId, rawModel] of Object.entries(stats.models)) {
-      if (!isRecord(rawModel)) continue;
-      const tokenSource = isRecord(rawModel.tokens) ? rawModel.tokens : rawModel;
-      const tokens = extractTokenBlock(tokenSource);
-      const cost = asFiniteNumber(rawModel.cost_usd) ?? asFiniteNumber(rawModel.costUSD);
-      if (cost !== undefined) {
-        costSum += cost;
-        hasCost = true;
-      }
-      if (tokens === undefined) continue;
-
-      inputTokens += tokens.inputTokens;
-      outputTokens += tokens.outputTokens;
-      cacheReadInputTokens += tokens.cacheReadInputTokens;
-      cacheCreationInputTokens += tokens.cacheCreationInputTokens;
-      if (tokens.reasoningTokens !== undefined) {
-        reasoningTokens += tokens.reasoningTokens;
-        hasReasoning = true;
-      }
-
-      const modelTotal =
-        tokens.inputTokens +
-        tokens.outputTokens +
-        tokens.cacheReadInputTokens +
-        tokens.cacheCreationInputTokens +
-        (tokens.reasoningTokens ?? 0);
-
-      byModel.push({
-        modelId,
-        inputTokens: tokens.inputTokens,
-        outputTokens: tokens.outputTokens,
-        cacheReadInputTokens: tokens.cacheReadInputTokens,
-        cacheCreationInputTokens: tokens.cacheCreationInputTokens,
-        ...(tokens.reasoningTokens !== undefined ? { reasoningTokens: tokens.reasoningTokens } : {}),
-        totalTokens: modelTotal,
-        ...(cost !== undefined ? { reportedCostUsd: cost } : {}),
-      });
-    }
-
-    if (byModel.length > 0) {
-      const reportedCostUsd = topCost ?? (hasCost ? costSum : undefined);
-      return {
-        inputTokens,
-        outputTokens,
-        cacheReadInputTokens,
-        cacheCreationInputTokens,
-        ...(hasReasoning ? { reasoningTokens } : {}),
-        totalTokens:
-          inputTokens + outputTokens + cacheReadInputTokens + cacheCreationInputTokens + (hasReasoning ? reasoningTokens : 0),
-        ...(reportedCostUsd !== undefined ? { reportedCostUsd } : {}),
-        byModel,
-      };
-    }
-  }
-
-  const usageSource = isRecord(resultEvent.usage) ? resultEvent.usage : stats;
-  if (usageSource !== undefined) {
-    const tokens = extractTokenBlock(usageSource);
-    const usageCost =
-      topCost ?? asFiniteNumber(usageSource.total_cost_usd) ?? asFiniteNumber(usageSource.cost_usd) ?? asFiniteNumber(usageSource.costUSD);
-    if (tokens !== undefined) {
-      return {
-        ...tokens,
-        totalTokens:
-          tokens.inputTokens +
-          tokens.outputTokens +
-          tokens.cacheReadInputTokens +
-          tokens.cacheCreationInputTokens +
-          (tokens.reasoningTokens ?? 0),
-        ...(usageCost !== undefined ? { reportedCostUsd: usageCost } : {}),
-      };
-    }
-    if (usageCost !== undefined) {
-      return {
-        inputTokens: 0,
-        outputTokens: 0,
-        cacheReadInputTokens: 0,
-        cacheCreationInputTokens: 0,
-        totalTokens: 0,
-        reportedCostUsd: usageCost,
-      };
-    }
-  }
-
-  return undefined;
-};
-
-const extractAntigravityEvidence = (
-  events: readonly Record<string, unknown>[],
-  resultEvent: Record<string, unknown> | undefined,
-): HarnessEvidence => {
-  const init = events.find((e) => e.type === "init");
-  const clientVersion =
-    asString(init?.cli_version) ?? asString(init?.version) ?? asString(resultEvent?.cli_version);
-  const sessionId = asString(init?.session_id) ?? asString(resultEvent?.session_id);
-
-  const answeredBy: string[] = [];
-  for (const event of events) {
-    if (event.type === "assistant" || (event.type === "message" && event.role === "assistant")) {
-      const model =
-        asString(event.model) ?? (isRecord(event.message) ? asString(event.message.model) : undefined);
-      if (model !== undefined && model !== "") answeredBy.push(model);
-    }
-  }
-
-  const resultModel = asString(resultEvent?.model);
-  if (resultModel !== undefined && resultModel !== "") {
-    answeredBy.push(resultModel);
-  }
-
-  const usageFor: string[] = [];
-  if (resultEvent !== undefined && isRecord(resultEvent.stats) && isRecord(resultEvent.stats.models)) {
-    for (const modelId of Object.keys(resultEvent.stats.models)) {
-      usageFor.push(modelId);
-    }
-  }
-  if (resultModel !== undefined && resultModel !== "" && !usageFor.includes(resultModel)) {
-    usageFor.push(resultModel);
-  }
-
-  const turns = asFiniteNumber(resultEvent?.num_turns) ?? asFiniteNumber(resultEvent?.turns);
-
+const extractEvidence = (run: AntigravityRun): HarnessEvidence => {
+  const turns = asFiniteNumber(run.result?.num_turns);
   return {
-    ...(clientVersion !== undefined ? { clientVersion } : {}),
-    ...(sessionId !== undefined ? { sessionId } : {}),
-    answeredBy: unique(answeredBy),
-    usageFor: unique(usageFor),
+    ...(run.conversationId !== undefined ? { sessionId: run.conversationId } : {}),
+    answeredBy: run.answeredBy,
+    usageFor: [],
     ...(turns !== undefined ? { turns } : {}),
   };
 };
 
 export const parseAntigravityStreamLine = (line: string): readonly HarnessStreamEvent[] => {
-  const trimmed = line.trim();
-  if (trimmed === "") return [];
-  if (trimmed.includes("AGY_ERROR")) {
-    return [{ type: "error", message: parseAgyErrorLine(trimmed).message }];
-  }
-  if (!trimmed.startsWith("{")) return [];
+  const agyError = parseAgyErrorLine(line);
+  if (agyError !== undefined) return [{ type: "error", message: agyError.message }];
+  if (!line.trimStart().startsWith("{")) return [];
   let value: unknown;
   try {
-    value = JSON.parse(trimmed);
+    value = JSON.parse(line);
   } catch {
     return [];
   }
   if (!isRecord(value)) return [];
-  if (value.type === "init" && typeof value.session_id === "string") {
-    return [{ type: "session_id", sessionId: value.session_id }];
+  if (value.event === "init" && typeof value.conversation_id === "string") {
+    return [{ type: "session_id", sessionId: value.conversation_id }];
   }
-  if (value.type === "error") {
-    const errObj = isRecord(value.error) ? value.error : value;
-    const message = asString(errObj.message) ?? "antigravity error";
-    return [{ type: "error", message }];
-  }
-  if (value.type !== "result") return [];
-  if (value.status === "success" && typeof value.response === "string") {
-    return [{ type: "result", result: value.response }];
-  }
-  const errObj = isRecord(value.error) ? value.error : undefined;
-  return [{ type: "error", message: asString(errObj?.message) ?? `status ${String(value.status)}` }];
+  if (value.event !== "result" || !isRecord(value.result)) return [];
+  const outcome = readAntigravityResult(value.result);
+  if (outcome === undefined) return [{ type: "error", message: "antigravity returned an empty answer" }];
+  return outcome.kind === "answer"
+    ? [{ type: "result", result: outcome.text }]
+    : [{ type: "error", message: outcome.message }];
 };
 
 export const antigravityAdapter: HarnessAdapter = {
@@ -354,187 +175,70 @@ export const antigravityAdapter: HarnessAdapter = {
   },
 
   parseOutput(raw: HarnessRawExecution, invocation: HarnessInvocation): HarnessRunResult {
-    const limitReport = buildLimitReport("antigravity", invocation.limits, invocation.registry);
-    const events = parseJsonObjectLines(raw.lines);
-    const resultEvent = events.findLast((e) => e.type === "result");
-    const evidence = extractAntigravityEvidence(events, resultEvent);
-    const usage = extractAntigravityUsage(resultEvent);
-    const durationPart = raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {};
-    const usagePart = usage !== undefined ? { usage } : {};
+    const run = readAntigravityRun(raw.lines);
+    const usage = extractUsage(run.result);
+    const common = {
+      harness: "antigravity",
+      evidence: extractEvidence(run),
+      ...(usage !== undefined ? { usage } : {}),
+      limitReport: buildLimitReport("antigravity", invocation.limits, invocation.registry),
+      ...(raw.durationMs !== undefined ? { durationMs: raw.durationMs } : {}),
+    } as const;
+    const fail = (errorCode: HarnessErrorCode, detail: string): HarnessRunResult => ({
+      ok: false,
+      errorCode,
+      detail,
+      ...common,
+    });
 
     if (raw.timedOut) {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: "timeout",
-        detail: raw.error ?? `antigravity exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart,
-      };
+      return fail("timeout", raw.error ?? `antigravity exceeded wall-clock timeout of ${invocation.limits.timeoutMs}ms`);
     }
 
-    const agyErrorLine = raw.lines.find((line) => line.includes("AGY_ERROR"));
-    if (agyErrorLine !== undefined) {
-      const { message, code } = parseAgyErrorLine(agyErrorLine);
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(message, code),
-        detail: message,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart,
-      };
+    const { outcome } = run;
+    if (outcome?.kind === "error") {
+      return fail(classifyHarnessErrorText(outcome.message, outcome.code), outcome.message);
     }
-
-    const errorEvent = events.find((e) => e.type === "error");
-    if (errorEvent !== undefined) {
-      const errObj = isRecord(errorEvent.error) ? errorEvent.error : errorEvent;
-      const message = asString(errObj.message) ?? "antigravity error";
-      const code = asString(errObj.code) ?? asString(errObj.type);
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(message, code),
-        detail: message,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart,
-      };
-    }
-
-    if (resultEvent !== undefined) {
-      if (resultEvent.status !== "success") {
-        const errObj = isRecord(resultEvent.error) ? resultEvent.error : undefined;
-        const message = asString(errObj?.message) ?? asString(resultEvent.error) ?? `status ${String(resultEvent.status)}`;
-        const code = asString(errObj?.code) ?? asString(errObj?.type);
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: classifyHarnessErrorText(message, code),
-          detail: message,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart,
-        };
+    if (outcome === undefined) {
+      if (run.result !== undefined) {
+        return fail("malformed-result", "antigravity result event contained neither response text nor structured_output");
       }
-
-      const rawText = asString(resultEvent.response);
-      const nativeStructured = resultEvent.structured_output;
-      if (rawText === undefined && nativeStructured === undefined) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "malformed-result",
-          detail: "antigravity result event contained neither response text nor structured_output",
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart,
-        };
-      }
-
+      const fallbackText = [raw.error, raw.stderr].filter((s) => s !== undefined && s.trim() !== "").join(" ");
+      if (fallbackText !== "") return fail(classifyHarnessErrorText(fallbackText), fallbackText);
       if (raw.exitCode !== undefined && raw.exitCode !== 0) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "provider-error",
-          detail: `antigravity reported a result but exited with code ${raw.exitCode}`,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart,
-        };
+        return fail("provider-error", `antigravity exited with code ${raw.exitCode} and produced no result`);
       }
-
-      if (invocation.verifyAnsweringModel !== false) {
-        const modelCheck = verifyAnsweringModel(
-          invocation.modelId,
-          evidence,
-          invocation.effort !== undefined ? { expectedEffort: invocation.effort } : undefined,
-        );
-        if (!modelCheck.ok) {
-          return {
-            ok: false,
-            harness: "antigravity",
-            errorCode: modelCheck.errorCode,
-            detail: modelCheck.detail,
-            evidence,
-            ...usagePart,
-            limitReport,
-            ...durationPart,
-          };
-        }
-      }
-
-      const outputText = rawText ?? JSON.stringify(nativeStructured);
-      const structured = resolveStructuredOutput(outputText, nativeStructured, invocation.outputSchema !== undefined);
-      if (!structured.ok) {
-        return {
-          ok: false,
-          harness: "antigravity",
-          errorCode: "malformed-result",
-          detail: structured.detail,
-          evidence,
-          ...usagePart,
-          limitReport,
-          ...durationPart,
-        };
-      }
-
-      return {
-        ok: true,
-        harness: "antigravity",
-        output: outputText,
-        ...(structured.structuredOutput !== undefined ? { structuredOutput: structured.structuredOutput } : {}),
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart,
-      };
-    }
-
-    const fallbackText = [raw.error, raw.stderr].filter((s): s is string => s !== undefined && s.trim() !== "").join(" ");
-    if (fallbackText !== "") {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: classifyHarnessErrorText(fallbackText),
-        detail: fallbackText,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart,
-      };
+      return fail("malformed-result", "no antigravity result event could be parsed from output");
     }
 
     if (raw.exitCode !== undefined && raw.exitCode !== 0) {
-      return {
-        ok: false,
-        harness: "antigravity",
-        errorCode: "provider-error",
-        detail: `antigravity exited with code ${raw.exitCode} and produced no result`,
-        evidence,
-        ...usagePart,
-        limitReport,
-        ...durationPart,
-      };
+      return fail("provider-error", `antigravity reported a result but exited with code ${raw.exitCode}`);
     }
 
+    if (invocation.verifyAnsweringModel !== false) {
+      const modelCheck = verifyAnsweringModel(
+        invocation.modelId,
+        common.evidence,
+        invocation.effort !== undefined ? { expectedEffort: invocation.effort } : undefined,
+      );
+      if (!modelCheck.ok) {
+        const reason = run.modelUnreadReason === undefined ? "" : ` (${run.modelUnreadReason})`;
+        return fail(modelCheck.errorCode, `${modelCheck.detail}${reason}`);
+      }
+    }
+
+    const structured = resolveStructuredOutput(
+      outcome.text,
+      outcome.structuredOutput,
+      invocation.outputSchema !== undefined,
+    );
+    if (!structured.ok) return fail("malformed-result", structured.detail);
+
     return {
-      ok: false,
-      harness: "antigravity",
-      errorCode: "malformed-result",
-      detail: "no antigravity result event could be parsed from output",
-      evidence,
-      ...usagePart,
-      limitReport,
-      ...durationPart,
+      ok: true,
+      output: outcome.text,
+      ...(structured.structuredOutput !== undefined ? { structuredOutput: structured.structuredOutput } : {}),
+      ...common,
     };
   },
 };

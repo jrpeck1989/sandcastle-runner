@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { checkAnsweringModel, readClientEvidence } from "../src/core/live-evidence.ts";
 import { PROBE_ANSWER } from "../src/core/probe-prompt.ts";
 import { classifyProbe, finalResult } from "../src/core/provider-result.ts";
+import { antigravityTranscript } from "./helpers/antigravity-transcripts.ts";
 
 describe("provider result classification and answering-model verification", () => {
   it("classifies Claude Code, Codex, Antigravity, and OpenCode success and error payloads even on exit 0", () => {
@@ -63,7 +64,7 @@ describe("provider result classification and answering-model verification", () =
       classifyProbe(
         "antigravity",
         {
-          lines: [JSON.stringify({ type: "result", status: "success", response: PROBE_ANSWER })],
+          lines: [JSON.stringify({ event: "result", result: { status: "SUCCESS", response: `${PROBE_ANSWER}\n` } })],
           exitCode: 0,
           timedOut: false,
         },
@@ -75,7 +76,7 @@ describe("provider result classification and answering-model verification", () =
       classifyProbe(
         "antigravity",
         {
-          lines: ['AGY_ERROR {"code":"UNAUTHENTICATED","message":"401 invalid api key"}'],
+          lines: antigravityTranscript("bad-key"),
           exitCode: 0,
           timedOut: false,
         },
@@ -140,15 +141,27 @@ describe("provider result classification and answering-model verification", () =
     ];
     expect(checkAnsweringModel("opencode", opencodeLines, "openrouter/deepseek/deepseek-v4.1-flash-1017").ok).toBe(true);
 
-    // Antigravity normalises effort suffix
-    const agyLines = [
-      JSON.stringify({ type: "init", model: "gemini-4-neon-high" }),
-      JSON.stringify({ type: "result", status: "success", response: PROBE_ANSWER }),
-    ];
-    expect(checkAnsweringModel("antigravity", agyLines, "gemini-4-neon").ok).toBe(true);
+    // Antigravity: the served model counts, the init echo does not.
+    expect(checkAnsweringModel("antigravity", antigravityTranscript("probe"), "gemini-4-neon").ok).toBe(true);
+    expect(checkAnsweringModel("antigravity", antigravityTranscript("swapped-model"), "gemini-4-hydrogen")).toMatchObject({
+      ok: false,
+      failure: "model-mismatch",
+    });
+    const echoOnly = antigravityTranscript("probe").filter((line) => !line.includes("sandcastle.answering_model"));
+    expect(checkAnsweringModel("antigravity", echoOnly, "gemini-4-neon")).toMatchObject({
+      ok: false,
+      failure: "malformed-result",
+    });
+    expect(
+      checkAnsweringModel(
+        "antigravity",
+        [...echoOnly, JSON.stringify({ event: "sandcastle.answering_model", error: "Node.js is not installed" })],
+        "gemini-4-neon",
+      ),
+    ).toMatchObject({ ok: false, detail: expect.stringContaining("Node.js is not installed") as string });
   });
 
-  it("unifies model evidence extraction and matching across OpenCode, Codex, and Antigravity formats (SPEC-5)", () => {
+  it("unifies model evidence extraction and matching across OpenCode and Codex formats (SPEC-5)", () => {
     // OpenCode providerID/modelID and metadata.openrouter.model
     const ocProviderModelLines = [
       JSON.stringify({ type: "step_finish", part: { providerID: "openrouter", modelID: "deepseek/deepseek-v4.1-flash-1017", cost: 0.002 } }),
@@ -170,23 +183,12 @@ describe("provider result classification and answering-model verification", () =
       JSON.stringify({ type: "turn.completed", response: { model: "gpt-5.4-codex-20261101" } }),
     ];
     expect(checkAnsweringModel("codex", codexResponseLines, "gpt-5.4-codex").ok).toBe(true);
-
-    // Antigravity message.model, stats.models, models/ prefix, and (high) parenthetical effort suffix
-    const agyMessageLines = [
-      JSON.stringify({ type: "assistant", message: { model: "models/gemini-4-neon (high)" } }),
-    ];
-    expect(checkAnsweringModel("antigravity", agyMessageLines, "gemini-4-neon").ok).toBe(true);
-
-    const agyStatsLines = [
-      JSON.stringify({ type: "result", status: "success", response: "ok", stats: { models: { "models/gemini-4-neon": { tokens: 10 } } } }),
-    ];
-    expect(checkAnsweringModel("antigravity", agyStatsLines, "gemini-4-neon").ok).toBe(true);
   });
 
   it("extracts Antigravity structured_output without response in finalResult (SPEC-9)", () => {
     const payload = { approved: true, summary: "LGTM", findings: [] };
     const result = finalResult("antigravity", [
-      JSON.stringify({ type: "result", status: "success", structured_output: payload }),
+      JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "", structured_output: payload } }),
     ]);
     expect(result).toEqual({
       kind: "answer",

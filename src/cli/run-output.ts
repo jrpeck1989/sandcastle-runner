@@ -15,6 +15,7 @@ export const refuseToStart = (problems: readonly string[], secrets: readonly str
 
 export const exitCodeFor = (result: RunTicketResult): 0 | 1 =>
   result.outcome === "ready-for-review" ||
+  result.outcome === "needs-fix" ||
   result.outcome === "approved" ||
   (result.outcome === "published" && result.checkReport.status !== "failed")
     ? 0
@@ -49,6 +50,19 @@ export const formatRunTicketJson = (result: RunTicketResult) => {
       reasons: result.reasons,
       ...(result.recoveryRef === undefined ? {} : { recoveryRef: result.recoveryRef }),
       handover: result.handover,
+    };
+  }
+  if (result.outcome === "needs-fix") {
+    return {
+      outcome: result.outcome,
+      ticketId: result.ticketId,
+      displayId: result.displayId,
+      branch: result.branch,
+      base: result.base,
+      head: result.head,
+      fixCyclesRun: result.fixCyclesRun,
+      remainingFindings: result.remainingFindings.map((f) => f.id),
+      next: result.next,
     };
   }
   if (result.outcome === "ready-for-review") {

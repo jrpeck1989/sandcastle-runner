@@ -25,7 +25,7 @@ const EMUDHRA_CA_MIN_VERSION = "20250419~deb12u2";
 const CONVENIENCE_BASE_PREFIXES: Readonly<Record<ConvenienceImageVariant, string>> = {
   node24: "node:24-bookworm-slim@sha256:",
   python: "python:3.15-slim-bookworm@sha256:",
-  go: "golang:1.24-bookworm@sha256:",
+  go: "golang:1.27-bookworm@sha256:",
 };
 
 describe("harness-binaries multi-arch Dockerfile", () => {
@@ -187,6 +187,8 @@ describe.each(CONVENIENCE_IMAGE_VARIANTS)("convenience Dockerfile: %s", (variant
 
     expect(content).toContain("/home/agent/workspace");
     expect(content).toContain("HOME=/home/agent");
+    // GitHub's machines run the container as user 1001, who does not own the home directory.
+    expect(content).toContain("chmod -R a+rwX /home/agent\n");
 
     const entrypoints = instructions.filter((i) => i.keyword === "ENTRYPOINT");
     expect(entrypoints[entrypoints.length - 1]?.args).toBe('["sleep", "infinity"]');

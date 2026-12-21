@@ -8,6 +8,7 @@
  * (`IssueTracker`, `GitWorkspace`, `GitHost`, `CheckpointStore`, `Notifier`,
  * `Clock`, and `ProbeFn`). Zero I/O and zero `@ai-hero/sandcastle` imports.
  */
+import { rolesForEngineerScope, type EngineerRoleScope } from "./action-stages.ts";
 import { errorMessage } from "./bounded-sandbox.ts";
 import type { CheckOutcome } from "./check-outcome.ts";
 import {
@@ -168,6 +169,8 @@ interface RunTicketDepsBase {
   readonly prWriterLimits?: ExecutionLimits;
   /** Fallback policy when optional LLM `pr-writer` fails transiently (default `"deterministic"`). Checkout mutation always fails closed. */
   readonly prWriterFallback?: "deterministic" | "fail-closed";
+  /** Optional Engineer role scope for provider-separated workflows (`all`, `implement`, `review`, `fix`, `pr-writer`). */
+  readonly roleScope?: EngineerRoleScope;
   /** When true, stops after verification and returns `ready-for-review` without running review/fix. */
   readonly stopAfterVerify?: boolean;
   /** When true, stops after independent review approval and returns `approved` without running pr-copy/publish/report. */
@@ -249,8 +252,29 @@ export interface ReadyResult {
   readonly resumed: boolean;
   readonly resumedFromCheckpoint: boolean;
   readonly newCommits: number;
+  readonly check?: CheckOutcome;
+  readonly review?: ReviewRecord;
   readonly checkpoint?: CheckpointRecord;
   readonly next: "independent-review";
+}
+
+export interface NeedsFixResult {
+  readonly outcome: "needs-fix";
+  readonly ticketId: TicketId;
+  readonly displayId: string;
+  readonly issue: number;
+  readonly branch: string;
+  readonly base: BaseRef;
+  readonly head: string;
+  readonly resumed: boolean;
+  readonly resumedFromCheckpoint: boolean;
+  readonly newCommits: number;
+  readonly fixCyclesRun: number;
+  readonly check: CheckOutcome;
+  readonly review: ReviewRecord;
+  readonly remainingFindings: readonly ReviewFinding[];
+  readonly checkpoint?: CheckpointRecord;
+  readonly next: "fix";
 }
 
 export interface ApprovedResult {
@@ -305,7 +329,16 @@ export interface PublishedResult {
   readonly next: "human-review" | "retry-report";
 }
 
-export type RunTicketResult = RefusedResult | BlockedResult | ReadyResult | ApprovedResult | PublishedResult;
+export type RunTicketResult = RefusedResult | BlockedResult | ReadyResult | NeedsFixResult | ApprovedResult | PublishedResult;
+
+/**
+ * True when the run worked but the independent reviewer still wanted changes.
+ * That is a decision, not a fault: retrying would only review the same commit again.
+ */
+export const isReviewRejection = (result: RunTicketResult): boolean =>
+  result.outcome === "blocked" &&
+  result.reasons.length > 0 &&
+  result.reasons.every((reason) => reason.code === "review-exhausted");
 
 export type TicketSelection =
   | { readonly ok: true; readonly ticket: TrackedTicket; readonly base: BaseRef }
@@ -447,9 +480,15 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   const policy: QueuePolicy = deps.queuePolicy ?? queuePolicyFromConfig(deps.config);
   const runId = deps.runId ?? `run-${String(clock.nowMs())}`;
   const selectTicket = deps.selectTicket ?? selectForImplementation;
+  const roleScope: EngineerRoleScope = deps.roleScope ?? "all";
+  const effectiveStopAfterVerify = deps.stopAfterVerify === true || roleScope === "implement";
   const effectivePublisher = deps.publisher ?? deps.gitHost?.publisher;
   const effectiveCheckReporter = deps.checkReporter ?? deps.gitHost?.checkReporter;
-  const stopsBeforePrCopy = deps.stopAfterVerify === true || deps.stopAfterReview === true;
+  const stopsBeforePrCopy =
+    effectiveStopAfterVerify ||
+    deps.stopAfterReview === true ||
+    roleScope === "fix" ||
+    (roleScope === "review" && (deps.config.prCopyMode === "llm" || deps.stopAfterPrCopy !== true));
   const activePublisher: GitHostPublisher | undefined =
     !stopsBeforePrCopy && deps.stopAfterPrCopy !== true ? effectivePublisher : undefined;
   const runsPrCopy = activePublisher !== undefined || (!stopsBeforePrCopy && deps.stopAfterPrCopy === true);
@@ -883,7 +922,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   }
 
   // Runtime defense-in-depth: verify distinct reviewer invariant before making any model call.
-  if (deps.stopAfterVerify !== true) {
+  if (!effectiveStopAfterVerify) {
     const configDistinctError = checkDistinctReviewerInvariant(
       deps.config,
       deps.config.roles.implement,
@@ -895,13 +934,84 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     }
   }
 
+  // Provider-separated downstream stages (`review`, `fix`, `pr-writer`) must verify
+  // their required prior checkpoint BEFORE spending any model calls on preflight.
+  if (roleScope === "review" || roleScope === "fix" || roleScope === "pr-writer") {
+    if (roleScope === "pr-writer" && deps.config.prCopyMode !== "llm") {
+      return refuse("eligibility", ['role scope "pr-writer" requires prCopyMode "llm"']);
+    }
+    const preFacts = await deps.workspace.inspect(issueNumber, initialSelection.base);
+    const prePlan = planBranch(preFacts);
+    if (prePlan.kind === "refuse" || prePlan.kind === "block") {
+      return refuse("base", [prePlan.reason]);
+    }
+    const preRemoteHead = prePlan.kind === "resume" ? prePlan.tip : null;
+    const preResume = evaluateCheckpointResume(preloadedCheckpoint, {
+      repositoryId: deps.repositoryId,
+      ticketId: deps.ticketId,
+      baseBranch: prePlan.base.branch,
+      baseSha: prePlan.base.sha,
+      policyDigest,
+      remoteHeadSha: preRemoteHead,
+    });
+    if (
+      preResume.status !== "resume" ||
+      preResume.checkpoint.headSha === null ||
+      preRemoteHead !== preResume.checkpoint.headSha
+    ) {
+      const detail =
+        preResume.status === "invalidate"
+          ? preResume.detail
+          : `role scope "${roleScope}" requires a valid prior checkpoint matching the remote branch head`;
+      return refuse("eligibility", [detail]);
+    }
+    const cp = preResume.checkpoint;
+    const cpHeadSha = cp.headSha;
+    if (cpHeadSha === null) {
+      return refuse("eligibility", [`role scope "${roleScope}" requires a checkpoint with a non-null headSha`]);
+    }
+    if (roleScope === "review") {
+      const readyForReview =
+        (cp.stage === "verified" || cp.stage === "fixed") && cp.checkStatus === "passed";
+      if (!readyForReview) {
+        return refuse("eligibility", [
+          `role scope "review" requires a verified or fixed checkpoint with passed checks (found stage "${cp.stage}")`,
+        ]);
+      }
+    } else if (roleScope === "fix") {
+      if (cp.stage !== "reviewed" || (cp.reviewState?.outstandingFindings.length ?? 0) === 0) {
+        return refuse("eligibility", [
+          `role scope "fix" requires a "reviewed" checkpoint with outstanding findings (found stage "${cp.stage}")`,
+        ]);
+      }
+    } else {
+      const approvedEv = cp.reviewState?.approvedEvidence;
+      const approvalValid =
+        cp.stage === "reviewed" &&
+        approvedEv !== undefined &&
+        validateReviewApproval(approvedEv, {
+          baseBranch: prePlan.base.branch,
+          baseSha: prePlan.base.sha,
+          headSha: cpHeadSha,
+          policyDigest,
+        }).valid;
+      if (!approvalValid) {
+        return refuse("eligibility", [
+          'role scope "pr-writer" requires an approved "reviewed" checkpoint matching base, head, and policy',
+        ]);
+      }
+    }
+  }
+
   // 2. Model preflight (always runs with verified model checks enforced by config/mode).
+  const scopedPreflightRoles = roleScope === "all" ? undefined : rolesForEngineerScope(roleScope, deps.config);
   const report: PreflightReport =
     deps.preflight.kind === "report"
       ? deps.preflight.report
       : await runPreflight({
           mode: deps.mode,
           config: deps.config,
+          ...(scopedPreflightRoles === undefined ? {} : { roles: scopedPreflightRoles }),
           hostEnv: deps.preflight.hostEnv,
           probe: deps.preflight.probe,
           ...(deps.preflight.probeLimits === undefined ? {} : { probeLimits: deps.preflight.probeLimits }),
@@ -963,18 +1073,36 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     return refuse("authorisation", gate.reasons, report);
   }
 
-  const implementAssignment = report.roles.find((role) => role.role === "implement")?.assignment;
-  const reviewAssignment = report.roles.find((role) => role.role === "review")?.assignment;
-  const fixAssignment = report.roles.find((role) => role.role === "fix")?.assignment;
-  const prWriterAssignment =
-    report.roles.find((role) => role.role === "pr-writer")?.assignment ?? deps.config.roles["pr-writer"];
-  if (implementAssignment === undefined) {
+  const needsImplementRole = roleScope === "all" || roleScope === "implement";
+  const needsReviewRole = (roleScope === "all" && !effectiveStopAfterVerify) || roleScope === "review";
+  const needsFixRole = (roleScope === "all" && !effectiveStopAfterVerify) || roleScope === "fix";
+  const needsPrWriterRole =
+    runsPrCopy && deps.config.prCopyMode === "llm" && (roleScope === "all" || roleScope === "pr-writer");
+
+  const reportImplement = report.roles.find((role) => role.role === "implement")?.assignment;
+  const reportReview = report.roles.find((role) => role.role === "review")?.assignment;
+  const reportFix = report.roles.find((role) => role.role === "fix")?.assignment;
+  const reportPrWriter = report.roles.find((role) => role.role === "pr-writer")?.assignment;
+
+  if (needsImplementRole && reportImplement === undefined) {
     return refuse("preflight", ["the preflight resolved no model assignment for implementation"], report);
   }
-  if (deps.stopAfterVerify !== true && (reviewAssignment === undefined || fixAssignment === undefined)) {
-    return refuse("preflight", ["the preflight must resolve review and fix role assignments"], report);
+  if (needsReviewRole && reportReview === undefined) {
+    return refuse("preflight", ["the preflight must resolve a review role assignment"], report);
   }
-  if (deps.stopAfterVerify !== true && reviewAssignment !== undefined && fixAssignment !== undefined) {
+  if (needsFixRole && reportFix === undefined) {
+    return refuse("preflight", ["the preflight must resolve a fix role assignment"], report);
+  }
+  if (needsPrWriterRole && (reportPrWriter ?? deps.config.roles["pr-writer"]) === undefined) {
+    return refuse("preflight", ["the preflight must resolve a pr-writer role assignment"], report);
+  }
+
+  const implementAssignment = reportImplement ?? deps.config.roles.implement;
+  const reviewAssignment = reportReview ?? deps.config.roles.review;
+  const fixAssignment = reportFix ?? deps.config.roles.fix;
+  const prWriterAssignment = reportPrWriter ?? deps.config.roles["pr-writer"];
+
+  if (!effectiveStopAfterVerify) {
     const distinctError = checkDistinctReviewerInvariant(
       deps.config,
       implementAssignment,
@@ -986,23 +1114,27 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     }
   }
 
-  const implementCredentials = resolveIsolatedRoleEnv(implementAssignment, deps.preflight.hostEnv, deps.config);
-  if (!implementCredentials.ok) {
-    return refuse("preflight", implementCredentials.reasons, report);
+  let implementCredentialsEnv: Readonly<Record<string, string>> = {};
+  if (needsImplementRole) {
+    const implCreds = resolveIsolatedRoleEnv(implementAssignment, deps.preflight.hostEnv, deps.config);
+    if (!implCreds.ok) return refuse("preflight", implCreds.reasons, report);
+    implementCredentialsEnv = implCreds.env;
   }
 
   let reviewCredentials: Readonly<Record<string, string>> = {};
   let fixCredentials: Readonly<Record<string, string>> = {};
   let prWriterCredentials: Readonly<Record<string, string>> = {};
-  if (deps.stopAfterVerify !== true && reviewAssignment !== undefined && fixAssignment !== undefined) {
+  if (needsReviewRole) {
     const revCreds = resolveIsolatedRoleEnv(reviewAssignment, deps.preflight.hostEnv, deps.config);
     if (!revCreds.ok) return refuse("preflight", revCreds.reasons, report);
+    reviewCredentials = revCreds.env;
+  }
+  if (needsFixRole) {
     const fCreds = resolveIsolatedRoleEnv(fixAssignment, deps.preflight.hostEnv, deps.config);
     if (!fCreds.ok) return refuse("preflight", fCreds.reasons, report);
-    reviewCredentials = revCreds.env;
     fixCredentials = fCreds.env;
   }
-  if (runsPrCopy && deps.config.prCopyMode === "llm" && prWriterAssignment !== undefined) {
+  if (needsPrWriterRole && prWriterAssignment !== undefined) {
     const prCreds = resolveIsolatedRoleEnv(prWriterAssignment, deps.preflight.hostEnv, deps.config);
     if (!prCreds.ok) return refuse("preflight", prCreds.reasons, report);
     prWriterCredentials = prCreds.env;
@@ -1215,7 +1347,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     // If checkpoint already holds a validated approval matching exact base, head, and policy, return it directly.
     // With a publisher the run continues instead, so an approval reached without one can still become a PR.
     if (
-      deps.stopAfterVerify !== true &&
+      !effectiveStopAfterVerify &&
       !runsPrCopy &&
       resumeDecision.checkpoint.stage === "reviewed" &&
       resumeDecision.skipVerify &&
@@ -1284,7 +1416,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
 
     // Verified checkpoint matching exact base, policy, and remote head when stopping after verify: skip both implement and verify!
     if (
-      deps.stopAfterVerify === true &&
+      effectiveStopAfterVerify &&
       resumeDecision.skipVerify &&
       resumeDecision.skipImplement &&
       resumeDecision.checkpoint.headSha !== null
@@ -1411,7 +1543,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           const run = await session.runAgent({
             prompt: builtPrompt.prompt,
             assignment: implementAssignment,
-            env: implementCredentials.env,
+            env: implementCredentialsEnv,
             limits: deps.agentLimits ?? implementAssignment.limits,
             mode: "implement",
           });
@@ -1422,7 +1554,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         const run = await session.runAgent({
           prompt: builtPrompt.prompt,
           assignment: implementAssignment,
-          env: implementCredentials.env,
+          env: implementCredentialsEnv,
           limits: deps.agentLimits ?? implementAssignment.limits,
           mode: "implement",
         });
@@ -1512,7 +1644,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       });
     }
 
-    if (deps.stopAfterVerify === true) {
+    if (effectiveStopAfterVerify) {
       return {
         outcome: "ready-for-review",
         ticketId: deps.ticketId,
@@ -1524,15 +1656,14 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         resumed,
         resumedFromCheckpoint,
         newCommits: totalNewCommits,
+        check: lastCheck,
         checkpoint: verifiedCheckpoint,
         next: "independent-review",
       };
     }
 
     // 11. Independent Review & Bounded Fix Loop.
-    if (reviewAssignment === undefined || fixAssignment === undefined) {
-      throw new Error("missing review or fix assignment after preflight");
-    }
+    const activeSession = session;
 
     const maxFixCycles = deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles;
     const maxReviewParseRetries = deps.config.maxReviewParseRetries;
@@ -1564,13 +1695,16 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       ...(approvedEvidence === undefined ? {} : { approvedEvidence }),
     });
 
-    const buildBlockedReviewRecord = (): ReviewRecord => ({
-      status: "blocked",
+    const buildReviewRecord = (
+      status: ReviewRecord["status"],
+      remaining: readonly ReviewFinding[] = outstandingFindings,
+    ): ReviewRecord => ({
+      status,
       fixCyclesRun,
       maxFixCycles,
       maxReviewParseRetries,
       rounds,
-      remainingFindings: outstandingFindings,
+      remainingFindings: remaining,
     });
 
     const parkReviewBlock = async (
@@ -1578,7 +1712,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       published: PublishResult["status"] | "not-attempted" = "up-to-date",
       recoveryRef?: string,
     ): Promise<BlockedResult> => {
-      const reviewRecord = buildBlockedReviewRecord();
+      const reviewRecord = buildReviewRecord("blocked");
       const blockedCheckpoint = await saveCheckpoint("blocked", {
         base: plan.base,
         headSha: currentHead,
@@ -1614,6 +1748,401 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       }
       return null;
     };
+
+    const runPrCopyAndPublish = async (approvedInput: {
+      readonly round: number;
+      readonly diff: Awaited<ReturnType<WorkSession["diffAgainstBase"]>>;
+      readonly reviewRecord: ReviewRecord;
+      readonly approval: ApprovedReviewEvidence;
+    }): Promise<ApprovedResult | PublishedResult | BlockedResult> => {
+      const { round, diff, reviewRecord, approval } = approvedInput;
+      // 12. PR Copy stage: small `pr-writer` model in `make-a-pr` format by default, or deterministic opt-out.
+      const allSecrets = collectRedactableValues({
+        hostEnv: deps.preflight.hostEnv,
+        sandboxEnv: {
+          ...implementCredentialsEnv,
+          ...reviewCredentials,
+          ...fixCredentials,
+          ...prWriterCredentials,
+        },
+        extraSecrets: secrets,
+      });
+      const prContext: DeterministicPrCopyInput = {
+        ticket: {
+          id: selected.ticket.id,
+          displayId: selected.ticket.displayId,
+          title: selected.ticket.title,
+          body: selected.ticket.body,
+          ...(selected.ticket.url === undefined ? {} : { url: selected.ticket.url }),
+          parent:
+            loadedParent.parent === null
+              ? null
+              : { displayId: loadedParent.parent.displayId, title: loadedParent.parent.title },
+        },
+        branch,
+        base: plan.base,
+        headSha: currentHead,
+        newCommits: totalNewCommits,
+        diff,
+        checkCommand: deps.prompt.checkCommand,
+        check: lastCheck,
+        review: reviewRecord,
+        approval,
+        secrets: allSecrets,
+        ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
+      };
+
+      let prCopy: GeneratedPrCopy;
+      if (deps.config.prCopyMode === "llm" && prWriterAssignment !== undefined) {
+        const prStructuredMode = deps.config.registry.harnesses[prWriterAssignment.harness].structuredOutput;
+        const prOutputSchema = prStructuredMode === "native-json-schema" ? PR_COPY_JSON_SCHEMA : undefined;
+        const prWriterRules = getPrWriterRules(deps.prompt.skills);
+        const prPrompt = buildPrWriterPrompt({
+          ...prContext,
+          structuredOutputMode: prStructuredMode,
+          ...(prWriterRules === undefined ? {} : { prWriterRules }),
+        });
+        const prOutcome = await activeSession.runReview({
+          prompt: prPrompt,
+          assignment: prWriterAssignment,
+          env: prWriterCredentials,
+          limits: deps.prWriterLimits ?? prWriterAssignment.limits,
+          mode: "pr-writer",
+          ...(prOutputSchema === undefined ? {} : { outputSchema: prOutputSchema }),
+          structuredOutputMode: prStructuredMode,
+        });
+
+        // Fail-closed on checkout mutation (never publish a branch mutated by pr-writer).
+        if (prOutcome.mutated) {
+          return await parkReviewBlock([
+            {
+              code: "pr-copy-failed",
+              detail:
+                prOutcome.mutationDetail ??
+                `pr-writer attempted to mutate read-only checkout (${prOutcome.mutatedFiles.join(", ")})`,
+            },
+          ]);
+        }
+
+        let llmFailure: string | null = null;
+        let parsedLlm: { readonly title: string; readonly body: string } | null = null;
+        if (prOutcome.run.sandboxFailed === true) {
+          llmFailure = prOutcome.run.error ?? "pr-writer sandbox failed";
+        } else if (prOutcome.run.timedOut) {
+          llmFailure = "pr-writer timed out";
+        } else {
+          const prFinal = finalResult(prWriterAssignment.harness, prOutcome.run.lines);
+          if (prFinal === undefined) {
+            llmFailure = prOutcome.run.error ?? `no ${prWriterAssignment.harness} output from pr-writer`;
+          } else if (prFinal.kind === "error") {
+            llmFailure = prFinal.text;
+          } else {
+            const parsed = parsePrWriterOutput({
+              structuredOutput: prFinal.structuredOutput,
+              text: prFinal.text,
+            });
+            if (!parsed.ok) {
+              llmFailure = parsed.reason;
+            } else {
+              const shapeCheck = validateMakeAPrBody(parsed.body);
+              if (shapeCheck.ok) {
+                parsedLlm = { title: parsed.title, body: parsed.body };
+              } else {
+                llmFailure = `invalid make-a-pr format: ${shapeCheck.reason}`;
+              }
+            }
+          }
+        }
+
+        if (parsedLlm !== null) {
+          prCopy = finalizeLlmPrCopy(parsedLlm, prContext);
+        } else if (deps.prWriterFallback === "fail-closed") {
+          return await parkReviewBlock([
+            { code: "pr-copy-failed", detail: `LLM pr-writer failed: ${llmFailure ?? "unknown error"}` },
+          ]);
+        } else {
+          const failureReason = llmFailure ?? "unknown error";
+          const fallback = generateDeterministicPrCopy(prContext, { fallbackReason: failureReason });
+          prCopy = {
+            ...fallback,
+            warnings: [
+              `LLM pr-writer failed (${failureReason}); fell back to deterministic PR copy.`,
+              ...fallback.warnings,
+            ],
+          };
+        }
+      } else {
+        prCopy = generateDeterministicPrCopy(prContext);
+      }
+
+      const prCopyState: PrCopyCheckpointState = {
+        title: prCopy.title,
+        body: prCopy.body,
+        mode: prCopy.mode,
+        reviewRecordIncluded: prCopy.reviewRecordIncluded,
+        bodyDigest: prCopy.bodyDigest,
+        ...(prCopy.warnings.length > 0 ? { warnings: prCopy.warnings } : {}),
+        ...(prCopy.neutralisedClosingKeywords.length > 0
+          ? { neutralisedClosingKeywords: prCopy.neutralisedClosingKeywords }
+          : {}),
+      };
+
+      const prCopiedCheckpoint = await saveCheckpoint("pr-copied", {
+        base: plan.base,
+        headSha: currentHead,
+        round,
+        checkStatus: "passed",
+        newCommits: totalNewCommits,
+        reviewState: currentReviewState(approval),
+        prCopyState,
+      });
+
+      if (activePublisher === undefined) {
+        return {
+          outcome: "approved",
+          ticketId: deps.ticketId,
+          displayId,
+          issue: issueNumber,
+          branch,
+          base: plan.base,
+          head: currentHead,
+          resumed,
+          resumedFromCheckpoint,
+          newCommits: totalNewCommits,
+          fixCyclesRun,
+          check: lastCheck,
+          review: reviewRecord,
+          approval,
+          prCopy,
+          checkpoint: prCopiedCheckpoint,
+          next: "publish",
+        };
+      }
+
+      // 13. Publish stage (Contents + PR + Issues authority; never Checks write; never auto-merge).
+      const prePublishDrift = await checkForBaseDrift("before PR publication");
+      if (prePublishDrift !== null) {
+        return await parkReviewBlock([prePublishDrift]);
+      }
+
+      const pubResult = await publishApprovedPullRequest({
+        publisher: activePublisher,
+        repositoryId: deps.repositoryId,
+        ticketId: deps.ticketId,
+        branch,
+        base: plan.base,
+        headSha: currentHead,
+        policyDigest,
+        approval,
+        prCopy,
+        ancestryVerified: true,
+        secrets: allSecrets,
+      });
+      if (!pubResult.ok) {
+        const blockCode: BlockCode = pubResult.code === "base-drift" ? "base-drift" : "publish-failed";
+        return await parkReviewBlock([{ code: blockCode, detail: pubResult.detail }]);
+      }
+
+      const pubState: PublicationCheckpointState = {
+        prNumber: pubResult.pull.number,
+        prUrl: pubResult.pull.url,
+        baseBranch: pubResult.pull.baseRef,
+        baseSha: pubResult.pull.baseSha,
+        headSha: pubResult.pull.headSha,
+        title: prCopy.title,
+        bodyDigest: prCopy.bodyDigest,
+        action: pubResult.action,
+        checkReported: false,
+      };
+
+      let finalCheckpoint = await saveCheckpoint("published", {
+        base: plan.base,
+        headSha: currentHead,
+        round,
+        checkStatus: "passed",
+        newCommits: totalNewCommits,
+        reviewState: currentReviewState(approval),
+        prCopyState,
+        publicationState: pubState,
+      });
+
+      await safeNotify(notifier, {
+        type: "pr-published",
+        repositoryId: deps.repositoryId,
+        ticketId: deps.ticketId,
+        displayId,
+        branch,
+        baseBranch: plan.base.branch,
+        baseSha: plan.base.sha,
+        headSha: currentHead,
+        prNumber: pubResult.pull.number,
+        prUrl: pubResult.pull.url,
+        action: pubResult.action,
+        runId,
+        ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
+        timestamp: clock.nowIso(),
+      });
+
+      // 14. Separate Report stage (Checks-write-only authority; binds external_id to pr-<number>:<baseSha>).
+      let checkReport: CheckReportOutcome;
+      let stageUpdated = false;
+      let stageUpdateError: string | undefined;
+
+      if (effectiveCheckReporter === undefined) {
+        checkReport = skippedCheckReport;
+        if (deps.withoutIndependentCheck === true) {
+          const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
+          stageUpdated = stageErr === null;
+          if (stageErr !== null) stageUpdateError = stageErr;
+        }
+      } else {
+        const reportRes = await reportIndependentReviewCheck({
+          reporter: effectiveCheckReporter,
+          repositoryId: deps.repositoryId,
+          prNumber: pubResult.pull.number,
+          approval,
+          policyDigest,
+          checkName: approvalCheckName,
+          secrets: allSecrets,
+          ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
+        });
+        if (reportRes.ok) {
+          checkReport = {
+            status: "reported",
+            checkRun: reportRes.checkRun,
+            externalId: reportRes.externalId,
+            checkName: reportRes.checkName,
+          };
+          const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
+          stageUpdated = stageErr === null;
+          if (stageErr !== null) stageUpdateError = stageErr;
+          finalCheckpoint = await saveCheckpoint("reported", {
+            base: plan.base,
+            headSha: currentHead,
+            round,
+            checkStatus: "passed",
+            newCommits: totalNewCommits,
+            reviewState: currentReviewState(approval),
+            prCopyState,
+            publicationState: {
+              ...pubState,
+              checkReported: true,
+              checkName: reportRes.checkName,
+              checkRunId: reportRes.checkRun.id,
+              checkExternalId: reportRes.externalId,
+            },
+          });
+          await safeNotify(notifier, {
+            type: "check-reported",
+            repositoryId: deps.repositoryId,
+            ticketId: deps.ticketId,
+            prNumber: pubResult.pull.number,
+            checkName: reportRes.checkName,
+            externalId: reportRes.externalId,
+            headSha: currentHead,
+            checkRunId: reportRes.checkRun.id,
+            runId,
+            timestamp: clock.nowIso(),
+          });
+        } else {
+          checkReport = { status: "failed", code: reportRes.code, detail: reportRes.detail };
+          finalCheckpoint = await saveCheckpoint("published", {
+            base: plan.base,
+            headSha: currentHead,
+            round,
+            checkStatus: "passed",
+            newCommits: totalNewCommits,
+            reviewState: currentReviewState(approval),
+            prCopyState,
+            publicationState: {
+              ...pubState,
+              checkReported: false,
+              checkReportError: reportRes.detail,
+            },
+          });
+          await safeNotify(notifier, {
+            type: "check-report-failed",
+            repositoryId: deps.repositoryId,
+            ticketId: deps.ticketId,
+            prNumber: pubResult.pull.number,
+            checkName: approvalCheckName,
+            headSha: currentHead,
+            code: reportRes.code,
+            detail: reportRes.detail,
+            runId,
+            timestamp: clock.nowIso(),
+          });
+        }
+      }
+
+      return {
+        outcome: "published",
+        ticketId: deps.ticketId,
+        displayId,
+        issue: issueNumber,
+        branch,
+        base: plan.base,
+        head: currentHead,
+        resumed,
+        resumedFromCheckpoint,
+        newCommits: totalNewCommits,
+        fixCyclesRun,
+        check: lastCheck,
+        review: reviewRecord,
+        approval,
+        prCopy,
+        pull: pubResult.pull,
+        publishAction: pubResult.action,
+        autoMerge: false,
+        checkReport,
+        stageUpdated,
+        ...(stageUpdateError === undefined ? {} : { stageUpdateError }),
+        checkpoint: finalCheckpoint,
+        next:
+          checkReport.status === "reported" || (checkReport.status === "skipped" && deps.withoutIndependentCheck === true)
+            ? "human-review"
+            : "retry-report",
+      };
+    };
+
+    // Fast-path resume for an already-approved "reviewed" checkpoint when continuing into PR copy / publish
+    // (including provider-separated `pr-writer` jobs): skip independent review with zero reviewer calls.
+    if (
+      resumingIntoReviewOrFix &&
+      runsPrCopy &&
+      resumeDecision.checkpoint.stage === "reviewed" &&
+      restoredReviewState?.approvedEvidence !== undefined
+    ) {
+      const preApproved = restoredReviewState.approvedEvidence;
+      const approvalCheck = validateReviewApproval(preApproved, {
+        baseBranch: plan.base.branch,
+        baseSha: plan.base.sha,
+        headSha: currentHead,
+        policyDigest,
+      });
+      if (approvalCheck.valid) {
+        const prePrDrift = await checkForBaseDrift("before PR copy");
+        if (prePrDrift !== null) {
+          return await parkReviewBlock([prePrDrift]);
+        }
+        const diff = await session.diffAgainstBase();
+        const reviewRecord = buildReviewRecord("approved", []);
+        return await runPrCopyAndPublish({
+          round: restoredReviewState.reviewRound,
+          diff,
+          reviewRecord,
+          approval: preApproved,
+        });
+      }
+      if (roleScope === "pr-writer") {
+        return await parkReviewBlock([
+          {
+            code: approvalCheck.reasonCode === "base-drift" ? "base-drift" : "review-error",
+            detail: approvalCheck.detail,
+          },
+        ]);
+      }
+    }
 
     // Main bounded loop: round 1..maxFixCycles+1 (ensuring final fix cycle is ALWAYS verified and re-reviewed, never allowing maxFixCycles+1 fixes).
     const maxLoopIterations = maxFixCycles + 2;
@@ -1817,14 +2346,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             ]);
           }
 
-          const reviewRecord: ReviewRecord = {
-            status: "approved",
-            fixCyclesRun,
-            maxFixCycles,
-            maxReviewParseRetries,
-            rounds,
-            remainingFindings: [],
-          };
+          const reviewRecord = buildReviewRecord("approved", []);
 
           const approvedCheckpoint = await saveCheckpoint("reviewed", {
             base: plan.base,
@@ -1871,150 +2393,27 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             };
           }
 
-          // 12. PR Copy stage: small `pr-writer` model in `make-a-pr` format by default, or deterministic opt-out.
-          const allSecrets = collectRedactableValues({
-            hostEnv: deps.preflight.hostEnv,
-            sandboxEnv: {
-              ...implementCredentials.env,
-              ...reviewCredentials,
-              ...fixCredentials,
-              ...prWriterCredentials,
-            },
-            extraSecrets: secrets,
-          });
-          const prContext: DeterministicPrCopyInput = {
-            ticket: {
-              id: selected.ticket.id,
-              displayId: selected.ticket.displayId,
-              title: selected.ticket.title,
-              body: selected.ticket.body,
-              ...(selected.ticket.url === undefined ? {} : { url: selected.ticket.url }),
-              parent:
-                loadedParent.parent === null
-                  ? null
-                  : { displayId: loadedParent.parent.displayId, title: loadedParent.parent.title },
-            },
-            branch,
-            base: plan.base,
-            headSha: currentHead,
-            newCommits: totalNewCommits,
-            diff,
-            checkCommand: deps.prompt.checkCommand,
-            check: lastCheck,
-            review: reviewRecord,
-            approval,
-            secrets: allSecrets,
-            ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
-          };
+          return await runPrCopyAndPublish({ round, diff, reviewRecord, approval });
+        }
 
-          let prCopy: GeneratedPrCopy;
-          if (deps.config.prCopyMode === "llm" && prWriterAssignment !== undefined) {
-            const prStructuredMode = deps.config.registry.harnesses[prWriterAssignment.harness].structuredOutput;
-            const prOutputSchema = prStructuredMode === "native-json-schema" ? PR_COPY_JSON_SCHEMA : undefined;
-            const prWriterRules = getPrWriterRules(deps.prompt.skills);
-            const prPrompt = buildPrWriterPrompt({
-              ...prContext,
-              structuredOutputMode: prStructuredMode,
-              ...(prWriterRules === undefined ? {} : { prWriterRules }),
-            });
-            const prOutcome = await session.runReview({
-              prompt: prPrompt,
-              assignment: prWriterAssignment,
-              env: prWriterCredentials,
-              limits: deps.prWriterLimits ?? prWriterAssignment.limits,
-              mode: "pr-writer",
-              ...(prOutputSchema === undefined ? {} : { outputSchema: prOutputSchema }),
-              structuredOutputMode: prStructuredMode,
-            });
+        // Persist reviewed checkpoint before entering the fix cycle (crash-resilient!).
+        const reviewedCheckpoint = await saveCheckpoint("reviewed", {
+          base: plan.base,
+          headSha: currentHead,
+          round,
+          checkStatus: lastCheck.status,
+          newCommits: totalNewCommits,
+          reviewState: currentReviewState(),
+        });
 
-            // Fail-closed on checkout mutation (never publish a branch mutated by pr-writer).
-            if (prOutcome.mutated) {
-              return await parkReviewBlock([
-                {
-                  code: "pr-copy-failed",
-                  detail:
-                    prOutcome.mutationDetail ??
-                    `pr-writer attempted to mutate read-only checkout (${prOutcome.mutatedFiles.join(", ")})`,
-                },
-              ]);
-            }
-
-            let llmFailure: string | null = null;
-            let parsedLlm: { readonly title: string; readonly body: string } | null = null;
-            if (prOutcome.run.sandboxFailed === true) {
-              llmFailure = prOutcome.run.error ?? "pr-writer sandbox failed";
-            } else if (prOutcome.run.timedOut) {
-              llmFailure = "pr-writer timed out";
-            } else {
-              const prFinal = finalResult(prWriterAssignment.harness, prOutcome.run.lines);
-              if (prFinal === undefined) {
-                llmFailure = prOutcome.run.error ?? `no ${prWriterAssignment.harness} output from pr-writer`;
-              } else if (prFinal.kind === "error") {
-                llmFailure = prFinal.text;
-              } else {
-                const parsed = parsePrWriterOutput({
-                  structuredOutput: prFinal.structuredOutput,
-                  text: prFinal.text,
-                });
-                if (!parsed.ok) {
-                  llmFailure = parsed.reason;
-                } else {
-                  const shapeCheck = validateMakeAPrBody(parsed.body);
-                  if (shapeCheck.ok) {
-                    parsedLlm = { title: parsed.title, body: parsed.body };
-                  } else {
-                    llmFailure = `invalid make-a-pr format: ${shapeCheck.reason}`;
-                  }
-                }
-              }
-            }
-
-            if (parsedLlm !== null) {
-              prCopy = finalizeLlmPrCopy(parsedLlm, prContext);
-            } else if (deps.prWriterFallback === "fail-closed") {
-              return await parkReviewBlock([
-                { code: "pr-copy-failed", detail: `LLM pr-writer failed: ${llmFailure ?? "unknown error"}` },
-              ]);
-            } else {
-              const failureReason = llmFailure ?? "unknown error";
-              const fallback = generateDeterministicPrCopy(prContext, { fallbackReason: failureReason });
-              prCopy = {
-                ...fallback,
-                warnings: [
-                  `LLM pr-writer failed (${failureReason}); fell back to deterministic PR copy.`,
-                  ...fallback.warnings,
-                ],
-              };
-            }
-          } else {
-            prCopy = generateDeterministicPrCopy(prContext);
-          }
-
-          const prCopyState: PrCopyCheckpointState = {
-            title: prCopy.title,
-            body: prCopy.body,
-            mode: prCopy.mode,
-            reviewRecordIncluded: prCopy.reviewRecordIncluded,
-            bodyDigest: prCopy.bodyDigest,
-            ...(prCopy.warnings.length > 0 ? { warnings: prCopy.warnings } : {}),
-            ...(prCopy.neutralisedClosingKeywords.length > 0
-              ? { neutralisedClosingKeywords: prCopy.neutralisedClosingKeywords }
-              : {}),
-          };
-
-          const prCopiedCheckpoint = await saveCheckpoint("pr-copied", {
-            base: plan.base,
-            headSha: currentHead,
-            round,
-            checkStatus: "passed",
-            newCommits: totalNewCommits,
-            reviewState: currentReviewState(approval),
-            prCopyState,
-          });
-
-          if (activePublisher === undefined) {
+        // In provider-separated `review` scope, stop after a single review round:
+        // round 1 with actionable findings hands off to `engineer-fix-*`; final re-review
+        // or zero actionable findings fails closed so unapproved code never reaches Publish.
+        if (roleScope === "review") {
+          if (fixCyclesRun === 0 && fixCyclesRun < maxFixCycles && outstandingFindings.length > 0) {
+            const needsFixReview = buildReviewRecord("changes-requested");
             return {
-              outcome: "approved",
+              outcome: "needs-fix",
               ticketId: deps.ticketId,
               displayId,
               issue: issueNumber,
@@ -2026,209 +2425,34 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
               newCommits: totalNewCommits,
               fixCyclesRun,
               check: lastCheck,
-              review: reviewRecord,
-              approval,
-              prCopy,
-              checkpoint: prCopiedCheckpoint,
-              next: "publish",
+              review: needsFixReview,
+              remainingFindings: outstandingFindings,
+              checkpoint: reviewedCheckpoint,
+              next: "fix",
             };
           }
-
-          // 13. Publish stage (Contents + PR + Issues authority; never Checks write; never auto-merge).
-          const prePublishDrift = await checkForBaseDrift("before PR publication");
-          if (prePublishDrift !== null) {
-            return await parkReviewBlock([prePublishDrift]);
+          if (outstandingFindings.length === 0) {
+            const issuesSummary = (rounds.at(-1)?.accountingIssues ?? [])
+              .map((i) => `${i.code} (${i.findingId}): ${i.detail}`)
+              .join("; ");
+            return await parkReviewBlock([
+              {
+                code: "review-error",
+                detail:
+                  issuesSummary !== ""
+                    ? `independent review blocked approval due to finding-accounting violation(s) with no actionable findings to fix: ${issuesSummary}`
+                    : "independent reviewer requested changes without reporting any actionable findings",
+              },
+            ]);
           }
-
-          const pubResult = await publishApprovedPullRequest({
-            publisher: activePublisher,
-            repositoryId: deps.repositoryId,
-            ticketId: deps.ticketId,
-            branch,
-            base: plan.base,
-            headSha: currentHead,
-            policyDigest,
-            approval,
-            prCopy,
-            ancestryVerified: true,
-            secrets: allSecrets,
-          });
-          if (!pubResult.ok) {
-            const blockCode: BlockCode = pubResult.code === "base-drift" ? "base-drift" : "publish-failed";
-            return await parkReviewBlock([{ code: blockCode, detail: pubResult.detail }]);
-          }
-
-          const pubState: PublicationCheckpointState = {
-            prNumber: pubResult.pull.number,
-            prUrl: pubResult.pull.url,
-            baseBranch: pubResult.pull.baseRef,
-            baseSha: pubResult.pull.baseSha,
-            headSha: pubResult.pull.headSha,
-            title: prCopy.title,
-            bodyDigest: prCopy.bodyDigest,
-            action: pubResult.action,
-            checkReported: false,
-          };
-
-          let finalCheckpoint = await saveCheckpoint("published", {
-            base: plan.base,
-            headSha: currentHead,
-            round,
-            checkStatus: "passed",
-            newCommits: totalNewCommits,
-            reviewState: currentReviewState(approval),
-            prCopyState,
-            publicationState: pubState,
-          });
-
-          await safeNotify(notifier, {
-            type: "pr-published",
-            repositoryId: deps.repositoryId,
-            ticketId: deps.ticketId,
-            displayId,
-            branch,
-            baseBranch: plan.base.branch,
-            baseSha: plan.base.sha,
-            headSha: currentHead,
-            prNumber: pubResult.pull.number,
-            prUrl: pubResult.pull.url,
-            action: pubResult.action,
-            runId,
-            ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
-            timestamp: clock.nowIso(),
-          });
-
-          // 14. Separate Report stage (Checks-write-only authority; binds external_id to pr-<number>:<baseSha>).
-          let checkReport: CheckReportOutcome;
-          let stageUpdated = false;
-          let stageUpdateError: string | undefined;
-
-          if (effectiveCheckReporter === undefined) {
-            checkReport = skippedCheckReport;
-            if (deps.withoutIndependentCheck === true) {
-              const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
-              stageUpdated = stageErr === null;
-              if (stageErr !== null) stageUpdateError = stageErr;
-            }
-          } else {
-            const reportRes = await reportIndependentReviewCheck({
-              reporter: effectiveCheckReporter,
-              repositoryId: deps.repositoryId,
-              prNumber: pubResult.pull.number,
-              approval,
-              policyDigest,
-              checkName: approvalCheckName,
-              secrets: allSecrets,
-              ...(deps.runUrl === undefined ? {} : { runUrl: deps.runUrl }),
-            });
-            if (reportRes.ok) {
-              checkReport = {
-                status: "reported",
-                checkRun: reportRes.checkRun,
-                externalId: reportRes.externalId,
-                checkName: reportRes.checkName,
-              };
-              const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
-              stageUpdated = stageErr === null;
-              if (stageErr !== null) stageUpdateError = stageErr;
-              finalCheckpoint = await saveCheckpoint("reported", {
-                base: plan.base,
-                headSha: currentHead,
-                round,
-                checkStatus: "passed",
-                newCommits: totalNewCommits,
-                reviewState: currentReviewState(approval),
-                prCopyState,
-                publicationState: {
-                  ...pubState,
-                  checkReported: true,
-                  checkName: reportRes.checkName,
-                  checkRunId: reportRes.checkRun.id,
-                  checkExternalId: reportRes.externalId,
-                },
-              });
-              await safeNotify(notifier, {
-                type: "check-reported",
-                repositoryId: deps.repositoryId,
-                ticketId: deps.ticketId,
-                prNumber: pubResult.pull.number,
-                checkName: reportRes.checkName,
-                externalId: reportRes.externalId,
-                headSha: currentHead,
-                checkRunId: reportRes.checkRun.id,
-                runId,
-                timestamp: clock.nowIso(),
-              });
-            } else {
-              checkReport = { status: "failed", code: reportRes.code, detail: reportRes.detail };
-              finalCheckpoint = await saveCheckpoint("published", {
-                base: plan.base,
-                headSha: currentHead,
-                round,
-                checkStatus: "passed",
-                newCommits: totalNewCommits,
-                reviewState: currentReviewState(approval),
-                prCopyState,
-                publicationState: {
-                  ...pubState,
-                  checkReported: false,
-                  checkReportError: reportRes.detail,
-                },
-              });
-              await safeNotify(notifier, {
-                type: "check-report-failed",
-                repositoryId: deps.repositoryId,
-                ticketId: deps.ticketId,
-                prNumber: pubResult.pull.number,
-                checkName: approvalCheckName,
-                headSha: currentHead,
-                code: reportRes.code,
-                detail: reportRes.detail,
-                runId,
-                timestamp: clock.nowIso(),
-              });
-            }
-          }
-
-          return {
-            outcome: "published",
-            ticketId: deps.ticketId,
-            displayId,
-            issue: issueNumber,
-            branch,
-            base: plan.base,
-            head: currentHead,
-            resumed,
-            resumedFromCheckpoint,
-            newCommits: totalNewCommits,
-            fixCyclesRun,
-            check: lastCheck,
-            review: reviewRecord,
-            approval,
-            prCopy,
-            pull: pubResult.pull,
-            publishAction: pubResult.action,
-            autoMerge: false,
-            checkReport,
-            stageUpdated,
-            ...(stageUpdateError === undefined ? {} : { stageUpdateError }),
-            checkpoint: finalCheckpoint,
-            next:
-              checkReport.status === "reported" || (checkReport.status === "skipped" && deps.withoutIndependentCheck === true)
-                ? "human-review"
-                : "retry-report",
-          };
+          const remainingIds = outstandingFindings.map((f) => f.id).join(", ");
+          return await parkReviewBlock([
+            {
+              code: deps.fixBudget?.exhaustedCode ?? "review-exhausted",
+              detail: `review did not approve after ${String(fixCyclesRun)} fix cycle(s); remaining findings: ${remainingIds}`,
+            },
+          ]);
         }
-
-        // Persist reviewed checkpoint before entering the fix cycle (crash-resilient!).
-        await saveCheckpoint("reviewed", {
-          base: plan.base,
-          headSha: currentHead,
-          round,
-          checkStatus: lastCheck.status,
-          newCommits: totalNewCommits,
-          reviewState: currentReviewState(),
-        });
       }
 
       pendingFixFromCheckpoint = false;
@@ -2370,7 +2594,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       }
 
       // Persist verified fixed checkpoint before looping into the re-review (including final re-review after maxFixCycles!).
-      await saveCheckpoint("fixed", {
+      const fixedCheckpoint = await saveCheckpoint("fixed", {
         base: plan.base,
         headSha: currentHead,
         round: cycle,
@@ -2378,6 +2602,26 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         newCommits: totalNewCommits,
         reviewState: currentReviewState(),
       });
+
+      if (roleScope === "fix") {
+        const fixReviewRecord = buildReviewRecord("changes-requested");
+        return {
+          outcome: "ready-for-review",
+          ticketId: deps.ticketId,
+          displayId,
+          issue: issueNumber,
+          branch,
+          base: plan.base,
+          head: currentHead,
+          resumed,
+          resumedFromCheckpoint,
+          newCommits: totalNewCommits,
+          check: fixCheck,
+          review: fixReviewRecord,
+          checkpoint: fixedCheckpoint,
+          next: "independent-review",
+        };
+      }
     }
 
     return await parkReviewBlock([

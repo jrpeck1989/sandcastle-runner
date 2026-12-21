@@ -1,0 +1,206 @@
+import { describe, expect, it } from "vitest";
+import { resolveLabelVocabulary } from "../src/core/issue-tracker.ts";
+import { decideSettlement, parseSettleJobs, renderSettleHandover, type SettleJobs } from "../src/core/settle-ticket.ts";
+
+const PR_URL = "https://github.com/example-org/example-repo/pull/41";
+const RUN_URL = "https://github.com/example-org/example-repo/actions/runs/99/attempts/1";
+
+/** The `toJSON(needs)` value of a single-provider run, before any override. */
+const jobs = (overrides: Record<string, unknown> = {}): SettleJobs => {
+  const parsed = parseSettleJobs(
+    JSON.stringify({
+      "plan-claim": { result: "success", outputs: { should_run: "true", ticket_id: "7" } },
+      "engineer-claude": { result: "success", outputs: { approved: "true" } },
+      "engineer-codex": { result: "skipped", outputs: {} },
+      publish: { result: "success", outputs: { published: "true", pr_number: "41", pr_url: PR_URL } },
+      report: { result: "success", outputs: {} },
+      ...overrides,
+    }),
+  );
+  if (!parsed.ok) throw new Error(parsed.reason);
+  return parsed.jobs;
+};
+
+const SKIPPED = { result: "skipped", outputs: {} };
+
+describe("decideSettlement", () => {
+  it("hands the ticket to a human only after Publish and Report both succeeded", () => {
+    expect(decideSettlement(jobs())).toEqual({ stage: "awaiting-human", prUrl: PR_URL });
+  });
+
+  it("blocks and names the Engineer job that failed", () => {
+    const decided = decideSettlement(jobs({ "engineer-claude": { result: "failure", outputs: {} }, publish: SKIPPED, report: SKIPPED }));
+    expect(decided).toEqual({ stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: ["engineer-claude"] });
+  });
+
+  it("blocks a cancelled run, whichever stage was cancelled", () => {
+    const cancelled = { result: "cancelled", outputs: {} };
+    expect(decideSettlement(jobs({ "engineer-claude": cancelled, publish: SKIPPED, report: SKIPPED }))).toMatchObject({
+      stage: "blocked",
+      stoppedAt: "Engineer",
+      reason: "cancelled",
+    });
+    expect(decideSettlement(jobs({ publish: cancelled, report: SKIPPED }))).toMatchObject({
+      stage: "blocked",
+      stoppedAt: "Publish",
+      reason: "cancelled",
+    });
+    expect(decideSettlement(jobs({ report: cancelled }))).toMatchObject({
+      stage: "blocked",
+      stoppedAt: "Report",
+      reason: "cancelled",
+      prUrl: PR_URL,
+    });
+  });
+
+  it("does not list jobs after a cancel, because GitHub marks every waiting job as cancelled too", () => {
+    const cancelled = { result: "cancelled", outputs: {} };
+    const decided = decideSettlement(
+      jobs({
+        "engineer-claude": SKIPPED,
+        "engineer-implement-claude": cancelled,
+        "engineer-review-codex": cancelled,
+        "engineer-review-opencode": cancelled,
+        publish: cancelled,
+        report: cancelled,
+      }),
+    );
+    expect(decided).toEqual({ stage: "blocked", stoppedAt: "Engineer", reason: "cancelled", jobs: [] });
+    if (decided.stage !== "blocked") return;
+    const body = renderSettleHandover(decided, { displayId: "#5", labels: resolveLabelVocabulary(), secrets: [] });
+    expect(body).toContain("The **Engineer** stage was cancelled. Nothing was published.");
+    expect(body).not.toContain("engineer-review");
+  });
+
+  it("blocks an unapproved provider-separated run even though no job failed", () => {
+    const decided = decideSettlement(
+      jobs({
+        "engineer-claude": SKIPPED,
+        "engineer-implement-claude": { result: "success", outputs: {} },
+        "engineer-review-codex": { result: "success", outputs: { approved: "false", needs_fix: "true" } },
+        "engineer-fix-claude": { result: "success", outputs: {} },
+        "engineer-rereview-codex": { result: "success", outputs: { approved: "false" } },
+        publish: SKIPPED,
+        report: SKIPPED,
+      }),
+    );
+    expect(decided).toEqual({ stage: "blocked", stoppedAt: "Engineer", reason: "not-approved", jobs: [] });
+  });
+
+  it("blocks when Publish failed, or finished without publishing", () => {
+    const failed = { result: "failure", outputs: {} };
+    expect(decideSettlement(jobs({ publish: failed, report: SKIPPED }))).toEqual({
+      stage: "blocked",
+      stoppedAt: "Publish",
+      reason: "failed",
+      jobs: ["publish"],
+    });
+    const unpublished = { result: "success", outputs: { published: "false", pr_number: "", pr_url: "" } };
+    expect(decideSettlement(jobs({ publish: unpublished, report: SKIPPED }))).toMatchObject({
+      stage: "blocked",
+      stoppedAt: "Publish",
+      reason: "failed",
+    });
+  });
+
+  it("keeps the pull request link when Publish failed after opening it", () => {
+    const late = { result: "failure", outputs: { published: "true", pr_url: PR_URL } };
+    expect(decideSettlement(jobs({ publish: late, report: SKIPPED }))).toMatchObject({ stoppedAt: "Publish", prUrl: PR_URL });
+  });
+
+  it("blocks with the pull request link when the PR was published but Report failed or never ran", () => {
+    expect(decideSettlement(jobs({ report: { result: "failure", outputs: {} } }))).toEqual({
+      stage: "blocked",
+      stoppedAt: "Report",
+      reason: "failed",
+      jobs: ["report"],
+      prUrl: PR_URL,
+    });
+    expect(decideSettlement(jobs({ report: SKIPPED }))).toMatchObject({ stage: "blocked", stoppedAt: "Report", reason: "failed" });
+  });
+
+  it("blocks when Plan & Claim failed after it claimed the ticket", () => {
+    const decided = decideSettlement(
+      jobs({
+        "plan-claim": { result: "failure", outputs: { should_run: "true", ticket_id: "7" } },
+        "engineer-claude": SKIPPED,
+        publish: SKIPPED,
+        report: SKIPPED,
+      }),
+    );
+    expect(decided).toEqual({ stage: "blocked", stoppedAt: "Plan & Claim", reason: "failed", jobs: ["plan-claim"] });
+  });
+});
+
+describe("parseSettleJobs", () => {
+  it("refuses malformed JSON, unknown results, and a missing trusted job", () => {
+    expect(parseSettleJobs("{").ok).toBe(false);
+    expect(parseSettleJobs("[]").ok).toBe(false);
+    expect(parseSettleJobs(JSON.stringify({ publish: { result: "success" }, report: { result: "success" } })).ok).toBe(false);
+    expect(
+      parseSettleJobs(
+        JSON.stringify({ "plan-claim": { result: "success" }, publish: { result: "fine" }, report: { result: "success" } }),
+      ).ok,
+    ).toBe(false);
+  });
+
+  it("drops a pull request link that is not a plain https link to a pull request", () => {
+    const decided = decideSettlement(
+      jobs({ publish: { result: "failure", outputs: { pr_url: "https://example.com/pull/1) @everyone" } }, report: SKIPPED }),
+    );
+    expect(decided).not.toHaveProperty("prUrl");
+  });
+});
+
+describe("renderSettleHandover", () => {
+  const labels = resolveLabelVocabulary();
+  const render = (overrides: Record<string, unknown>, labelError?: string): string => {
+    const decided = decideSettlement(jobs(overrides));
+    if (decided.stage !== "blocked") throw new Error("expected a blocked settlement");
+    return renderSettleHandover(decided, {
+      displayId: "#7",
+      labels,
+      secrets: ["dummy-secret-value"],
+      runUrl: RUN_URL,
+      ...(labelError === undefined ? {} : { labelError }),
+    });
+  };
+  const failure = { result: "failure", outputs: {} };
+
+  it("says which stage stopped, links the run, and says how to hand the ticket back", () => {
+    const body = render({ "engineer-claude": failure, publish: SKIPPED, report: SKIPPED });
+    expect(body).toContain("#7 is blocked");
+    expect(body).toContain("labelled this ticket `factory:blocked`");
+    expect(body).toContain("**Engineer** stage failed");
+    expect(body).toContain("`engineer-claude`");
+    expect(body).toContain("remove `factory:blocked`");
+    expect(body).toContain(`Run: ${RUN_URL}`);
+  });
+
+  it("does not suggest re-running failed jobs when nothing failed", () => {
+    const body = render({ publish: SKIPPED, report: SKIPPED });
+    expect(body).toContain("did not approve");
+    expect(body).not.toContain("Re-run failed jobs");
+    expect(body).toContain("remove `factory:blocked`");
+  });
+
+  it("links the open pull request and asks for a re-run when only Report failed", () => {
+    const body = render({ report: failure });
+    expect(body).toContain(PR_URL);
+    expect(body).toContain("**Report** stage failed");
+    expect(body).toContain("Re-run failed jobs");
+    expect(body).toContain("`factory:awaiting-human`");
+  });
+
+  it("asks for the label by hand when it could not be set, without leaking secrets", () => {
+    const body = render({ publish: failure, report: SKIPPED }, "HTTP 500 dummy-secret-value");
+    expect(body).toContain("could **not** label");
+    expect(body).not.toContain("dummy-secret-value");
+  });
+
+  it("never uses a keyword that would close the ticket", () => {
+    for (const overrides of [{ report: failure }, { publish: failure, report: SKIPPED }, { publish: SKIPPED, report: SKIPPED }]) {
+      expect(render(overrides)).not.toMatch(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:#|https?:)/i);
+    }
+  });
+});

@@ -3,6 +3,7 @@
  * verifies that the answering model matches the requested model ID.
  * Silent model substitution by a provider or CLI fails the role.
  */
+import { readAntigravityRun } from "./antigravity-stream.ts";
 import type { HarnessId } from "./harness-registry.ts";
 import { matchesAnsweringModel } from "./harness-runner.ts";
 import { isRecord } from "./primitives.ts";
@@ -16,6 +17,8 @@ export interface ClientEvidence {
   readonly usageFor: readonly string[];
   readonly turns?: number;
   readonly costUsd?: number;
+  /** Why no answering model could be read, when the harness adapter said so. */
+  readonly modelUnreadReason?: string;
 }
 
 export type ModelCheck =
@@ -132,30 +135,13 @@ const readCodexEvidence = (all: readonly Record<string, unknown>[]): ClientEvide
   };
 };
 
-const readAntigravityEvidence = (all: readonly Record<string, unknown>[]): ClientEvidence => {
-  const answeredBy: string[] = [];
-  const usageFor: string[] = [];
-  let clientVersion: string | undefined;
-  for (const event of all) {
-    if (event.type === "init") {
-      clientVersion ??= asNonEmptyString(event.cli_version) ?? asNonEmptyString(event.version);
-    }
-    const direct = asNonEmptyString(event.model);
-    if (direct !== undefined) answeredBy.push(direct);
-    if (event.type === "assistant" || (event.type === "message" && event.role === "assistant")) {
-      const msgModel = isRecord(event.message) ? asNonEmptyString(event.message.model) : undefined;
-      if (msgModel !== undefined) answeredBy.push(msgModel);
-    }
-    if (event.type === "result" && isRecord(event.stats) && isRecord(event.stats.models)) {
-      for (const modelId of Object.keys(event.stats.models)) {
-        if (modelId.trim() !== "") usageFor.push(modelId);
-      }
-    }
-  }
+const readAntigravityEvidence = (lines: readonly string[]): ClientEvidence => {
+  const { answeredBy, modelUnreadReason, result } = readAntigravityRun(lines);
   return {
-    ...(clientVersion !== undefined ? { clientVersion } : {}),
-    answeredBy: unique(answeredBy),
-    usageFor: unique(usageFor),
+    answeredBy,
+    usageFor: [],
+    ...(typeof result?.num_turns === "number" ? { turns: result.num_turns } : {}),
+    ...(modelUnreadReason !== undefined ? { modelUnreadReason } : {}),
   };
 };
 
@@ -190,7 +176,7 @@ export const readClientEvidence = (harness: HarnessId, lines: readonly string[])
     case "codex":
       return readCodexEvidence(all);
     case "antigravity":
-      return readAntigravityEvidence(all);
+      return readAntigravityEvidence(lines);
     case "opencode":
       return readOpenCodeEvidence(all);
   }
@@ -201,13 +187,13 @@ export const checkAnsweringModel = (
   lines: readonly string[],
   requestedModelId: string,
 ): ModelCheck => {
-  const { answeredBy, usageFor } = readClientEvidence(harness, lines);
+  const { answeredBy, usageFor, modelUnreadReason } = readClientEvidence(harness, lines);
   const named = answeredBy.length > 0 ? answeredBy : usageFor;
   if (named.length === 0) {
     return {
       ok: false,
       failure: "malformed-result",
-      detail: `the harness answered but did not report which model answered, so "${requestedModelId}" is not confirmed`,
+      detail: `the harness answered but did not report which model answered, so "${requestedModelId}" is not confirmed${modelUnreadReason === undefined ? "" : ` (${modelUnreadReason})`}`,
     };
   }
   const matched =

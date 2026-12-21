@@ -134,6 +134,7 @@ describe("buildInitScaffold", () => {
     expect(instructions.some((i) => i.keyword === "COPY" && i.args.includes("--from=harness-binaries /usr/local/ /usr/local/"))).toBe(true);
     expect(instructions.some((i) => i.keyword === "USER" && !i.args.includes("root") && i.args !== "0")).toBe(true);
     expect(instructions.some((i) => i.keyword === "ENTRYPOINT" && i.args.includes("sleep"))).toBe(true);
+    expect(dockerfile?.content).toContain("chmod -R a+rwX /home/agent\n");
   });
 
   it("refuses forbidden .factory/ config paths, invalid release SHAs, path traversal, and non-distinct single-preset pairs", () => {
