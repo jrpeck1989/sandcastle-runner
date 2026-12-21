@@ -73,6 +73,8 @@ export interface PreflightOptions {
   readonly config: ResolvedRunnerConfig;
   readonly hostEnv: Readonly<Record<string, string | undefined>>;
   readonly probe: ProbeFn;
+  /** Optional subset of roles to preflight (used by provider-separated Engineer stages). Defaults to all active roles. */
+  readonly roles?: readonly Role[];
   readonly probeLimits?: ExecutionLimits;
   readonly promptTemplate?: string;
   readonly requireVerifiedModels?: boolean;
@@ -85,10 +87,12 @@ export interface PreflightOptions {
   readonly commitSha?: string;
 }
 
-const activeAssignments = (config: ResolvedRunnerConfig): ResolvedRoleAssignment[] => {
+const activeAssignments = (config: ResolvedRunnerConfig, roles?: readonly Role[]): ResolvedRoleAssignment[] => {
   const list: ResolvedRoleAssignment[] = [config.roles.implement, config.roles.review, config.roles.fix];
   if (config.roles["pr-writer"] !== undefined) list.push(config.roles["pr-writer"]);
-  return list;
+  if (roles === undefined) return list;
+  const wanted = new Set<Role>(roles);
+  return list.filter((assignment) => wanted.has(assignment.role));
 };
 
 type FailureMap = Partial<Record<Role, { readonly failure: ProbeFailure; readonly detail: string }>>;
@@ -135,13 +139,14 @@ const stopAt = (
 
 export const runPreflight = async (options: PreflightOptions): Promise<PreflightReport> => {
   const { config, mode } = options;
-  const assignments = activeAssignments(config);
+  const assignments = activeAssignments(config, options.roles);
   const probeLimits = options.probeLimits ?? DEFAULT_PROBE_LIMITS;
   const promptTemplate = options.promptTemplate ?? DEFAULT_PROBE_PROMPT_TEMPLATE;
   const requireVerifiedModels = options.requireVerifiedModels ?? config.verifiedCapabilities.requireVerifiedModels;
 
-  // Stage 1: ensure pr-writer role is resolved whenever prCopyMode is "llm".
-  if (config.prCopyMode === "llm" && config.roles["pr-writer"] === undefined) {
+  // Stage 1: ensure pr-writer role is resolved whenever prCopyMode is "llm" and pr-writer is in scope.
+  const needsPrWriter = options.roles === undefined || options.roles.includes("pr-writer");
+  if (needsPrWriter && config.prCopyMode === "llm" && config.roles["pr-writer"] === undefined) {
     return {
       ready: false,
       mode,

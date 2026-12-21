@@ -266,7 +266,7 @@ const buildProjectDockerfile = (baseImage: string): string => {
     '  useradd -o -u "${AGENT_UID}" -g "${AGENT_GID}" -m -d /home/agent agent 2>/dev/null || true; \\',
     "  mkdir -p /home/agent/workspace; \\",
     '  chown -R "${AGENT_UID}:${AGENT_GID}" /home/agent; \\',
-    "  chmod 0775 /home/agent /home/agent/workspace",
+    "  chmod -R a+rwX /home/agent",
     "",
     "USER ${AGENT_UID}:${AGENT_GID}",
     "WORKDIR /home/agent",

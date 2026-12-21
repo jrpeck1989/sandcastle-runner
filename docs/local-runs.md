@@ -1,9 +1,33 @@
 # Local runs, alerts, and the run ledger
 
+## Install the CLI
+
+The runner is not published to npm. Install it from GitHub, pinned to a commit. npm builds the CLI on install. The first time, npm 11 warns that the package has an install script (`prepare: npm run build`). You can approve it with `npm install-scripts approve sandcastle-runner`.
+
+> **Do not run `npm install sandcastle-runner` or `npx sandcastle-runner`.** The name `sandcastle-runner` on the npm registry belongs to an unrelated package.
+
+Pick one:
+
+```sh
+# One-off, no install. Works in any repository, Node or not.
+npx -y github:jrpeck1989/sandcastle-runner#<commit-sha> doctor --profile local
+
+# As a dev dependency of a Node project.
+npm install --save-dev github:jrpeck1989/sandcastle-runner#<commit-sha>
+npx sandcastle-runner doctor --profile local
+
+# Globally. `npm install -g github:...` fails to build (npm runs the build with
+# the global flag still set), so pack it first and install the tarball.
+npm pack github:jrpeck1989/sandcastle-runner#<commit-sha>
+npm install -g ./sandcastle-runner-*.tgz
+```
+
+You need Node 24.11 or later. Use the same commit SHA your caller workflow pins (the one you passed to `init --runner-ref`), so local and CI runs use the same code.
+
 ## Run one ticket on your own machine
 
 ```sh
-export SANDCASTLE_CLAUDE_API_KEY=...   # the credential of each harness your roles use
+export SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN=...  # or SANDCASTLE_CLAUDE_API_KEY; the credential of each harness your roles use
 export GITHUB_TOKEN=...                # optional for non-GitHub trackers; opens the pull request
 sandcastle-runner run --profile local --ticket 42 --runtime docker
 ```

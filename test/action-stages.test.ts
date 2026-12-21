@@ -16,6 +16,7 @@ import {
   validatePlanClaimContext,
   validatePublishContext,
   validateReportContext,
+  validateSettleContext,
   type DeliveryPlanRecord,
 } from "../src/core/action-stages.ts";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
@@ -37,6 +38,7 @@ describe("action-stages pure core", () => {
       "engineer",
       "publish",
       "report",
+      "settle",
       "preflight",
       "simulate",
       "stack",
@@ -312,6 +314,22 @@ describe("action-stages pure core", () => {
     });
   });
 
+  describe("validateSettleContext", () => {
+    it("accepts the delivery App token and Linear key, and refuses provider and review-app credentials", () => {
+      expect(validateSettleContext({ env: { GITHUB_TOKEN: "dummy-settle", LINEAR_API_KEY: "dummy-linear" } })).toEqual([]);
+      const problems = validateSettleContext({
+        env: {
+          SANDCASTLE_CODEX_API_KEY: "",
+          SANDCASTLE_REVIEW_APP_PRIVATE_KEY: "dummy-review-key",
+          GITHUB_REPORT_TOKEN: "dummy-report",
+        },
+      });
+      expect(problems.some((p) => p.includes("SANDCASTLE_CODEX_API_KEY"))).toBe(true);
+      expect(problems.some((p) => p.includes("SANDCASTLE_REVIEW_APP_PRIVATE_KEY"))).toBe(true);
+      expect(problems.some((p) => p.includes("GITHUB_REPORT_TOKEN"))).toBe(true);
+    });
+  });
+
   describe("parseDeliveryPlan and GitHub output formatting", () => {
     it("round-trips a valid delivery plan and rejects malformed plans", () => {
       const plan: DeliveryPlanRecord = {
@@ -346,6 +364,11 @@ describe("action-stages pure core", () => {
 
       const bad = parseDeliveryPlan({ ...plan, baseSha: "not-a-sha" });
       expect(bad.ok).toBe(false);
+
+      const rejecting = { ...plan, mode: "simulated", simulatedReview: "reject" } as const;
+      expect(parseDeliveryPlan(rejecting)).toEqual({ ok: true, plan: rejecting });
+      expect(parseDeliveryPlan({ ...rejecting, mode: "live" }).ok).toBe(false);
+      expect(parseDeliveryPlan({ ...rejecting, simulatedReview: "maybe" }).ok).toBe(false);
     });
 
     it("escapes error annotations and formats safe multiline GitHub outputs", () => {
@@ -487,6 +510,36 @@ describe("action-stages pure core", () => {
       });
       expect(detPreflight.exitCode).toBe(0);
       expect(detPreflight.report?.roles.map((r) => r.role)).toEqual(["implement", "review", "fix"]);
+    });
+
+    it("drops the runner-injected ACTIONS_RUNTIME_TOKEN before the live preflight guard, so `uses: ./` runs are not refused", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "sandcastle-preflight-runtime-token-"));
+      tempDirs.push(dir);
+      writeFileSync(join(dir, "AGENTS.md"), "# Test repo\n");
+      // GitHub injects ACTIONS_RUNTIME_TOKEN into every JavaScript action step.
+      // A wrong confirmation stops the run at the guard, before any container starts.
+      const env: Record<string, string | undefined> = {
+        INPUT_STAGE: "preflight",
+        INPUT_MODE: "live",
+        INPUT_PROVIDER: "antigravity",
+        INPUT_CHECK: "live",
+        INPUT_CONFIRM: "not the confirmation",
+        INPUT_DEFAULT_BRANCH: "main",
+        GITHUB_ACTIONS: "true",
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_REF_PROTECTED: "true",
+        SANDCASTLE_PROVIDER_MODE: "live",
+        SANDCASTLE_ANTIGRAVITY_API_KEY: "test-antigravity-key",
+        ACTIONS_RUNTIME_TOKEN: "runner-injected-token",
+      };
+
+      const result = await runActionStage({ cwd: dir, env });
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toContain("Confirmation mismatch");
+      expect(result.stdout).not.toContain("ACTIONS_RUNTIME_TOKEN");
+      expect("ACTIONS_RUNTIME_TOKEN" in env).toBe(false);
     });
   });
 });

@@ -16,6 +16,8 @@
    - **`go`** ([docker/go/Dockerfile](../docker/go/Dockerfile)) — `golang:1.27-bookworm`
 
 > **Runtime compatibility note:** The bundled binaries target glibc-based Linux distributions (Debian, Ubuntu, and official Debian-based language images).
+>
+> **Antigravity needs Node.js 24 in the image.** `agy` does not print which model answered, so the runner reads it from `agy`'s conversation store with a short Node script after each run. Without Node (the `go` and `python` images do not include it), live preflight fails with a message saying so. When you move the `agy` pin, run a live Antigravity preflight, because the store's format is undocumented.
 
 ## Adopting in a Polyglot Project (`COPY --from`)
 
@@ -53,7 +55,7 @@ RUN set -eu; \
   useradd -o -u "${AGENT_UID}" -g "${AGENT_GID}" -m -d /home/agent -s /bin/bash agent; \
   mkdir -p /home/agent/workspace; \
   chown -R "${AGENT_UID}:${AGENT_GID}" /home/agent; \
-  chmod 0775 /home/agent /home/agent/workspace
+  chmod -R a+rwX /home/agent
 
 USER ${AGENT_UID}:${AGENT_GID}
 WORKDIR /home/agent
@@ -83,7 +85,8 @@ Replace `node24` with `python` or `go` for Python or Go repositories.
 All convenience images run as non-root `USER ${AGENT_UID}:${AGENT_GID}` (default `1000:1000`) with `WORKDIR /home/agent` and pre-created `/home/agent/workspace`:
 
 - **Rootless Podman hosts:** `@ai-hero/sandcastle`'s Podman provider defaults to `--userns=keep-id:uid=1000,gid=1000 --user 1000:1000`. The default `1000:1000` UID/GID matches out of the box with no rebuild required.
-- **GitHub-hosted Ubuntu runners (or custom host UIDs):** Pass the host user's UID and GID at build time when building locally or in CI:
+- **GitHub-hosted Ubuntu runners:** No rebuild is needed. The runner starts the container as the user who owns the checkout (`1001` on GitHub), and every user can write to `/home/agent`. If you build your own image, keep the `chmod -R a+rwX /home/agent` line.
+- **Matching a custom host UID:** To make the image's own user match yours, pass your UID and GID at build time:
 
   ```sh
   docker build \

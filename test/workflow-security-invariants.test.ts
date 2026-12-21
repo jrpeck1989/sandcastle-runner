@@ -8,7 +8,7 @@
  * 3. Reusable delivery workflow (`delivery.yml`):
  *    - `workflow_call` trigger ONLY (no `pull_request`, `pull_request_target`, `push`, `schedule`).
  *    - Top-level `permissions: {}`.
- *    - 4-job security boundary (`Plan & Claim`, `Engineer`, `Publish`, `Report`) with strict
+ *    - 5-job security boundary (`Plan & Claim`, `Engineer`, `Publish`, `Report`, `Settle Ticket`) with strict
  *      least-privilege App token scopes per job.
  *    - Zero GitHub tokens/App keys/Linear keys in EVERY Engineer job (`permissions: {}`).
  *    - Single-provider fast path AND provider-separated Engineer jobs (`implement`, `review`,
@@ -17,8 +17,11 @@
  *      or scripts from the consumer workspace).
  *    - Exact input/secret contract parity with `buildInitScaffold()` caller workflows.
  * 4. Standalone live-preflight workflow (`live-preflight.yml`):
- *    - `workflow_dispatch` trigger ONLY.
- *    - Protected default branch + typed confirmation enforced before requesting any environment.
+ *    - `workflow_dispatch` and a weekly `schedule` are the ONLY triggers (never push, PR,
+ *      pull_request_target, or workflow_call).
+ *    - Protected default branch enforced before requesting any environment; typed confirmation
+ *      required for every event except `schedule`.
+ *    - Scheduled providers come from one repository variable, limited to the four known names.
  *    - Single dedicated environment per provider, holding ONLY that provider's credential.
  *    - Zero GitHub write credentials (`permissions: { contents: read }` max).
  * 5. Simulation CI workflow (`simulation-ci.yml`):
@@ -155,7 +158,7 @@ describe("repository-wide workflow security invariants", () => {
   });
 });
 
-describe("reusable 4-job delivery workflow (.github/workflows/delivery.yml)", () => {
+describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", () => {
   const { raw, parsed } = readWorkflow("delivery.yml");
 
   it("triggers exclusively on workflow_call and denies all default permissions", () => {
@@ -297,6 +300,76 @@ describe("reusable 4-job delivery workflow (.github/workflows/delivery.yml)", ()
     expect(tokenWith["permission-issues"]).toBeUndefined();
   });
 
+  it("scopes Job 5 (settle) exclusively to issues:write using the delivery App, with no checkout or review-app secrets", () => {
+    const job = parsed.jobs.settle;
+    expect(job).toBeDefined();
+    if (job === undefined) return;
+    expect(job.name).toBe("Settle Ticket");
+    expect(job.permissions).toEqual({});
+    expect(collectSecretsReferenced(job)).toEqual(["LINEAR_API_KEY", "SANDCASTLE_APP_CLIENT_ID", "SANDCASTLE_APP_PRIVATE_KEY"]);
+
+    const tokenSteps = appTokenStepsOf(job);
+    expect(tokenSteps).toHaveLength(1);
+    expect(tokenSteps[0]?.if).toBe("inputs.mode == 'live'");
+    const scopes = Object.entries(tokenSteps[0]?.with ?? {}).filter(([name]) => name.startsWith("permission-"));
+    expect(scopes).toEqual([["permission-issues", "write"]]);
+
+    // Trusted bundle only: no checkout, and no artifact an Engineer job could have written.
+    const steps = job.steps ?? [];
+    expect(steps.filter((step) => step.uses?.startsWith("actions/checkout@"))).toEqual([]);
+    expect(steps.filter((step) => step.uses?.startsWith("actions/download-artifact@")).map((step) => step.with?.name)).toEqual([
+      "sandcastle-runner-bundle",
+    ]);
+    const simulated = steps.find((step) => step.if === "inputs.mode == 'simulated'");
+    expect(simulated?.env?.INPUT_STAGE).toBe("settle");
+    expect(Object.keys(simulated?.env ?? {}).filter((name) => /TOKEN|KEY|SECRET/.test(name))).toEqual([]);
+  });
+
+  it("settles every claimed ticket from trusted job results, whatever happened upstream", () => {
+    const job = parsed.jobs.settle;
+    expect(job?.if).toBe("always() && needs.plan-claim.outputs.should_run == 'true'");
+    // Every other job is a direct dependency, so `toJSON(needs)` names whichever one stopped.
+    expect([job?.needs ?? []].flat().sort()).toEqual(Object.keys(parsed.jobs).filter((id) => id !== "settle").sort());
+
+    expect(parsed.jobs["plan-claim"]?.outputs?.tracker_config).toBe("${{ steps.plan.outputs.tracker_config }}");
+    const actionSteps = (job?.steps ?? []).filter((step) => (step.run ?? "").includes("action/index.js"));
+    expect(actionSteps).toHaveLength(2);
+    for (const step of actionSteps) {
+      expect(step.env?.INPUT_TICKET).toBe("${{ needs.plan-claim.outputs.ticket_id }}");
+      expect(step.env?.["INPUT_TRACKER-CONFIG"]).toBe("${{ needs.plan-claim.outputs.tracker_config }}");
+      expect(step.env?.["INPUT_JOB-RESULTS"]).toBe("${{ toJSON(needs) }}");
+    }
+  });
+
+  it("never interpolates an expression into a shell script", () => {
+    for (const [jobId, job] of Object.entries(parsed.jobs)) {
+      for (const step of job.steps ?? []) expect(step.run ?? "", `${jobId} must pass values through env`).not.toContain("${{");
+    }
+  });
+
+  it("uses always() on every job that has a conditional job anywhere upstream", () => {
+    // Without a status function GitHub adds an implicit success(), which skips a job when ANY
+    // ancestor was skipped. Unused provider jobs are always skipped, so Report never ran.
+    const { jobs } = parsed;
+    const ancestorsOf = (jobId: string, seen = new Set<string>()): ReadonlySet<string> => {
+      for (const parent of [jobs[jobId]?.needs ?? []].flat()) {
+        if (seen.has(parent)) continue;
+        seen.add(parent);
+        ancestorsOf(parent, seen);
+      }
+      return seen;
+    };
+    const affected = Object.keys(jobs).filter((jobId) =>
+      [...ancestorsOf(jobId)].some((ancestor) => jobs[ancestor]?.if !== undefined),
+    );
+    expect(affected).toEqual(expect.arrayContaining(["publish", "report", "settle"]));
+    for (const jobId of affected) {
+      expect(jobs[jobId]?.if, `${jobId} would be skipped with its skipped ancestors`).toMatch(/^always\(\) &&/);
+    }
+    // always() also runs after failures, so Report must require a successful Publish itself.
+    expect(jobs.report?.if).toContain("needs.publish.result == 'success'");
+  });
+
   it("matches every input and secret emitted by buildInitScaffold() caller workflows", () => {
     const callConfig = parsed.on.workflow_call as {
       readonly inputs: Record<string, unknown>;
@@ -331,6 +404,16 @@ describe("reusable 4-job delivery workflow (.github/workflows/delivery.yml)", ()
       expect(declaredSecrets.has(secretKey), `delivery.yml missing scaffold secret "${secretKey}"`).toBe(true);
     }
     expect(raw).not.toContain("secrets: inherit");
+  });
+
+  it("hands simulated-review to Plan & Claim in both modes, so a live run can refuse it before claiming (#22)", () => {
+    const inputs = (parsed.on.workflow_call as { readonly inputs: Record<string, { readonly default?: unknown }> }).inputs;
+    expect(inputs["simulated-review"]?.default).toBe("approve");
+    const planSteps = (parsed.jobs["plan-claim"]?.steps ?? []).filter((step) => step.env?.INPUT_STAGE === "plan-claim");
+    expect(planSteps.map((step) => step.env?.INPUT_MODE)).toEqual(["simulated", "live"]);
+    for (const step of planSteps) {
+      expect(step.env?.["INPUT_SIMULATED-REVIEW"]).toBe("${{ inputs.simulated-review }}");
+    }
   });
 
   it("checks out _runner using job.workflow_repository and job.workflow_sha (never caller github.workflow_*) (SPEC-2)", () => {
@@ -379,8 +462,9 @@ describe("reusable 4-job delivery workflow (.github/workflows/delivery.yml)", ()
     expect(publishJob?.if).toContain("engineer-pr-writer-claude");
 
     // Downstream jobs read the consumer config snapshot from plan-claim's artifact, found through INPUT_ARTIFACT-DIR.
+    // Settle must also work when that artifact was never uploaded, so it reads plan-claim's job outputs (tested above).
     for (const jobId of Object.keys(parsed.jobs)) {
-      if (jobId === "plan-claim") continue;
+      if (jobId === "plan-claim" || jobId === "settle") continue;
       const job = parsed.jobs[jobId];
       const actionSteps = (job?.steps ?? []).filter((s) => (s.run ?? "").includes("action/index.js"));
       expect(actionSteps.length, `${jobId} should have action steps`).toBeGreaterThan(0);
@@ -392,13 +476,22 @@ describe("reusable 4-job delivery workflow (.github/workflows/delivery.yml)", ()
   });
 });
 
-describe("standalone manual-only live-preflight workflow (.github/workflows/live-preflight.yml)", () => {
+describe("standalone live-preflight workflow (.github/workflows/live-preflight.yml)", () => {
   const { raw, parsed } = readWorkflow("live-preflight.yml");
+  const guardRun = (): string =>
+    (parsed.jobs["verify-guard"]?.steps ?? []).map((step) => step.run ?? "").join("\n");
 
-  it("triggers exclusively on manual workflow_dispatch with typed confirmation and protected default branch check", () => {
-    expect(Object.keys(parsed.on)).toEqual(["workflow_dispatch"]);
+  it("triggers only on workflow_dispatch and a weekly schedule, never on push, PR, or workflow_call", () => {
+    expect(Object.keys(parsed.on).sort()).toEqual(["schedule", "workflow_dispatch"]);
+    for (const forbidden of ["push", "pull_request", "pull_request_target", "workflow_call", "workflow_run"]) {
+      expect(parsed.on, `live-preflight.yml must never trigger on ${forbidden}`).not.toHaveProperty(forbidden);
+    }
+    expect(parsed.on.schedule).toEqual([{ cron: "0 6 * * 1" }]);
     expect(parsed.permissions).toEqual({});
+    expect(raw).toMatch(/concurrency:\n\s+group: sandcastle-live-preflight\n\s+cancel-in-progress: false/);
+  });
 
+  it("keeps the manual dispatch inputs required, with confirmation demanded whenever the event is not schedule", () => {
     const dispatch = parsed.on.workflow_dispatch as { readonly inputs: Record<string, { readonly required?: boolean }> };
     expect(dispatch.inputs.confirm?.required).toBe(true);
     expect(dispatch.inputs.provider?.required).toBe(true);
@@ -411,7 +504,26 @@ describe("standalone manual-only live-preflight workflow (.github/workflows/live
     expect(collectSecretsReferenced(guard)).toEqual([]);
     expect(raw).toContain("github.ref_protected");
     expect(raw).toContain("github.event.repository.default_branch");
-    expect(raw).toContain("run live preflight");
+
+    const run = guardRun();
+    // Only the two allowed events get past the guard.
+    expect(run).toMatch(/workflow_dispatch\|schedule\)/);
+    // The typed confirmation is checked on every path except the scheduled one.
+    expect(run).toMatch(/if \[ "\$EVENT_NAME" != "schedule" \]; then[\s\S]*"\$CONFIRM" != "run live preflight"/);
+    expect(run).toContain('RUNNER_DEBUG:-}" = "1"');
+  });
+
+  it("reads scheduled providers only from the repository variable and refuses unknown names", () => {
+    const guard = parsed.jobs["verify-guard"];
+    expect(guard?.steps?.[0]?.env?.SCHEDULED_PROVIDERS).toBe("${{ vars.SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS }}");
+    const run = guardRun();
+    expect(run).toContain("::notice");
+    expect(run).toMatch(/Unknown provider/);
+    // Scheduled runs pin the check mode to a real live probe.
+    expect(run).toMatch(/CHECK=live/);
+    for (const harness of HARNESS_IDS) {
+      expect(guard?.outputs?.[harness], `verify-guard must expose a run flag for ${harness}`).toBeDefined();
+    }
   });
 
   it("isolates each provider into its own single-provider environment with zero GitHub write credentials", () => {
@@ -422,11 +534,15 @@ describe("standalone manual-only live-preflight workflow (.github/workflows/live
       ["preflight-opencode", "sandcastle-opencode", "opencode"],
     ];
 
+    const providerJobIds = Object.keys(parsed.jobs).filter((id) => id !== "verify-guard");
+    expect(providerJobIds.sort()).toEqual(expected.map(([jobId]) => jobId).sort());
+
     for (const [jobId, envName, harness] of expected) {
       const job = parsed.jobs[jobId];
       expect(job).toBeDefined();
       if (job === undefined) continue;
       expect(job.needs).toEqual(["verify-guard"]);
+      expect(job.if).toBe(`needs.verify-guard.outputs.${harness} == 'true'`);
       expect(job.environment).toBe(envName);
       expect(job.permissions).toEqual({ contents: "read" });
       expect(appTokenStepsOf(job)).toEqual([]);

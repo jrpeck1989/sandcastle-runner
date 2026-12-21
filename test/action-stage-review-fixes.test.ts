@@ -27,7 +27,7 @@ const jsonResponse = (status: number, body: unknown): Response =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
 describe("live engineer stage (SPEC-1 / STD-3)", () => {
-  it("fails closed instead of reporting fake ready-for-publish outputs", async () => {
+  it("fails closed when invoked without a delivery plan instead of reporting fake ready-for-publish outputs", async () => {
     const dir = tempDir("sandcastle-live-engineer-");
     writeFileSync(join(dir, "sandcastle-runner.config.json"), JSON.stringify({ schemaVersion: 1, checks: { command: "true" } }));
     const outputFile = join(dir, "github-output.txt");
@@ -46,7 +46,7 @@ describe("live engineer stage (SPEC-1 / STD-3)", () => {
     });
     expect(result.exitCode).toBe(1);
     expect(result.stdout).toContain("::error::");
-    expect(result.stdout).toMatch(/not (yet )?implemented/i);
+    expect(result.stdout).toMatch(/delivery-plan\.json/i);
     expect(readFileSync(outputFile, "utf8")).not.toContain("ready-for-publish");
   });
 });
@@ -264,4 +264,89 @@ describe("simulated engineer PR copy (SPEC-6)", () => {
     expect(checkpoint.publicationState).toBeUndefined();
     expect(readFileSync(outputFile, "utf8")).toContain("approved");
   }, 60_000);
+});
+
+describe("simulated review rejection (#22)", () => {
+  const separated = {
+    roles: {
+      implement: { preset: "claude-opus" },
+      review: { preset: "antigravity-neon" },
+      fix: { preset: "claude-opus" },
+    },
+  };
+  const planWith = async (extraConfig: Record<string, unknown>, extraEnv: Record<string, string> = {}) => {
+    const workspace = tempDir("sandcastle-sim-reject-");
+    writeFileSync(
+      join(workspace, "sandcastle-runner.config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        checks: { command: "true" },
+        verifiedCapabilities: { requireVerifiedModels: false },
+        ...extraConfig,
+      }),
+    );
+    const artifactDir = join(workspace, "artifacts");
+    const planned = await runActionStage({
+      cwd: workspace,
+      env: {
+        INPUT_STAGE: "plan-claim",
+        INPUT_MODE: "simulated",
+        "INPUT_ARTIFACT-DIR": artifactDir,
+        "INPUT_SIMULATED-REVIEW": "reject",
+        ...extraEnv,
+      },
+    });
+    const summaryFile = join(workspace, "summary.md");
+    const engineer = async (roleScope: string) => {
+      const outputFile = join(workspace, `output-${roleScope}.txt`);
+      writeFileSync(outputFile, "");
+      writeFileSync(summaryFile, "");
+      const result = await runActionStage({
+        cwd: workspace,
+        env: {
+          INPUT_STAGE: "engineer",
+          INPUT_MODE: "simulated",
+          "INPUT_ROLE-SCOPE": roleScope,
+          "INPUT_ARTIFACT-DIR": artifactDir,
+          "INPUT_PLAN-PATH": join(artifactDir, "delivery-plan.json"),
+          GITHUB_OUTPUT: outputFile,
+          GITHUB_STEP_SUMMARY: summaryFile,
+        },
+      });
+      const output = (name: string) =>
+        new RegExp(`^${name}<<SANDCASTLE_EOF\\n(.*)\\n`, "m").exec(readFileSync(outputFile, "utf8"))?.[1];
+      return { exitCode: result.exitCode, stdout: result.stdout, summary: readFileSync(summaryFile, "utf8"), approved: output("approved"), needsFix: output("needs_fix"), outcome: output("outcome") };
+    };
+    return { planned, engineer };
+  };
+
+  it("ends the single-provider Engineer unapproved, without failing the job, once the fix cycles run out", async () => {
+    const { planned, engineer } = await planWith({});
+    expect(planned.exitCode).toBe(0);
+    const rejected = await engineer("all");
+    expect(rejected).toMatchObject({ exitCode: 0, outcome: "blocked", approved: "false", needsFix: "false" });
+    expect(rejected.stdout).toContain("::warning::The independent review did not approve this change");
+    expect(rejected.summary).toContain("### Remaining review findings");
+    expect(rejected.summary).toContain("Suggested fix:");
+  }, 60_000);
+
+  it("sends the first separate review to Fix, then ends the re-review unapproved without failing the job", async () => {
+    const { planned, engineer } = await planWith(separated);
+    expect(planned.exitCode).toBe(0);
+    expect(await engineer("implement")).toMatchObject({ exitCode: 0, outcome: "ready-for-review", approved: "false" });
+    expect(await engineer("review")).toMatchObject({ exitCode: 0, outcome: "needs-fix", approved: "false", needsFix: "true" });
+    expect(await engineer("fix")).toMatchObject({ exitCode: 0, outcome: "ready-for-review", approved: "false", needsFix: "false" });
+    const rereview = await engineer("review");
+    expect(rereview).toMatchObject({ exitCode: 0, outcome: "blocked", approved: "false", needsFix: "false" });
+    expect(rereview.stdout).toContain("1 / 1 fix cycle(s)");
+  }, 60_000);
+
+  it.each([
+    ["live mode", { INPUT_MODE: "live" }, /only works in simulated mode/],
+    ["an unknown value", { "INPUT_SIMULATED-REVIEW": "maybe" }, /Invalid simulated-review "maybe"/],
+  ])("refuses %s before claiming a ticket", async (_name, extraEnv, message) => {
+    const { planned } = await planWith({}, extraEnv);
+    expect(planned.exitCode).toBe(1);
+    expect(planned.stdout).toMatch(message);
+  });
 });

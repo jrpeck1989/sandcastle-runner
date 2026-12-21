@@ -1,8 +1,8 @@
 /**
  * Pure core planning, provider-separation topology, security-boundary guards,
  * and artifact contract schemas for the bundled GitHub Action stages and
- * 4-job reusable delivery workflow (`Plan & Claim`, `Engineer`, `Publish`,
- * `Report`).
+ * 5-job reusable delivery workflow (`Plan & Claim`, `Engineer`, `Publish`,
+ * `Report`, `Settle Ticket`).
  *
  * Pure core module: zero I/O and zero `@ai-hero/sandcastle` imports.
  */
@@ -15,7 +15,10 @@ import {
   isHarnessId,
   type HarnessId,
   type HarnessRegistry,
+  type Role,
 } from "./harness-registry.ts";
+import type { TicketState } from "./dependency-graph.ts";
+import type { ParentSpec, TicketComment } from "./issue-tracker.ts";
 import { isRecord } from "./primitives.ts";
 
 export const ACTION_STAGES = [
@@ -23,6 +26,7 @@ export const ACTION_STAGES = [
   "engineer",
   "publish",
   "report",
+  "settle",
   "preflight",
   "simulate",
   "stack",
@@ -31,6 +35,10 @@ export type ActionStageName = (typeof ACTION_STAGES)[number];
 
 export const ENGINEER_ROLE_SCOPES = ["all", "implement", "review", "fix", "pr-writer"] as const;
 export type EngineerRoleScope = (typeof ENGINEER_ROLE_SCOPES)[number];
+
+/** What the scripted reviewer does in a simulated delivery. */
+export const SIMULATED_REVIEWS = ["approve", "reject"] as const;
+export type SimulatedReview = (typeof SIMULATED_REVIEWS)[number];
 
 export const DELIVERY_PLAN_SCHEMA_VERSION = 1 as const;
 
@@ -69,7 +77,78 @@ export interface DeliveryPlanRecord {
   readonly providerTopology: ProviderTopology;
   readonly stackMode: StackMode;
   readonly autoDrain: boolean;
+  /** Simulated plans only. Absent means the scripted reviewer approves. */
+  readonly simulatedReview?: SimulatedReview;
 }
+
+export interface TicketContextTicket {
+  readonly id: string;
+  readonly displayId: string;
+  readonly title: string;
+  readonly body: string;
+  readonly url?: string | null;
+  readonly state: TicketState;
+  readonly labels: readonly string[];
+  readonly parentId: string | null;
+}
+
+/**
+ * Ticket snapshot handed from Plan & Claim to the zero-GitHub-credential
+ * Engineer job inside the `delivery-plan` artifact (`ticket-context.json`).
+ */
+export interface TicketContextRecord {
+  readonly schemaVersion: typeof DELIVERY_PLAN_SCHEMA_VERSION;
+  readonly ticket: TicketContextTicket;
+  readonly comments: readonly TicketComment[];
+  readonly parent: ParentSpec | null;
+  readonly defaultBranch: {
+    readonly name: string;
+    readonly sha: string;
+  };
+}
+
+export type TicketContextParseResult =
+  | { readonly ok: true; readonly context: TicketContextRecord }
+  | { readonly ok: false; readonly reason: string };
+
+/** Returns the active delivery roles executed for a given Engineer role scope. */
+export const rolesForEngineerScope = (
+  scope: EngineerRoleScope,
+  config: Pick<ResolvedRunnerConfig, "prCopyMode" | "roles">,
+): readonly Role[] => {
+  if (scope === "implement") return ["implement"];
+  if (scope === "review") return ["review"];
+  if (scope === "fix") return ["fix"];
+  if (scope === "pr-writer") {
+    return config.prCopyMode === "llm" && config.roles["pr-writer"] !== undefined ? ["pr-writer"] : [];
+  }
+  return [
+    "implement",
+    "review",
+    "fix",
+    ...(config.prCopyMode === "llm" && config.roles["pr-writer"] !== undefined ? (["pr-writer"] as const) : []),
+  ];
+};
+
+/** Verifies every role executed by `scope` is configured to use `provider`. */
+export const checkProviderMatchesScope = (
+  provider: HarnessId,
+  scope: EngineerRoleScope,
+  config: Pick<ResolvedRunnerConfig, "prCopyMode" | "roles">,
+): string[] => {
+  const problems: string[] = [];
+  for (const role of rolesForEngineerScope(scope, config)) {
+    const assignment = config.roles[role];
+    if (assignment === undefined) {
+      problems.push(`Role "${role}" is required for scope "${scope}" but has no resolved model assignment.`);
+    } else if (assignment.harness !== provider) {
+      problems.push(
+        `Role "${role}" uses harness "${assignment.harness}", which does not match this Engineer job's provider "${provider}".`,
+      );
+    }
+  }
+  return problems;
+};
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
 
@@ -348,6 +427,32 @@ export const validateReportContext = (input: ReportGuardInput): string[] => {
   return problems;
 };
 
+export interface SettleGuardInput {
+  readonly env: HostEnv;
+  readonly registry?: HarnessRegistry;
+}
+
+/**
+ * Verifies Job 5 (`Settle Ticket`) isolation: it only updates the ticket, so it
+ * holds zero model provider credentials and zero checks-only review App
+ * credentials.
+ */
+export const validateSettleContext = (input: SettleGuardInput): string[] => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems: string[] = [];
+  for (const name of allProviderCredentialNames(registry)) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Settle Ticket job must hold zero model provider credentials.`);
+    }
+  }
+  for (const name of [...REVIEW_APP_KEYS, "GITHUB_REPORT_TOKEN"]) {
+    if (name in input.env) {
+      problems.push(`${name} is set. Settle Ticket job must never hold checks-only review App credentials.`);
+    }
+  }
+  return problems;
+};
+
 export type DeliveryPlanParseResult =
   | { readonly ok: true; readonly plan: DeliveryPlanRecord }
   | { readonly ok: false; readonly reason: string };
@@ -377,6 +482,11 @@ export const parseDeliveryPlan = (raw: unknown): DeliveryPlanParseResult => {
   }
   if (raw.policyDigest !== undefined && (typeof raw.policyDigest !== "string" || !SHA_64.test(raw.policyDigest))) {
     return { ok: false, reason: "delivery plan policyDigest must be a 64-hex SHA-256 digest" };
+  }
+
+  const simulatedReview = SIMULATED_REVIEWS.find((known) => known === raw.simulatedReview);
+  if (raw.simulatedReview !== undefined && (simulatedReview === undefined || raw.mode !== "simulated")) {
+    return { ok: false, reason: "delivery plan simulatedReview must be approve or reject, on a simulated plan only" };
   }
 
   if (!isRecord(raw.providerTopology)) {
@@ -440,13 +550,122 @@ export const parseDeliveryPlan = (raw: unknown): DeliveryPlanParseResult => {
     },
     stackMode: raw.stackMode as StackMode,
     autoDrain: raw.autoDrain,
+    ...(simulatedReview === undefined ? {} : { simulatedReview }),
   };
   return { ok: true, plan };
 };
 
+/** Strictly validates a deserialised `ticket-context.json` artifact record. */
+export const parseTicketContext = (raw: unknown): TicketContextParseResult => {
+  if (!isRecord(raw)) return { ok: false, reason: "ticket context must be a JSON object" };
+  if (raw.schemaVersion !== DELIVERY_PLAN_SCHEMA_VERSION) {
+    return { ok: false, reason: `unsupported ticket context schemaVersion "${String(raw.schemaVersion)}"` };
+  }
+  if (!isRecord(raw.ticket)) return { ok: false, reason: "ticket context ticket must be an object" };
+  const t = raw.ticket;
+  if (!isNonEmptyString(t.id)) return { ok: false, reason: "ticket context ticket.id must be non-empty" };
+  if (!isNonEmptyString(t.displayId)) return { ok: false, reason: "ticket context ticket.displayId must be non-empty" };
+  if (!isNonEmptyString(t.title)) return { ok: false, reason: "ticket context ticket.title must be non-empty" };
+  if (typeof t.body !== "string") return { ok: false, reason: "ticket context ticket.body must be a string" };
+  if (t.url !== undefined && t.url !== null && typeof t.url !== "string") {
+    return { ok: false, reason: "ticket context ticket.url must be a string or null when present" };
+  }
+  if (t.state !== "open" && t.state !== "closed") {
+    return { ok: false, reason: `invalid ticket context ticket.state "${String(t.state)}"` };
+  }
+  if (!Array.isArray(t.labels) || !t.labels.every((item) => typeof item === "string")) {
+    return { ok: false, reason: "ticket context ticket.labels must be an array of strings" };
+  }
+  if (t.parentId !== null && !isNonEmptyString(t.parentId)) {
+    return { ok: false, reason: "ticket context ticket.parentId must be null or a non-empty string" };
+  }
+
+  if (!Array.isArray(raw.comments)) return { ok: false, reason: "ticket context comments must be an array" };
+  const comments: TicketComment[] = [];
+  for (const item of raw.comments) {
+    if (
+      !isRecord(item) ||
+      (item.id !== undefined && !isNonEmptyString(item.id)) ||
+      !isNonEmptyString(item.author) ||
+      typeof item.authorIsBot !== "boolean" ||
+      !isNonEmptyString(item.association) ||
+      typeof item.body !== "string" ||
+      !isNonEmptyString(item.createdAt)
+    ) {
+      return {
+        ok: false,
+        reason: "each ticket context comment must have author, authorIsBot, association, body, and createdAt",
+      };
+    }
+    comments.push({
+      ...(item.id === undefined ? {} : { id: item.id }),
+      author: item.author,
+      authorIsBot: item.authorIsBot,
+      association: item.association,
+      body: item.body,
+      createdAt: item.createdAt,
+    });
+  }
+
+  let parent: ParentSpec | null = null;
+  if (raw.parent !== null) {
+    if (
+      !isRecord(raw.parent) ||
+      !isNonEmptyString(raw.parent.id) ||
+      !isNonEmptyString(raw.parent.displayId) ||
+      !isNonEmptyString(raw.parent.title) ||
+      typeof raw.parent.body !== "string"
+    ) {
+      return { ok: false, reason: "ticket context parent must be null or a valid parent specification" };
+    }
+    parent = {
+      id: raw.parent.id,
+      displayId: raw.parent.displayId,
+      title: raw.parent.title,
+      body: raw.parent.body,
+    };
+  }
+
+  if (!isRecord(raw.defaultBranch)) {
+    return { ok: false, reason: "ticket context defaultBranch must be an object" };
+  }
+  if (!isNonEmptyString(raw.defaultBranch.name)) {
+    return { ok: false, reason: "ticket context defaultBranch.name must be non-empty" };
+  }
+  if (typeof raw.defaultBranch.sha !== "string" || !SHA_40.test(raw.defaultBranch.sha)) {
+    return { ok: false, reason: "ticket context defaultBranch.sha must be a 40-hex commit SHA" };
+  }
+
+  return {
+    ok: true,
+    context: {
+      schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
+      ticket: {
+        id: t.id,
+        displayId: t.displayId,
+        title: t.title,
+        body: t.body,
+        ...(t.url === undefined ? {} : { url: t.url }),
+        state: t.state,
+        labels: t.labels,
+        parentId: t.parentId,
+      },
+      comments,
+      parent,
+      defaultBranch: {
+        name: raw.defaultBranch.name,
+        sha: raw.defaultBranch.sha,
+      },
+    },
+  };
+};
+
+/** Escapes a message for a single GitHub Actions annotation command line. */
+export const annotationCommand = (level: "notice" | "warning" | "error", message: string): string =>
+  `::${level}::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}\n`;
+
 /** Escapes a message for a single GitHub Actions `::error::` workflow command line. */
-export const errorCommand = (message: string): string =>
-  `::error::${message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A")}\n`;
+export const errorCommand = (message: string): string => annotationCommand("error", message);
 
 /** Formats key/value pairs for `$GITHUB_OUTPUT` using collision-safe heredoc delimiters. */
 export const formatGitHubOutputs = (

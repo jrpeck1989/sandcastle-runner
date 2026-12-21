@@ -58,14 +58,15 @@ export const simulatedOutput = (
       return { lines: [start, `agent said: ${answer}`], exitCode: 0 };
     }
     case "antigravity": {
-      const init = json({ type: "init", model: modelId });
-      const result = (status: string, extra: Record<string, unknown>) => json({ type: "result", status, ...extra });
-      if (behaviour === "ok") return { lines: [init, result("success", { response: answer })], exitCode: 0 };
-      if (behaviour === "model-unavailable") {
-        return { lines: [init, `AGY_ERROR ${json({ code: "MODEL_NOT_FOUND", message: unavailable })}`], exitCode: 3 };
-      }
-      if (behaviour === "auth-error") return { lines: [init, result("error", { error: { message: denied } })], exitCode: 3 };
-      if (behaviour === "provider-error") return { lines: [init, result("error", { error: { message: overloaded } })], exitCode: 0 };
+      const id = "simulated";
+      const init = json({ event: "init", conversation_id: id, init: { model: modelId } });
+      const result = (status: string, extra: Record<string, unknown>) =>
+        json({ event: "result", result: { conversation_id: id, status, response: "", ...extra } });
+      const failed = (error: string) => result("ERROR", { error, finished_reason: "error" });
+      if (behaviour === "ok") return { lines: [init, result("SUCCESS", { response: answer })], exitCode: 0 };
+      if (behaviour === "model-unavailable") return { lines: [failed(unavailable)], exitCode: 1 };
+      if (behaviour === "auth-error") return { lines: [init, failed(denied)], exitCode: 3 };
+      if (behaviour === "provider-error") return { lines: [init, failed(overloaded)], exitCode: 3 };
       return { lines: [init, "<html>502 Bad Gateway</html>"], exitCode: 0 };
     }
     case "opencode": {

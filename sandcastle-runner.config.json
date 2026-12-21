@@ -1,0 +1,8 @@
+{
+  "schemaVersion": 1,
+  "roles": {
+    "implement": { "preset": "claude-opus", "credentialMode": "subscription" },
+    "fix": { "preset": "claude-opus", "credentialMode": "subscription" },
+    "review": { "preset": "claude-fable", "credentialMode": "subscription" }
+  }
+}
