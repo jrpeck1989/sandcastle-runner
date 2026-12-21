@@ -161,5 +161,9 @@ describe("buildInitScaffold", () => {
     const badReviewApp = buildInitScaffold({ reviewApp: "not valid slug" });
     expect(badReviewApp.ok).toBe(false);
     if (!badReviewApp.ok) expect(badReviewApp.errors.some((e) => e.includes("Review App"))).toBe(true);
+
+    const uppercaseReviewApp = buildInitScaffold({ reviewApp: "My-Review-App" });
+    expect(uppercaseReviewApp.ok).toBe(false);
+    if (!uppercaseReviewApp.ok) expect(uppercaseReviewApp.errors.some((e) => e.includes("lowercase"))).toBe(true);
   });
 });

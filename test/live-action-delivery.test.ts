@@ -156,25 +156,17 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     if (ticket !== undefined) {
       const rest = issueMatch?.[2] ?? "";
       if (method === "GET" && rest === "") return json(200, issuePayload(ticket));
+      const dependencyRefs = (ids: ReadonlySet<number>) =>
+        [...ids].map((id) => ({
+          number: id,
+          state: "open",
+          repository_url: `https://api.github.com/repos/${REPO}`,
+        }));
       if (method === "GET" && rest === "/dependencies/blocked_by") {
-        return json(
-          200,
-          [...ticket.blockedBy].map((id) => ({
-            number: id,
-            state: "open",
-            repository_url: `https://api.github.com/repos/${REPO}`,
-          })),
-        );
+        return json(200, dependencyRefs(ticket.blockedBy));
       }
       if (method === "GET" && rest === "/dependencies/blocking") {
-        return json(
-          200,
-          [...ticket.blocking].map((id) => ({
-            number: id,
-            state: "open",
-            repository_url: `https://api.github.com/repos/${REPO}`,
-          })),
-        );
+        return json(200, dependencyRefs(ticket.blocking));
       }
       if (method === "GET" && rest === "/sub_issues") return json(200, []);
       if (method === "GET" && rest === "/parent") return json(404, { message: "Not Found" });
@@ -1233,20 +1225,20 @@ describe("live Plan & Claim on dependent tickets", () => {
     expect(github.labelsOf(8)).toEqual(["factory:run", "ready-for-agent"]);
   }, 60_000);
 
-  it("names the workflow review-app setting (not the CLI flag) when review-app is missing", async () => {
+  it("names the workflow review-app setting (not the CLI flag) when review-app is missing, with or without an explicit ticket", async () => {
     const { project, github } = await setupDependentParentPr();
-    const artifactDir = makeTempDir("sandcastle-stack-missing-app-");
 
-    const { result, outputs } = await planAndClaim(project, github, artifactDir, {
-      INPUT_TICKET: "8",
-    });
+    for (const extraEnv of [{ INPUT_TICKET: "8" }, {}] as const) {
+      const artifactDir = makeTempDir("sandcastle-stack-missing-app-");
+      const { result, outputs } = await planAndClaim(project, github, artifactDir, extraEnv);
 
-    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
-    expect(outputs.should_run).toBe("false");
-    const plan = JSON.parse(result.stdout) as { skipReason?: string };
-    expect(plan.skipReason).toContain("review-app");
-    expect(plan.skipReason).not.toContain("--review-app");
-    expect(plan.skipReason).not.toContain("SANDCASTLE_REVIEW_APP");
-    expect(github.labelsOf(8)).toEqual(["factory:run", "ready-for-agent"]);
+      expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+      expect(outputs.should_run).toBe("false");
+      const plan = JSON.parse(result.stdout) as { skipReason?: string };
+      expect(plan.skipReason).toContain("review-app");
+      expect(plan.skipReason).not.toContain("--review-app");
+      expect(plan.skipReason).not.toContain("SANDCASTLE_REVIEW_APP");
+      expect(github.labelsOf(8)).toEqual(["factory:run", "ready-for-agent"]);
+    }
   }, 60_000);
 });

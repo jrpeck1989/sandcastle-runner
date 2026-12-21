@@ -38,7 +38,7 @@ export const PLACEHOLDER_HARNESS_IMAGE =
 
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const APP_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
 export interface InitScaffoldOptions {
   readonly configPath?: string;
@@ -346,7 +346,7 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
   const reviewApp = rawReviewApp === undefined || rawReviewApp === "" ? undefined : rawReviewApp;
   if (reviewApp !== undefined && !APP_SLUG_PATTERN.test(reviewApp)) {
     errors.push(
-      `Review App slug "${reviewApp}" must contain only letters, digits, hyphens, underscores, or dots (from github.com/apps/<slug>).`,
+      `Review App slug "${reviewApp}" must be a lowercase slug containing only letters, digits, and hyphens (from github.com/apps/<slug>).`,
     );
   }
 
