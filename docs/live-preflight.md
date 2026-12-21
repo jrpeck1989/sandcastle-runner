@@ -34,10 +34,14 @@ Actions tab → **Live Model Preflight** → **Run workflow**, on the default br
 
 Codex runs on a **Codex access token**, stored as `SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN` in the `sandcastle-codex` environment. The runner passes it to the container as `CODEX_ACCESS_TOKEN`.
 
-- **Where it comes from.** Only ChatGPT Business and Enterprise workspaces can create one. Sign in at `chatgpt.com` in the workspace, then go to `https://chatgpt.com/admin/access-tokens` → **Create** → tick the **Codex** scope. A personal Plus or Pro login has no such token. The token saved by `codex login` lasts only 10 days and is a different kind of credential. See [OpenAI's access token docs](https://developers.openai.com/codex/enterprise/access-tokens).
-- **If you can't create one.** A workspace owner must turn on "Allow users to create personal access tokens" and "Allow members to use Codex access tokens" at `https://chatgpt.com/admin/permissions`. Create the token on `chatgpt.com`, not on `admin.openai.com`.
-- **It expires.** You choose the expiry when you create it, and this repo uses 90 days. When it expires, a Codex preflight fails with an access error. Create a new token and replace the secret: `gh secret set SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN --env sandcastle-codex`.
-- **CLI version.** The Codex scope needs Codex CLI 0.138.0-alpha.6 or later. The image pins a newer version.
+1. Select the intended ChatGPT Business or Enterprise workspace. In [Permissions & roles](https://chatgpt.com/admin/permissions), a workspace owner can check that you have local Codex access and permission to create tokens. Depending on the interface, the latter appears under **Access tokens** or **Codex Local**. See [OpenAI's access token guide](https://learn.chatgpt.com/docs/enterprise/access-tokens).
+2. Open [Access tokens](https://chatgpt.com/admin/access-tokens). If you land in the admin console, confirm the workspace name. Select **Create**, name the token `sandcastle-runner-preflight`, choose only **Codex** if scopes appear, and set a short expiry allowed by your workspace.
+3. Copy the token before closing the dialog. From the repository root, run `gh secret set SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN --env sandcastle-codex` and paste it at the hidden prompt. Record the expiry. To rotate it, replace the secret, run a manual preflight, then revoke the old token.
+
+If **Continue in ChatGPT** opens the same page again, check the failed `workspace-bound` response in your browser's Network panel. A `401` with `phone_verification_required` means OpenAI requires phone verification. [Codex sign-in can prompt for it](https://help.openai.com/en/articles/8983040-what-does-phone-verification-look-like). If prompted, complete verification with the same account and retry token creation.
+
+If no prompt appears or [the loop persists](https://community.openai.com/t/cannot-create-access-token-again/1413093?page=2), give [OpenAI Support](https://help.openai.com/en/articles/6614161-how-can-i-contact-support) the time, time zone and error code. Share a sanitized network trace only through the private support case. Keep tokens and traces out of GitHub issues.
+
 - **Do not also set `SANDCASTLE_CODEX_API_KEY`.** Having both credentials set is refused as ambiguous access.
 - **Manual only.** `codex` is deliberately left out of `SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS`, so the weekly run never uses the token.
 
