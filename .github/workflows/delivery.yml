@@ -60,6 +60,11 @@ on:
         type: boolean
         required: false
         default: false
+      review-app:
+        description: Optional GitHub App slug (URL name) of the independent review App, used by Plan & Claim to verify approvals on open pull requests
+        type: string
+        required: false
+        default: ""
       review-check-name:
         description: Optional independent review check name override
         type: string
@@ -202,6 +207,8 @@ jobs:
           INPUT_CONFIG-PATH: ${{ inputs.config-path }}
           INPUT_TICKET: ${{ inputs.issue }}
           INPUT_DEFAULT-BRANCH: ${{ inputs.default-branch }}
+          INPUT_REVIEW-APP: ${{ inputs.review-app }}
+          INPUT_CHECK-NAME: ${{ inputs.review-check-name }}
           INPUT_SIMULATED-REVIEW: ${{ inputs.simulated-review }}
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/delivery-plan
           GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}

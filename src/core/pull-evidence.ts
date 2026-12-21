@@ -94,7 +94,15 @@ export interface ApprovalConfig {
   readonly appSlug: string | null;
   /** When false, skips the independent GitHub App check (used by lightweight branch stacking). Defaults to true. */
   readonly required?: boolean;
+  /** Caller-specific hint naming where to configure the review App when `appSlug` is null. */
+  readonly missingAppHint?: string;
 }
+
+export const DEFAULT_MISSING_REVIEW_APP_HINT = "--review-app / SANDCASTLE_REVIEW_APP";
+
+/** Returns the caller-specific hint for configuring the review App, or the CLI default. */
+export const missingReviewAppHint = (config: Pick<ApprovalConfig, "missingAppHint">): string =>
+  config.missingAppHint ?? DEFAULT_MISSING_REVIEW_APP_HINT;
 
 export const DEFAULT_BRANCH_PREFIX = "factory/issue-";
 const VALID_TICKET_SUFFIX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -150,7 +158,7 @@ const approvalOf = (pr: PullRequestRecord, runs: readonly CheckRun[], config: Ap
   if (config.appSlug === null) {
     return {
       kind: "unknown",
-      detail: "independent approval cannot be verified because no review App is configured (--review-app / SANDCASTLE_REVIEW_APP)",
+      detail: `independent approval cannot be verified because no review App is configured (${missingReviewAppHint(config)})`,
     };
   }
   const named = runs.filter((run) => run.name === config.checkName && run.headSha === pr.headSha);

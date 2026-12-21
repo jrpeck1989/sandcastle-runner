@@ -57,6 +57,7 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
   let workflowPath: string | undefined;
   let runnerRepo: string | undefined;
   let runnerRef: string | undefined;
+  let reviewApp: string | undefined;
   let includeDockerfile = false;
   let dockerfilePath: string | undefined;
   let baseImage: string | undefined;
@@ -133,6 +134,9 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
     } else if (arg === "--runner-ref" || arg === "--runner-sha") {
       runnerRef = takeFlagValue(args, i, arg);
       i += 1;
+    } else if (arg === "--review-app") {
+      reviewApp = takeFlagValue(args, i, "--review-app");
+      i += 1;
     } else if (arg === "--dockerfile-path") {
       dockerfilePath = takeFlagValue(args, i, "--dockerfile-path");
       includeDockerfile = true;
@@ -161,6 +165,7 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
       ...(workflowPath !== undefined ? { workflowPath } : {}),
       ...(runnerRepo !== undefined ? { runnerRepo } : {}),
       ...(runnerRef !== undefined ? { runnerRef } : {}),
+      ...(reviewApp !== undefined ? { reviewApp } : {}),
       ...(includeDockerfile ? { includeDockerfile } : {}),
       ...(dockerfilePath !== undefined ? { dockerfilePath } : {}),
       ...(baseImage !== undefined ? { baseImage } : {}),

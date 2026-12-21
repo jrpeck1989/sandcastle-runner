@@ -103,6 +103,20 @@ describe("assessPullReadiness", () => {
 
     const noAppConfigured = assessPullReadiness(ready, { ...APPROVAL, appSlug: null });
     expect(noAppConfigured.kind).toBe("unknown");
+    if (noAppConfigured.kind === "unknown") {
+      expect(noAppConfigured.detail).toContain("--review-app / SANDCASTLE_REVIEW_APP");
+    }
+
+    const customHint = assessPullReadiness(ready, {
+      ...APPROVAL,
+      appSlug: null,
+      missingAppHint: "set the review-app input in your delivery workflow",
+    });
+    expect(customHint).toEqual({
+      kind: "unknown",
+      detail:
+        "independent approval cannot be verified because no review App is configured (set the review-app input in your delivery workflow)",
+    });
 
     const lightweight = assessPullReadiness(ready, { checkName: APPROVAL.checkName, appSlug: null, required: false });
     expect(lightweight).toEqual({ kind: "ready" });

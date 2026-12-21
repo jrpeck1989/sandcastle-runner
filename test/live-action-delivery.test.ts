@@ -83,9 +83,21 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     [
       { number: 7, title: "Add a greeting script", body: "Add `greeting.sh` that prints `hello` and a test in `tests/greeting.sh`." },
       { number: 8, title: "Add a farewell script", body: "Add `farewell.sh` that prints `bye`." },
-    ].map((ticket) => [ticket.number, { ...ticket, labels: new Set<string>(["ready-for-agent", "factory:run"]) }]),
+    ].map((ticket) => [
+      ticket.number,
+      {
+        ...ticket,
+        labels: new Set<string>(["ready-for-agent", "factory:run"]),
+        blockedBy: new Set<number>(),
+        blocking: new Set<number>(),
+      },
+    ]),
   );
   const labelsOf = (issue: number): string[] => [...(tickets.get(issue)?.labels ?? [])].sort();
+  const blockTicket = (child: number, blocker: number): void => {
+    tickets.get(child)?.blockedBy.add(blocker);
+    tickets.get(blocker)?.blocking.add(child);
+  };
   const json = (status: number, body: unknown) =>
     new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
@@ -110,7 +122,14 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     }
     if (method === "GET" && path === "/rules/branches/main") return json(200, []);
 
-    const issuePayload = (ticket: { number: number; title: string; body: string; labels: ReadonlySet<string> }) => ({
+    const issuePayload = (ticket: {
+      number: number;
+      title: string;
+      body: string;
+      labels: ReadonlySet<string>;
+      blockedBy: ReadonlySet<number>;
+      blocking: ReadonlySet<number>;
+    }) => ({
       number: ticket.number,
       title: ticket.title,
       body: ticket.body,
@@ -119,7 +138,12 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
       repository_url: `https://api.github.com/repos/${REPO}`,
       parent_issue_url: null,
       sub_issues_summary: { total: 0, completed: 0, percent_completed: 0 },
-      issue_dependencies_summary: { blocked_by: 0, total_blocked_by: 0, blocking: 0, total_blocking: 0 },
+      issue_dependencies_summary: {
+        blocked_by: ticket.blockedBy.size,
+        total_blocked_by: ticket.blockedBy.size,
+        blocking: ticket.blocking.size,
+        total_blocking: ticket.blocking.size,
+      },
       labels: [...ticket.labels].map((name) => ({ name })),
     });
 
@@ -132,9 +156,19 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     if (ticket !== undefined) {
       const rest = issueMatch?.[2] ?? "";
       if (method === "GET" && rest === "") return json(200, issuePayload(ticket));
-      if (method === "GET" && ["/dependencies/blocked_by", "/dependencies/blocking", "/sub_issues"].includes(rest)) {
-        return json(200, []);
+      const dependencyRefs = (ids: ReadonlySet<number>) =>
+        [...ids].map((id) => ({
+          number: id,
+          state: "open",
+          repository_url: `https://api.github.com/repos/${REPO}`,
+        }));
+      if (method === "GET" && rest === "/dependencies/blocked_by") {
+        return json(200, dependencyRefs(ticket.blockedBy));
       }
+      if (method === "GET" && rest === "/dependencies/blocking") {
+        return json(200, dependencyRefs(ticket.blocking));
+      }
+      if (method === "GET" && rest === "/sub_issues") return json(200, []);
       if (method === "GET" && rest === "/parent") return json(404, { message: "Not Found" });
       if (method === "GET" && rest === "/comments") {
         return json(200, [
@@ -168,6 +202,15 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     if (method === "GET" && path === "/pulls") return json(200, pulls);
     if (method === "GET" && path === "/pulls/41") {
       return pulls[0] === undefined ? json(404, { message: "Not Found" }) : json(200, pulls[0]);
+    }
+    if (method === "GET" && /^\/pulls\/\d+\/reviews$/.test(path)) return json(200, []);
+    const checkRunsMatch = /^\/commits\/([0-9a-f]{40})\/check-runs$/.exec(path);
+    if (method === "GET" && checkRunsMatch?.[1] !== undefined) {
+      const matching = checkRuns.filter((run) => run.head_sha === checkRunsMatch[1]);
+      return json(200, { total_count: matching.length, check_runs: matching });
+    }
+    if (method === "GET" && /^\/commits\/[0-9a-f]{40}\/status$/.test(path)) {
+      return json(200, { state: "pending", total_count: 0 });
     }
     if (method === "POST" && path === "/pulls") {
       const { title, body: text, head, base } = body as Record<"title" | "body" | "head" | "base", string>;
@@ -214,7 +257,7 @@ const createFakeGitHub = (project: TempProject, baseSha: string) => {
     return json(404, { message: `Unhandled ${method} ${path}` });
   }) as typeof fetch;
 
-  return { requests, pulls, checkRuns, comments, refuse, labelsOf, fetchFn };
+  return { requests, pulls, checkRuns, comments, refuse, tickets, blockTicket, labelsOf, fetchFn };
 };
 
 type FakeGitHub = ReturnType<typeof createFakeGitHub>;
@@ -234,13 +277,18 @@ const PLAN_ENV = {
 };
 
 /** Runs Plan & Claim and returns the job outputs the later jobs would see. */
-const planAndClaim = async (project: TempProject, github: FakeGitHub, artifactDir: string) => {
+const planAndClaim = async (
+  project: TempProject,
+  github: FakeGitHub,
+  artifactDir: string,
+  extraEnv: Record<string, string> = {},
+) => {
   const outFile = join(makeTempDir("sandcastle-plan-out-"), "out.txt");
   writeFileSync(outFile, "");
   const result = await runActionStage({
     cwd: project.repoDir,
     fetchFn: github.fetchFn,
-    env: { ...PLAN_ENV, "INPUT_ARTIFACT-DIR": artifactDir, GITHUB_OUTPUT: outFile },
+    env: { ...PLAN_ENV, "INPUT_ARTIFACT-DIR": artifactDir, GITHUB_OUTPUT: outFile, ...extraEnv },
   });
   return { result, outputs: parseGitHubOutputs(readFileSync(outFile, "utf8")) };
 };
@@ -1059,5 +1107,138 @@ describe("live Settle Ticket", () => {
     const { result } = await planAndClaim(project, github, makeTempDir("sandcastle-settle-unclaimed-"));
     expect(result.exitCode).toBe(1);
     expect(github.labelsOf(7)).toEqual(["factory:run", "ready-for-agent"]);
+  }, 60_000);
+});
+
+describe("live Plan & Claim on dependent tickets", () => {
+  const setupDependentParentPr = async (options: {
+    readonly approvalAppSlug?: string;
+    readonly approvalCheckName?: string;
+  } = {}) => {
+    const project = await createTempProject();
+    cleanups.push(project.cleanup);
+    const mainSha = await sh(["rev-parse", "HEAD"], project.repoDir);
+
+    // Create a real commit on parent branch `factory/issue-7` pushed to origin, while leaving repoDir on `main`.
+    await sh(["checkout", "--quiet", "-b", "factory/issue-7"], project.repoDir);
+    writeFileSync(join(project.repoDir, "parent.txt"), "from ticket 7\n");
+    await sh(["add", "parent.txt"], project.repoDir);
+    await sh(["commit", "--quiet", "-m", "Implement ticket 7"], project.repoDir);
+    const parentHeadSha = await sh(["rev-parse", "HEAD"], project.repoDir);
+    await sh(["push", "--quiet", "origin", "HEAD:refs/heads/factory/issue-7"], project.repoDir);
+    await sh(["checkout", "--quiet", "main"], project.repoDir);
+    await sh(["branch", "-D", "factory/issue-7"], project.repoDir);
+
+    const github = createFakeGitHub(project, mainSha);
+    github.tickets.get(7)?.labels.add("factory:awaiting-human");
+    github.blockTicket(8, 7);
+    github.pulls.push({
+      number: 41,
+      html_url: `https://github.com/${REPO}/pull/41`,
+      state: "open",
+      draft: false,
+      title: "Add a greeting script (#7)",
+      body: "Ref: #7",
+      created_at: "2026-12-18T00:00:00Z",
+      user: { login: "sandcastle-app[bot]" },
+      head: { ref: "factory/issue-7", sha: parentHeadSha, repo: { full_name: REPO } },
+      base: { ref: "main", sha: mainSha },
+    });
+    github.checkRuns.push(
+      {
+        id: 801,
+        name: "CI",
+        head_sha: parentHeadSha,
+        external_id: null,
+        status: "completed",
+        conclusion: "success",
+        app: { slug: "github-actions" },
+      },
+      {
+        id: 802,
+        name: options.approvalCheckName ?? "factory/independent-review",
+        head_sha: parentHeadSha,
+        external_id: `pr-41:${mainSha}`,
+        status: "completed",
+        conclusion: "success",
+        app: { slug: options.approvalAppSlug ?? "sandcastle-review-app" },
+      },
+    );
+    return { project, github, mainSha, parentHeadSha };
+  };
+
+  it("builds on an approved open parent pull request when review-app matches", async () => {
+    const { project, github, parentHeadSha } = await setupDependentParentPr();
+    const artifactDir = makeTempDir("sandcastle-stack-plan-");
+
+    const { result, outputs } = await planAndClaim(project, github, artifactDir, {
+      "INPUT_REVIEW-APP": "sandcastle-review-app",
+    });
+
+    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    expect(outputs).toMatchObject({
+      should_run: "true",
+      ticket_id: "8",
+      branch: "factory/issue-8",
+      base_branch: "factory/issue-7",
+      base_sha: parentHeadSha,
+    });
+    expect(github.labelsOf(8)).toContain("factory:implementing");
+
+    const bundleHeads = await sh(["bundle", "list-heads", join(artifactDir, "repo-base.bundle")], project.repoDir);
+    expect(bundleHeads).toContain(`${parentHeadSha} refs/heads/factory/issue-7`);
+  }, 60_000);
+
+  it("honors a custom review check name passed via check-name", async () => {
+    const { project, github, parentHeadSha } = await setupDependentParentPr({
+      approvalCheckName: "custom/independent-review",
+    });
+    const artifactDir = makeTempDir("sandcastle-stack-check-name-");
+
+    const { result, outputs } = await planAndClaim(project, github, artifactDir, {
+      "INPUT_REVIEW-APP": "sandcastle-review-app",
+      "INPUT_CHECK-NAME": "custom/independent-review",
+    });
+
+    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    expect(outputs).toMatchObject({
+      should_run: "true",
+      ticket_id: "8",
+      base_branch: "factory/issue-7",
+      base_sha: parentHeadSha,
+    });
+  }, 60_000);
+
+  it("refuses to build on a parent pull request approved by a different App", async () => {
+    const { project, github } = await setupDependentParentPr({ approvalAppSlug: "other-review-app" });
+    const artifactDir = makeTempDir("sandcastle-stack-wrong-app-");
+
+    const { result, outputs } = await planAndClaim(project, github, artifactDir, {
+      INPUT_TICKET: "8",
+      "INPUT_REVIEW-APP": "sandcastle-review-app",
+    });
+
+    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    expect(outputs.should_run).toBe("false");
+    const plan = JSON.parse(result.stdout) as { skipReason?: string };
+    expect(plan.skipReason).toContain('ignored "factory/independent-review" from another App');
+    expect(github.labelsOf(8)).toEqual(["factory:run", "ready-for-agent"]);
+  }, 60_000);
+
+  it("names the workflow review-app setting (not the CLI flag) when review-app is missing, with or without an explicit ticket", async () => {
+    const { project, github } = await setupDependentParentPr();
+
+    for (const extraEnv of [{ INPUT_TICKET: "8" }, {}] as const) {
+      const artifactDir = makeTempDir("sandcastle-stack-missing-app-");
+      const { result, outputs } = await planAndClaim(project, github, artifactDir, extraEnv);
+
+      expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+      expect(outputs.should_run).toBe("false");
+      const plan = JSON.parse(result.stdout) as { skipReason?: string };
+      expect(plan.skipReason).toContain("review-app");
+      expect(plan.skipReason).not.toContain("--review-app");
+      expect(plan.skipReason).not.toContain("SANDCASTLE_REVIEW_APP");
+      expect(github.labelsOf(8)).toEqual(["factory:run", "ready-for-agent"]);
+    }
   }, 60_000);
 });

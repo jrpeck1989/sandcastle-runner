@@ -297,6 +297,8 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   const configPath = actionInput(env, "config-path");
   const ticketInput = actionInput(env, "ticket");
   const defaultBranch = actionInput(env, "default-branch") ?? "main";
+  const reviewApp = actionInput(env, "review-app");
+  const checkName = actionInput(env, "check-name");
   const artifactDir = actionInput(env, "artifact-dir");
   const repoOverride = actionInput(env, "repo");
 
@@ -385,7 +387,13 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     }
   }
 
-  const policy = queuePolicyFromConfig(config);
+  const policy = queuePolicyFromConfig(config, {
+    approval: {
+      appSlug: reviewApp ?? null,
+      ...(checkName !== undefined ? { checkName } : {}),
+      missingAppHint: "set the review-app input in your delivery workflow",
+    },
+  });
   const tracker = createTrackerFromConfig({
     config,
     cwd,
@@ -406,7 +414,20 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   });
   const preview = previewQueue(snapshot);
   if (preview.next === null) {
-    const skipReason = preview.nextReason || "No eligible ticket in queue.";
+    const missingAppReasons =
+      preview.explicit === null
+        ? preview.order
+            .filter(
+              (entry) =>
+                entry.verdict.kind === "skip" &&
+                entry.verdict.code === "evidence-missing" &&
+                entry.verdict.reason.includes("no review App is configured"),
+            )
+            .map((entry) => `${entry.displayId}: ${entry.verdict.kind === "skip" ? entry.verdict.reason : ""}`)
+        : [];
+    const baseSkipReason = preview.nextReason || "No eligible ticket in queue.";
+    const skipReason =
+      missingAppReasons.length > 0 ? `${baseSkipReason} ${missingAppReasons.join("; ")}.` : baseSkipReason;
     const plan: DeliveryPlanRecord = {
       schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
       mode: "live",
