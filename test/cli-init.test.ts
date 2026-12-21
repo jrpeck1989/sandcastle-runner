@@ -95,6 +95,8 @@ describe("CLI init subcommand", () => {
         "go test ./...",
         "--runner-sha",
         pinnedSha,
+        "--review-app",
+        "sandcastle-review-app",
         "--dockerfile",
         "--base-image",
         "golang:1.24-bookworm",
@@ -109,6 +111,7 @@ describe("CLI init subcommand", () => {
 
     const workflow = readFileSync(join(dir, ".github/workflows/sandcastle-delivery.yml"), "utf8");
     expect(workflow).toContain(`@${pinnedSha}`);
+    expect(workflow).toContain("review-app: sandcastle-review-app");
     expect(workflow).toContain("LINEAR_API_KEY");
     expect(workflow).toContain("SANDCASTLE_OPENROUTER_API_KEY");
     expect(workflow).toContain("SANDCASTLE_CODEX_API_KEY");

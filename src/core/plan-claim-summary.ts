@@ -91,13 +91,30 @@ export const describeSkippedPlanClaim = ({ preview, secrets }: SkippedPlanClaimI
     const label = title === "" ? displayId : `${displayId} — ${title}`;
     lines.push("No ticket was started.", "", `- **Requested ticket:** ${label}`, `- **Reason:** ${skipReason}`, "");
   } else {
-    skipReason = rawReason === "" ? "No eligible ticket in queue." : cleanInline(rawReason, secrets, MAX_REASON_CHARS);
+    const baseSkipReason =
+      rawReason === "" ? "No eligible ticket in queue." : cleanInline(rawReason, secrets, MAX_REASON_CHARS);
+    const missingAppReasons = preview.order
+      .filter(
+        (entry) =>
+          entry.verdict.kind === "skip" &&
+          entry.verdict.code === "evidence-missing" &&
+          entry.verdict.reason.includes("no review App is configured"),
+      )
+      .map((entry) =>
+        cleanInline(
+          `${entry.displayId}: ${entry.verdict.kind === "skip" ? entry.verdict.reason : ""}`,
+          secrets,
+          MAX_REASON_CHARS,
+        ),
+      );
+    skipReason =
+      missingAppReasons.length > 0 ? `${baseSkipReason} ${missingAppReasons.join("; ")}.` : baseSkipReason;
     if (preview.order.length === 0 && (rawReason === "" || rawReason === DEFAULT_EMPTY_QUEUE_REASON)) {
       lines.push("No ticket was started. The queue is empty — no ticket carries a tracked queue or stage label.", "");
     } else if (preview.order.length === 0) {
-      lines.push(`No ticket was started. ${skipReason}`, "");
+      lines.push(`No ticket was started. ${baseSkipReason}`, "");
     } else {
-      lines.push(`No ticket was started. ${skipReason}`, "", "### Queue", "", "| Ticket | Title | Decision |", "| --- | --- | --- |");
+      lines.push(`No ticket was started. ${baseSkipReason}`, "", "### Queue", "", "| Ticket | Title | Decision |", "| --- | --- | --- |");
       for (const entry of preview.order.slice(0, MAX_QUEUE_ROWS)) {
         lines.push(
           `| ${cleanCell(entry.displayId, secrets, MAX_ID_CHARS)} | ${cleanCell(entry.title, secrets, MAX_TITLE_CHARS)} | ${formatVerdict(entry.verdict, secrets)} |`,

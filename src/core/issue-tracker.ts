@@ -273,6 +273,9 @@ export const queuePolicyFromConfig = (
     checkName: overrides.approval?.checkName ?? DEFAULT_APPROVAL_CHECK_NAME,
     appSlug: overrides.approval?.appSlug ?? null,
     required: overrides.approval?.required ?? true,
+    ...(overrides.approval?.missingAppHint !== undefined
+      ? { missingAppHint: overrides.approval.missingAppHint }
+      : {}),
   };
   const lightweightStack = overrides.lightweightStack ?? config.tracker.lightweightStack;
   return {

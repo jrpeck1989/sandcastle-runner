@@ -299,6 +299,8 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   const configPath = actionInput(env, "config-path");
   const ticketInput = actionInput(env, "ticket");
   const defaultBranch = actionInput(env, "default-branch") ?? "main";
+  const reviewApp = actionInput(env, "review-app");
+  const checkName = actionInput(env, "check-name");
   const artifactDir = actionInput(env, "artifact-dir");
   const repoOverride = actionInput(env, "repo");
 
@@ -387,7 +389,13 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     }
   }
 
-  const policy = queuePolicyFromConfig(config);
+  const policy = queuePolicyFromConfig(config, {
+    approval: {
+      appSlug: reviewApp ?? null,
+      ...(checkName !== undefined ? { checkName } : {}),
+      missingAppHint: "set the review-app input in your delivery workflow",
+    },
+  });
   const tracker = createTrackerFromConfig({
     config,
     cwd,

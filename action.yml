@@ -53,8 +53,11 @@ inputs:
   pr:
     description: "Optional pull request number override for the report stage."
     required: false
+  review-app:
+    description: "Optional GitHub App slug of the independent review App, used by plan-claim to verify approvals on open pull requests."
+    required: false
   check-name:
-    description: "Optional independent review check name override for the report stage."
+    description: "Optional independent review check name override for the plan-claim and report stages."
     required: false
   tracker-config:
     description: "Tracker settings as JSON for the settle stage (Plan & Claim's tracker_config output)."

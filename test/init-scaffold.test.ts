@@ -53,7 +53,9 @@ describe("buildInitScaffold", () => {
       SANDCASTLE_CLAUDE_API_KEY: "${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}",
     });
     expect(job?.with?.["config-path"]).toBe(DEFAULT_CONFIG_PATH);
+    expect(job?.with?.["review-app"]).toBe("");
     expect(workflowFile?.content).toContain("REPLACE WITH RELEASE COMMIT SHA");
+    expect(result.notes.some((note) => note.includes("review-app"))).toBe(true);
   });
 
   it("tailors config and workflow secrets to Linear tracker, mixed harnesses, and an explicit pinned release SHA", () => {
@@ -67,6 +69,7 @@ describe("buildInitScaffold", () => {
       runtime: "podman",
       runnerRepo: "example-org/sandcastle-runner",
       runnerRef: releaseSha,
+      reviewApp: "my-review-app",
     });
     expect(result.ok).toBe(true);
     if (!result.ok) return;
@@ -84,10 +87,12 @@ describe("buildInitScaffold", () => {
 
     const workflowFile = result.files.find((f) => f.kind === "workflow");
     const parsedWorkflow = parseYaml(workflowFile?.content ?? "") as {
-      jobs: Record<string, { uses?: string; secrets?: Record<string, string> }>;
+      jobs: Record<string, { uses?: string; with?: Record<string, unknown>; secrets?: Record<string, string> }>;
     };
     const job = Object.values(parsedWorkflow.jobs)[0];
     expect(job?.uses).toBe(`example-org/sandcastle-runner/.github/workflows/delivery.yml@${releaseSha}`);
+    expect(job?.with?.["review-app"]).toBe("my-review-app");
+    expect(result.notes.some((note) => note.includes("review-app"))).toBe(false);
     expect(job?.secrets).toMatchObject({
       LINEAR_API_KEY: "${{ secrets.LINEAR_API_KEY }}",
       SANDCASTLE_OPENROUTER_API_KEY: "${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}",
@@ -152,5 +157,13 @@ describe("buildInitScaffold", () => {
     const sameSinglePreset = buildInitScaffold({ implementHarness: "antigravity", reviewHarness: "antigravity" });
     expect(sameSinglePreset.ok).toBe(false);
     if (!sameSinglePreset.ok) expect(sameSinglePreset.errors.some((e) => e.includes("distinct"))).toBe(true);
+
+    const badReviewApp = buildInitScaffold({ reviewApp: "not valid slug" });
+    expect(badReviewApp.ok).toBe(false);
+    if (!badReviewApp.ok) expect(badReviewApp.errors.some((e) => e.includes("Review App"))).toBe(true);
+
+    const uppercaseReviewApp = buildInitScaffold({ reviewApp: "My-Review-App" });
+    expect(uppercaseReviewApp.ok).toBe(false);
+    if (!uppercaseReviewApp.ok) expect(uppercaseReviewApp.errors.some((e) => e.includes("lowercase"))).toBe(true);
   });
 });

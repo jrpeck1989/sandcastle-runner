@@ -7489,6 +7489,8 @@ ${tail}`}`
 // src/core/pull-evidence.ts
 var loaded = (value2) => ({ status: "loaded", value: value2 });
 var missing = (reason) => ({ status: "missing", reason });
+var DEFAULT_MISSING_REVIEW_APP_HINT = "--review-app / SANDCASTLE_REVIEW_APP";
+var missingReviewAppHint = (config2) => config2.missingAppHint ?? DEFAULT_MISSING_REVIEW_APP_HINT;
 var DEFAULT_BRANCH_PREFIX = "factory/issue-";
 var VALID_TICKET_SUFFIX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 var branchForTicket = (ticketId, branchPrefix = DEFAULT_BRANCH_PREFIX) => `${branchPrefix}${ticketId}`;
@@ -7522,7 +7524,7 @@ var approvalOf = (pr, runs, config2) => {
   if (config2.appSlug === null) {
     return {
       kind: "unknown",
-      detail: "independent approval cannot be verified because no review App is configured (--review-app / SANDCASTLE_REVIEW_APP)"
+      detail: `independent approval cannot be verified because no review App is configured (${missingReviewAppHint(config2)})`
     };
   }
   const named2 = runs.filter((run6) => run6.name === config2.checkName && run6.headSha === pr.headSha);
@@ -12215,7 +12217,8 @@ var queuePolicyFromConfig = (config2, overrides = {}) => {
   const approval = {
     checkName: overrides.approval?.checkName ?? DEFAULT_APPROVAL_CHECK_NAME,
     appSlug: overrides.approval?.appSlug ?? null,
-    required: overrides.approval?.required ?? true
+    required: overrides.approval?.required ?? true,
+    ...overrides.approval?.missingAppHint !== void 0 ? { missingAppHint: overrides.approval.missingAppHint } : {}
   };
   const lightweightStack = overrides.lightweightStack ?? config2.tracker.lightweightStack;
   return {
@@ -12858,7 +12861,7 @@ var previewQueue = (snapshot) => {
   }
   if (policy.stackMode !== "none" && policy.lightweightStack !== true && policy.approval.required !== false && policy.approval.appSlug === null) {
     evidenceGaps.push(
-      "Independent approvals: no review App is configured (--review-app / SANDCASTLE_REVIEW_APP), so no PR counts as approved and stacked work waits. New stacks from the default branch can still start."
+      `Independent approvals: no review App is configured (${missingReviewAppHint(policy.approval)}), so no PR counts as approved and stacked work waits. New stacks from the default branch can still start.`
     );
   }
   const pulls = snapshot.pulls.status === "loaded" ? indexPulls(snapshot.pulls.value, snapshot.scope, policy.branchPrefix, reconciliation) : null;
@@ -92695,13 +92698,23 @@ var describeSkippedPlanClaim = ({ preview, secrets }) => {
     const label = title === "" ? displayId : `${displayId} \u2014 ${title}`;
     lines.push("No ticket was started.", "", `- **Requested ticket:** ${label}`, `- **Reason:** ${skipReason}`, "");
   } else {
-    skipReason = rawReason === "" ? "No eligible ticket in queue." : cleanInline(rawReason, secrets, MAX_REASON_CHARS2);
+    const baseSkipReason = rawReason === "" ? "No eligible ticket in queue." : cleanInline(rawReason, secrets, MAX_REASON_CHARS2);
+    const missingAppReasons = preview.order.filter(
+      (entry) => entry.verdict.kind === "skip" && entry.verdict.code === "evidence-missing" && entry.verdict.reason.includes("no review App is configured")
+    ).map(
+      (entry) => cleanInline(
+        `${entry.displayId}: ${entry.verdict.kind === "skip" ? entry.verdict.reason : ""}`,
+        secrets,
+        MAX_REASON_CHARS2
+      )
+    );
+    skipReason = missingAppReasons.length > 0 ? `${baseSkipReason} ${missingAppReasons.join("; ")}.` : baseSkipReason;
     if (preview.order.length === 0 && (rawReason === "" || rawReason === DEFAULT_EMPTY_QUEUE_REASON)) {
       lines.push("No ticket was started. The queue is empty \u2014 no ticket carries a tracked queue or stage label.", "");
     } else if (preview.order.length === 0) {
-      lines.push(`No ticket was started. ${skipReason}`, "");
+      lines.push(`No ticket was started. ${baseSkipReason}`, "");
     } else {
-      lines.push(`No ticket was started. ${skipReason}`, "", "### Queue", "", "| Ticket | Title | Decision |", "| --- | --- | --- |");
+      lines.push(`No ticket was started. ${baseSkipReason}`, "", "### Queue", "", "| Ticket | Title | Decision |", "| --- | --- | --- |");
       for (const entry of preview.order.slice(0, MAX_QUEUE_ROWS)) {
         lines.push(
           `| ${cleanCell(entry.displayId, secrets, MAX_ID_CHARS)} | ${cleanCell(entry.title, secrets, MAX_TITLE_CHARS2)} | ${formatVerdict(entry.verdict, secrets)} |`
@@ -93365,6 +93378,8 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   const configPath = actionInput(env, "config-path");
   const ticketInput = actionInput(env, "ticket");
   const defaultBranch = actionInput(env, "default-branch") ?? "main";
+  const reviewApp = actionInput(env, "review-app");
+  const checkName = actionInput(env, "check-name");
   const artifactDir = actionInput(env, "artifact-dir");
   const repoOverride = actionInput(env, "repo");
   const loadedConfig = loadRunnerConfig({
@@ -93450,7 +93465,13 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       };
     }
   }
-  const policy = queuePolicyFromConfig(config2);
+  const policy = queuePolicyFromConfig(config2, {
+    approval: {
+      appSlug: reviewApp ?? null,
+      ...checkName !== void 0 ? { checkName } : {},
+      missingAppHint: "set the review-app input in your delivery workflow"
+    }
+  });
   const tracker = createTrackerFromConfig({
     config: config2,
     cwd,
