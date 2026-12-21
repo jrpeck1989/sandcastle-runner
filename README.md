@@ -55,8 +55,28 @@ To use a different model for pull request copy while keeping `prCopyMode: "llm"`
 }
 ```
 
+## Dependent tickets in GitHub Actions
+
+When a ticket depends on another ticket whose pull request is still open, Plan & Claim only builds on that pull request once its own checks pass and the independent review GitHub App has approved its head commit.
+
+To enable this in a workflow that calls `.github/workflows/delivery.yml`, pass `review-app` under `with:`:
+
+```yaml
+    with:
+      config-path: sandcastle-runner.config.json
+      issue: ${{ inputs.issue }}
+      mode: ${{ inputs.mode }}
+      review-app: my-review-app
+```
+
+- **`review-app` is the review App's URL slug, not a secret.** Plan & Claim only uses the slug to verify which App created the approval check run and never holds the review App's Client ID or private key.
+- **Where to find the App's slug:** Open the review App's settings page on GitHub (**Settings → Developer settings → GitHub Apps → \<your review App\>** for a personal account or an organisation). The slug is the last segment of the settings URL (`https://github.com/settings/apps/<slug>` or `https://github.com/organizations/<org>/settings/apps/<slug>`) and of the App's public page (`https://github.com/apps/<slug>`). Use that lowercase slug—not the display name, App ID, or Client ID.
+- **Custom check name:** If you pass `review-check-name` to `delivery.yml`, both Plan & Claim and Report use it.
+- **Pull request checks are required:** A pull request with no checks of its own cannot be built on, even after the independent review approves it. The runner treats "no checks" as not ready yet, so a repository with no pull request checks (GitHub Actions check runs or commit statuses on pull requests) cannot use dependent tickets on open pull requests.
+
 ## Docs
 
 - [Install the CLI from GitHub, local runs, alerts, and the run ledger](docs/local-runs.md). The runner is not on npm, and the `sandcastle-runner` name there is an unrelated package.
 - [Container images](docs/container-images.md)
 - [Live model preflight (manual and weekly)](docs/live-preflight.md)
+- [GitHub Native Stacks and queue draining](docs/native-stacks.md)

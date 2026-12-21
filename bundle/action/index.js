@@ -7489,6 +7489,7 @@ ${tail}`}`
 // src/core/pull-evidence.ts
 var loaded = (value2) => ({ status: "loaded", value: value2 });
 var missing = (reason) => ({ status: "missing", reason });
+var DEFAULT_MISSING_REVIEW_APP_HINT = "--review-app / SANDCASTLE_REVIEW_APP";
 var DEFAULT_BRANCH_PREFIX = "factory/issue-";
 var VALID_TICKET_SUFFIX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 var branchForTicket = (ticketId, branchPrefix = DEFAULT_BRANCH_PREFIX) => `${branchPrefix}${ticketId}`;
@@ -7520,9 +7521,10 @@ var changeRequests = (pr) => {
 var approvalOf = (pr, runs, config2) => {
   if (config2.required === false) return null;
   if (config2.appSlug === null) {
+    const hint = config2.missingAppHint ?? DEFAULT_MISSING_REVIEW_APP_HINT;
     return {
       kind: "unknown",
-      detail: "independent approval cannot be verified because no review App is configured (--review-app / SANDCASTLE_REVIEW_APP)"
+      detail: `independent approval cannot be verified because no review App is configured (${hint})`
     };
   }
   const named2 = runs.filter((run6) => run6.name === config2.checkName && run6.headSha === pr.headSha);
@@ -12215,7 +12217,8 @@ var queuePolicyFromConfig = (config2, overrides = {}) => {
   const approval = {
     checkName: overrides.approval?.checkName ?? DEFAULT_APPROVAL_CHECK_NAME,
     appSlug: overrides.approval?.appSlug ?? null,
-    required: overrides.approval?.required ?? true
+    required: overrides.approval?.required ?? true,
+    ...overrides.approval?.missingAppHint !== void 0 ? { missingAppHint: overrides.approval.missingAppHint } : {}
   };
   const lightweightStack = overrides.lightweightStack ?? config2.tracker.lightweightStack;
   return {
@@ -12857,8 +12860,9 @@ var previewQueue = (snapshot) => {
     evidenceGaps.push(`Native stacks: ${snapshot.stacks.reason}. Stack extensions wait.`);
   }
   if (policy.stackMode !== "none" && policy.lightweightStack !== true && policy.approval.required !== false && policy.approval.appSlug === null) {
+    const hint = policy.approval.missingAppHint ?? DEFAULT_MISSING_REVIEW_APP_HINT;
     evidenceGaps.push(
-      "Independent approvals: no review App is configured (--review-app / SANDCASTLE_REVIEW_APP), so no PR counts as approved and stacked work waits. New stacks from the default branch can still start."
+      `Independent approvals: no review App is configured (${hint}), so no PR counts as approved and stacked work waits. New stacks from the default branch can still start.`
     );
   }
   const pulls = snapshot.pulls.status === "loaded" ? indexPulls(snapshot.pulls.value, snapshot.scope, policy.branchPrefix, reconciliation) : null;
@@ -93297,6 +93301,8 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   const configPath = actionInput(env, "config-path");
   const ticketInput = actionInput(env, "ticket");
   const defaultBranch = actionInput(env, "default-branch") ?? "main";
+  const reviewApp = actionInput(env, "review-app");
+  const checkName = actionInput(env, "check-name");
   const artifactDir = actionInput(env, "artifact-dir");
   const repoOverride = actionInput(env, "repo");
   const loadedConfig = loadRunnerConfig({
@@ -93382,7 +93388,13 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       };
     }
   }
-  const policy = queuePolicyFromConfig(config2);
+  const policy = queuePolicyFromConfig(config2, {
+    approval: {
+      appSlug: reviewApp ?? null,
+      ...checkName !== void 0 ? { checkName } : {},
+      missingAppHint: "set the review-app input in your delivery workflow"
+    }
+  });
   const tracker = createTrackerFromConfig({
     config: config2,
     cwd,

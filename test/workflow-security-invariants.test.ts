@@ -416,6 +416,23 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     }
   });
 
+  it("hands review-app (as a non-secret input) and review-check-name to live Plan & Claim (#43)", () => {
+    const callConfig = parsed.on.workflow_call as {
+      readonly inputs: Record<string, { readonly type?: string; readonly default?: unknown }>;
+      readonly secrets: Record<string, unknown>;
+    };
+    expect(callConfig.inputs["review-app"]).toMatchObject({ type: "string", default: "" });
+    expect(callConfig.secrets).not.toHaveProperty("review-app");
+    expect(callConfig.secrets).not.toHaveProperty("SANDCASTLE_REVIEW_APP");
+
+    const livePlanStep = (parsed.jobs["plan-claim"]?.steps ?? []).find(
+      (step) => step.env?.INPUT_STAGE === "plan-claim" && step.env.INPUT_MODE === "live",
+    );
+    expect(livePlanStep).toBeDefined();
+    expect(livePlanStep?.env?.["INPUT_REVIEW-APP"]).toBe("${{ inputs.review-app }}");
+    expect(livePlanStep?.env?.["INPUT_CHECK-NAME"]).toBe("${{ inputs.review-check-name }}");
+  });
+
   it("checks out _runner using job.workflow_repository and job.workflow_sha (never caller github.workflow_*) (SPEC-2)", () => {
     const planJob = parsed.jobs["plan-claim"];
     expect(planJob).toBeDefined();

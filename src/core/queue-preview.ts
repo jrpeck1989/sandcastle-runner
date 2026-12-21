@@ -38,6 +38,7 @@ import {
   branchForTicket,
   buildStacks,
   changeRequests,
+  DEFAULT_MISSING_REVIEW_APP_HINT,
   ticketIdOfBranch,
   type PullReadiness,
   type PullRequestRecord,
@@ -856,8 +857,9 @@ export const previewQueue = (snapshot: QueueSnapshot): QueuePreview => {
     policy.approval.required !== false &&
     policy.approval.appSlug === null
   ) {
+    const hint = policy.approval.missingAppHint ?? DEFAULT_MISSING_REVIEW_APP_HINT;
     evidenceGaps.push(
-      "Independent approvals: no review App is configured (--review-app / SANDCASTLE_REVIEW_APP), so no PR counts as approved and stacked work waits. New stacks from the default branch can still start.",
+      `Independent approvals: no review App is configured (${hint}), so no PR counts as approved and stacked work waits. New stacks from the default branch can still start.`,
     );
   }
 

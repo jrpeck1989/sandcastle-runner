@@ -28,6 +28,8 @@ No CLI command calls it yet. Use it as a library function: `runStackAutomation` 
 | `autoDrain` | `false` | When off, one pass runs one ticket. |
 | `maxTicketsPerDrain` | 10 | Tickets one pass may run when `autoDrain` is on. |
 
+In GitHub Actions, pass `review-app` (the review App's URL slug from `https://github.com/apps/<slug>`) and any `review-check-name` override to `.github/workflows/delivery.yml` so Plan & Claim can verify independent approvals on open pull requests. Each open pull request must also have at least one passing check of its own (a check run or commit status besides the independent review check); a pull request with no checks of its own is treated as not ready yet and cannot be built on, even after the independent review approves it.
+
 ## What one pass does
 
 The pass repeats these steps until nothing can run or the limit is reached. It never merges a PR.

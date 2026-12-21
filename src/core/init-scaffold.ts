@@ -38,6 +38,7 @@ export const PLACEHOLDER_HARNESS_IMAGE =
 
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const APP_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 export interface InitScaffoldOptions {
   readonly configPath?: string;
@@ -53,6 +54,7 @@ export interface InitScaffoldOptions {
   readonly workflowPath?: string;
   readonly runnerRepo?: string;
   readonly runnerRef?: string;
+  readonly reviewApp?: string;
   readonly includeDockerfile?: boolean;
   readonly dockerfilePath?: string;
   readonly baseImage?: string;
@@ -145,12 +147,17 @@ const buildCallerWorkflow = (params: {
   readonly harnesses: readonly HarnessId[];
   readonly runnerRepo: string;
   readonly runnerRef: string;
+  readonly reviewApp?: string;
   readonly registry: HarnessRegistry;
 }): string => {
   const isPlaceholder = params.runnerRef === PLACEHOLDER_RELEASE_SHA;
   const usesLine = isPlaceholder
     ? `${params.runnerRepo}/.github/workflows/delivery.yml@${params.runnerRef} # REPLACE WITH RELEASE COMMIT SHA`
     : `${params.runnerRepo}/.github/workflows/delivery.yml@${params.runnerRef}`;
+  const reviewAppLine =
+    params.reviewApp !== undefined
+      ? `      review-app: ${params.reviewApp}`
+      : '      review-app: "" # Review GitHub App slug (from github.com/apps/<slug>); set to build on open pull requests';
 
   const secretEntries: { readonly name: string; readonly comment?: string }[] = [
     { name: "SANDCASTLE_APP_CLIENT_ID", comment: "GitHub App client ID (publish/claim)" },
@@ -215,6 +222,7 @@ const buildCallerWorkflow = (params: {
     `      config-path: ${params.configPath}`,
     "      issue: ${{ inputs.issue }}",
     "      mode: ${{ inputs.mode }}",
+    reviewAppLine,
     "    secrets:",
     ...secretLines,
     "",
@@ -334,6 +342,14 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
     );
   }
 
+  const rawReviewApp = options.reviewApp?.trim();
+  const reviewApp = rawReviewApp === undefined || rawReviewApp === "" ? undefined : rawReviewApp;
+  if (reviewApp !== undefined && !APP_SLUG_PATTERN.test(reviewApp)) {
+    errors.push(
+      `Review App slug "${reviewApp}" must contain only letters, digits, hyphens, underscores, or dots (from github.com/apps/<slug>).`,
+    );
+  }
+
   const includeDockerfile = options.includeDockerfile === true;
   const dockerfilePath = normalizeRelativePath(options.dockerfilePath ?? DEFAULT_DOCKERFILE_PATH);
   if (includeDockerfile && !isSafeRelativePath(dockerfilePath)) {
@@ -446,12 +462,18 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
         harnesses: activeHarnesses,
         runnerRepo,
         runnerRef,
+        ...(reviewApp !== undefined ? { reviewApp } : {}),
         registry,
       }),
     });
     if (runnerRef === PLACEHOLDER_RELEASE_SHA) {
       notes.push(
         `Replace the placeholder commit SHA (${PLACEHOLDER_RELEASE_SHA}) in ${workflowPath} with a verified release commit SHA before running in CI.`,
+      );
+    }
+    if (reviewApp === undefined) {
+      notes.push(
+        `Set review-app in ${workflowPath} to your review GitHub App's slug (from github.com/apps/<slug>) if you want dependent tickets to build on open pull requests.`,
       );
     }
   }

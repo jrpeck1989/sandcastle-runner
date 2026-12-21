@@ -33,7 +33,7 @@ const USAGE = [
   "                         [--implement-harness <harness>] [--review-harness <harness>]",
   "                         [--check-command <cmd>] [--runtime <docker|podman>] [--image <ref>]",
   "                         [--config <path>] [--workflow-path <path> | --no-workflow]",
-  "                         [--runner-repo <owner/name>] [--runner-ref <40-hex-sha>]",
+  "                         [--runner-repo <owner/name>] [--runner-ref <40-hex-sha>] [--review-app <slug>]",
   "                         [--dockerfile] [--dockerfile-path <path>] [--base-image <ref>]",
   "                         [--force] [--json]",
   "  sandcastle-runner doctor [--config <path>] [--repo <owner/name>] [--profile <ci|local>]",
