@@ -30,6 +30,7 @@ const MAX_ID_CHARS = 120;
 const MAX_TITLE_CHARS = 300;
 const MAX_REASON_CHARS = 1_000;
 const MAX_CELL_REASON_CHARS = 300;
+const DEFAULT_EMPTY_QUEUE_REASON = "No queued ticket can run.";
 
 const cleanInline = (text: string, secrets: readonly string[], maxChars: number): string =>
   escapeDetailsTags(defuseMentions(sanitise(text, secrets, maxChars)))
@@ -45,16 +46,21 @@ const formatVerdict = (verdict: TicketVerdict, secrets: readonly string[]): stri
     : `skip (${verdict.code}): ${cleanCell(verdict.reason, secrets, MAX_CELL_REASON_CHARS)}`;
 
 const formatExplicitReason = (
-  rawDisplayId: string,
+  displayId: string,
+  verdict: TicketVerdict,
   rawReason: string,
   secrets: readonly string[],
 ): string => {
-  const displayId = cleanInline(rawDisplayId, secrets, MAX_ID_CHARS);
-  const trimmedReason = rawReason.trim();
-  if (trimmedReason === "") return `${displayId} was requested but cannot run.`;
-  const reason = cleanInline(trimmedReason, secrets, MAX_REASON_CHARS);
-  if (reason.startsWith(`${displayId} `) || reason.startsWith(`${displayId}:`)) return reason;
-  return `${displayId} was requested but cannot run: ${reason}`;
+  if (verdict.kind === "skip") {
+    const detail = cleanInline(verdict.reason, secrets, MAX_REASON_CHARS);
+    if (detail === "") return `${displayId} was requested but cannot run.`;
+    const suffix = /[.!?]$/.test(detail) ? "" : ".";
+    return `${displayId} was requested but cannot run: ${detail}${suffix}`;
+  }
+  const reason = cleanInline(rawReason, secrets, MAX_REASON_CHARS);
+  return reason === ""
+    ? `${displayId} was requested but cannot run.`
+    : `${displayId} was requested but cannot run: ${reason}`;
 };
 
 const appendEvidenceGaps = (
@@ -74,45 +80,41 @@ const appendEvidenceGaps = (
 export const describeSkippedPlanClaim = ({ preview, secrets }: SkippedPlanClaimInput): SkippedPlanClaimSummary => {
   const rawReason = preview.nextReason.trim();
   const lines = ["## Sandcastle plan & claim", ""];
+  let skipReason: string;
+  let warning: string | undefined;
 
   if (preview.explicit !== null) {
     const displayId = cleanInline(preview.explicit.displayId, secrets, MAX_ID_CHARS);
     const title = cleanInline(preview.explicit.title, secrets, MAX_TITLE_CHARS);
-    const skipReason = formatExplicitReason(preview.explicit.displayId, rawReason, secrets);
+    skipReason = formatExplicitReason(displayId, preview.explicit.verdict, rawReason, secrets);
+    warning = skipReason;
     const label = title === "" ? displayId : `${displayId} — ${title}`;
     lines.push("No ticket was started.", "", `- **Requested ticket:** ${label}`, `- **Reason:** ${skipReason}`, "");
-    appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
-    return {
-      skipReason,
-      markdown: lines.join("\n"),
-      warning: skipReason,
-    };
+  } else {
+    skipReason = rawReason === "" ? "No eligible ticket in queue." : cleanInline(rawReason, secrets, MAX_REASON_CHARS);
+    if (preview.order.length === 0 && (rawReason === "" || rawReason === DEFAULT_EMPTY_QUEUE_REASON)) {
+      lines.push("No ticket was started. The queue is empty — no ticket carries a tracked queue or stage label.", "");
+    } else if (preview.order.length === 0) {
+      lines.push(`No ticket was started. ${skipReason}`, "");
+    } else {
+      lines.push(`No ticket was started. ${skipReason}`, "", "### Queue", "", "| Ticket | Title | Decision |", "| --- | --- | --- |");
+      for (const entry of preview.order.slice(0, MAX_QUEUE_ROWS)) {
+        lines.push(
+          `| ${cleanCell(entry.displayId, secrets, MAX_ID_CHARS)} | ${cleanCell(entry.title, secrets, MAX_TITLE_CHARS)} | ${formatVerdict(entry.verdict, secrets)} |`,
+        );
+      }
+      const hidden = preview.order.length - MAX_QUEUE_ROWS;
+      if (hidden > 0) {
+        lines.push("", `… and ${hidden} more ticket(s).`);
+      }
+      lines.push("");
+    }
   }
 
-  const skipReason = rawReason === "" ? "No eligible ticket in queue." : cleanInline(rawReason, secrets, MAX_REASON_CHARS);
-  if (preview.order.length === 0) {
-    lines.push("No ticket was started. The queue is empty — no ticket carries a tracked queue or stage label.", "");
-    appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
-    return {
-      skipReason,
-      markdown: lines.join("\n"),
-    };
-  }
-
-  lines.push(`No ticket was started. ${skipReason}`, "", "### Queue", "", "| Ticket | Title | Decision |", "| --- | --- | --- |");
-  for (const entry of preview.order.slice(0, MAX_QUEUE_ROWS)) {
-    lines.push(
-      `| ${cleanCell(entry.displayId, secrets, MAX_ID_CHARS)} | ${cleanCell(entry.title, secrets, MAX_TITLE_CHARS)} | ${formatVerdict(entry.verdict, secrets)} |`,
-    );
-  }
-  const hidden = preview.order.length - MAX_QUEUE_ROWS;
-  if (hidden > 0) {
-    lines.push("", `… and ${hidden} more ticket(s).`);
-  }
-  lines.push("");
   appendEvidenceGaps(lines, preview.evidenceGaps, secrets);
   return {
     skipReason,
     markdown: lines.join("\n"),
+    ...(warning === undefined ? {} : { warning }),
   };
 };

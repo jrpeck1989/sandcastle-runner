@@ -87,6 +87,21 @@ describe("describeSkippedPlanClaim", () => {
     expect(result.markdown).not.toContain("### Queue");
   });
 
+  it("shows the specific skip reason instead of claiming an empty queue when order is empty but another run is active", () => {
+    const preview = makePreview({
+      order: [],
+      nextReason: "One ticket runs at a time, and #5 is owned by an active run.",
+      explicit: null,
+    });
+
+    const result = describeSkippedPlanClaim({ preview, secrets: [] });
+
+    expect(result.warning).toBeUndefined();
+    expect(result.skipReason).toBe("One ticket runs at a time, and #5 is owned by an active run.");
+    expect(result.markdown).toContain("No ticket was started. One ticket runs at a time, and #5 is owned by an active run.");
+    expect(result.markdown).not.toContain("The queue is empty");
+  });
+
   it("lists why queued tickets could not run when no specific ticket was asked for, still without a warning", () => {
     const preview = makePreview({
       order: [

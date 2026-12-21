@@ -233,16 +233,36 @@ const PLAN_ENV = {
   GITHUB_TOKEN: PLAN_TOKEN,
 };
 
-/** Runs Plan & Claim and returns the job outputs the later jobs would see. */
-const planAndClaim = async (project: TempProject, github: FakeGitHub, artifactDir: string) => {
-  const outFile = join(makeTempDir("sandcastle-plan-out-"), "out.txt");
+/** Runs Plan & Claim and returns the job outputs, step summary, and plan artifact the later jobs would see. */
+const planAndClaim = async (
+  project: TempProject,
+  github: FakeGitHub,
+  artifactDir: string,
+  extraEnv: Record<string, string> = {},
+) => {
+  const scratch = makeTempDir("sandcastle-plan-out-");
+  const outFile = join(scratch, "out.txt");
+  const summaryFile = join(scratch, "summary.md");
   writeFileSync(outFile, "");
+  writeFileSync(summaryFile, "");
   const result = await runActionStage({
     cwd: project.repoDir,
     fetchFn: github.fetchFn,
-    env: { ...PLAN_ENV, "INPUT_ARTIFACT-DIR": artifactDir, GITHUB_OUTPUT: outFile },
+    env: {
+      ...PLAN_ENV,
+      "INPUT_ARTIFACT-DIR": artifactDir,
+      GITHUB_OUTPUT: outFile,
+      GITHUB_STEP_SUMMARY: summaryFile,
+      ...extraEnv,
+    },
   });
-  return { result, outputs: parseGitHubOutputs(readFileSync(outFile, "utf8")) };
+  const planFile = join(artifactDir, "delivery-plan.json");
+  return {
+    result,
+    outputs: parseGitHubOutputs(readFileSync(outFile, "utf8")),
+    summary: readFileSync(summaryFile, "utf8"),
+    plan: existsSync(planFile) ? (JSON.parse(readFileSync(planFile, "utf8")) as Record<string, unknown>) : undefined,
+  };
 };
 
 const SKIPPED = { result: "skipped", outputs: {} };
@@ -1063,36 +1083,6 @@ describe("live Settle Ticket", () => {
 });
 
 describe("live Plan & Claim run-page summary when no ticket starts", () => {
-  const runLivePlanClaim = async (
-    project: TempProject,
-    github: FakeGitHub,
-    extraEnv: Record<string, string> = {},
-  ) => {
-    const scratch = makeTempDir("sandcastle-plan-skip-");
-    const artifactDir = join(scratch, "artifacts");
-    const outFile = join(scratch, "out.txt");
-    const summaryFile = join(scratch, "summary.md");
-    writeFileSync(outFile, "");
-    writeFileSync(summaryFile, "");
-    const result = await runActionStage({
-      cwd: project.repoDir,
-      fetchFn: github.fetchFn,
-      env: {
-        ...PLAN_ENV,
-        "INPUT_ARTIFACT-DIR": artifactDir,
-        GITHUB_OUTPUT: outFile,
-        GITHUB_STEP_SUMMARY: summaryFile,
-        ...extraEnv,
-      },
-    });
-    return {
-      result,
-      outputs: parseGitHubOutputs(readFileSync(outFile, "utf8")),
-      summary: readFileSync(summaryFile, "utf8"),
-      plan: JSON.parse(readFileSync(join(artifactDir, "delivery-plan.json"), "utf8")) as Record<string, unknown>,
-    };
-  };
-
   it("writes a run summary and warning naming the refused ticket, stays green, sanitises ticket text, and leaves the ticket untouched", async () => {
     const project = await createTempProject();
     cleanups.push(project.cleanup);
@@ -1119,7 +1109,12 @@ describe("live Plan & Claim run-page summary when no ticket starts", () => {
       });
     }
 
-    const { result, outputs, summary, plan } = await runLivePlanClaim(project, github, { INPUT_TICKET: "7" });
+    const { result, outputs, summary, plan } = await planAndClaim(
+      project,
+      github,
+      makeTempDir("sandcastle-plan-skip-"),
+      { INPUT_TICKET: "7" },
+    );
 
     expect(result.exitCode, result.stdout + result.stderr).toBe(0);
     expect(outputs.should_run).toBe("false");
@@ -1133,8 +1128,8 @@ describe("live Plan & Claim run-page summary when no ticket starts", () => {
     expect(summary).not.toMatch(/<\/?\s*(?:details|summary)\b/i);
     expect(summary).toContain("[redacted]");
     expect(summary).toContain("@\u200bmaintainer");
-    expect(plan.shouldRun).toBe(false);
-    expect(String(plan.skipReason)).toContain("#7 was requested but cannot run");
+    expect(plan?.shouldRun).toBe(false);
+    expect(String(plan?.skipReason)).toContain("#7 was requested but cannot run");
 
     // Ticket gets zero comment or label mutations.
     expect(github.comments).toEqual([]);
@@ -1149,7 +1144,11 @@ describe("live Plan & Claim run-page summary when no ticket starts", () => {
     const github = createFakeGitHub(project, baseSha);
     github.tickets.clear();
 
-    const { result, outputs, summary, plan } = await runLivePlanClaim(project, github);
+    const { result, outputs, summary, plan } = await planAndClaim(
+      project,
+      github,
+      makeTempDir("sandcastle-plan-empty-"),
+    );
 
     expect(result.exitCode, result.stdout + result.stderr).toBe(0);
     expect(outputs.should_run).toBe("false");
@@ -1157,7 +1156,7 @@ describe("live Plan & Claim run-page summary when no ticket starts", () => {
     expect(summary).toContain("## Sandcastle plan & claim");
     expect(summary).toContain("No ticket was started.");
     expect(summary).toContain("The queue is empty");
-    expect(plan.shouldRun).toBe(false);
+    expect(plan?.shouldRun).toBe(false);
     expect(github.comments).toEqual([]);
     expect(github.requests.filter((r) => r.method !== "GET")).toEqual([]);
   }, 60_000);
@@ -1172,7 +1171,11 @@ describe("live Plan & Claim run-page summary when no ticket starts", () => {
       ticket.title = `Blocked task for @ops with ${PLAN_TOKEN}`;
     }
 
-    const { result, outputs, summary } = await runLivePlanClaim(project, github);
+    const { result, outputs, summary } = await planAndClaim(
+      project,
+      github,
+      makeTempDir("sandcastle-plan-blocked-"),
+    );
 
     expect(result.exitCode, result.stdout + result.stderr).toBe(0);
     expect(outputs.should_run).toBe("false");
