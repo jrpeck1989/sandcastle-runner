@@ -30,6 +30,23 @@ Actions tab → **Live Model Preflight** → **Run workflow**, on the default br
 - `config-path`: optional path to `sandcastle-runner.config.json`;
 - `confirm`: type `run live preflight` exactly.
 
+## Codex on a ChatGPT Business token
+
+Codex runs on a **Codex access token**, stored as `SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN` in the `sandcastle-codex` environment. The runner passes it to the container as `CODEX_ACCESS_TOKEN`.
+
+1. Select the intended ChatGPT Business or Enterprise workspace. In [Permissions & roles](https://chatgpt.com/admin/permissions), a workspace owner can check that you have local Codex access and permission to create tokens. Depending on the interface, the latter appears under **Access tokens** or **Codex Local**. See [OpenAI's access token guide](https://learn.chatgpt.com/docs/enterprise/access-tokens).
+2. Open [Access tokens](https://chatgpt.com/admin/access-tokens). If you land in the admin console, confirm the workspace name. Select **Create**, name the token `sandcastle-runner-preflight`, choose only **Codex** if scopes appear, and set a short expiry allowed by your workspace.
+3. Copy the token before closing the dialog. From the repository root, run `gh secret set SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN --env sandcastle-codex` and paste it at the hidden prompt. Record the expiry. To rotate it, replace the secret, run a manual preflight, then revoke the old token.
+
+If **Continue in ChatGPT** opens the same page again, check the failed `workspace-bound` response in your browser's Network panel. A `401` with `phone_verification_required` means OpenAI requires phone verification. [Codex sign-in can prompt for it](https://help.openai.com/en/articles/8983040-what-does-phone-verification-look-like). If prompted, complete verification with the same account and retry token creation.
+
+If no prompt appears or [the loop persists](https://community.openai.com/t/cannot-create-access-token-again/1413093?page=2), give [OpenAI Support](https://help.openai.com/en/articles/6614161-how-can-i-contact-support) the time, time zone and error code. Share a sanitized network trace only through the private support case. Keep tokens and traces out of GitHub issues.
+
+- **Do not also set `SANDCASTLE_CODEX_API_KEY`.** Having both credentials set is refused as ambiguous access.
+- **Manual only.** `codex` is deliberately left out of `SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS`, so the weekly run never uses the token.
+
+`sandcastle-runner.config.json` sets `registry.harnesses.codex.defaultCredentialMode` to `subscription`. Without it, a Codex preflight assumes API-key billing and fails with a billing-mode mismatch, because the preflight never guesses the billing mode from whichever secret is present.
+
 ## Weekly scheduled run
 
 The workflow also runs every Monday at 06:00 UTC. The goal is to catch a retired model, a model ID that has drifted, or an expired key before a real delivery fails.
