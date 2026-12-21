@@ -30,6 +30,19 @@ Actions tab → **Live Model Preflight** → **Run workflow**, on the default br
 - `config-path`: optional path to `sandcastle-runner.config.json`;
 - `confirm`: type `run live preflight` exactly.
 
+## Codex on a ChatGPT Business token
+
+Codex runs on a **Codex access token**, stored as `SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN` in the `sandcastle-codex` environment. The runner passes it to the container as `CODEX_ACCESS_TOKEN`.
+
+- **Where it comes from.** Only ChatGPT Business and Enterprise workspaces can create one. Sign in at `chatgpt.com` in the workspace, then go to `https://chatgpt.com/admin/access-tokens` → **Create** → tick the **Codex** scope. A personal Plus or Pro login has no such token. The token saved by `codex login` lasts only 10 days and is a different kind of credential. See [OpenAI's access token docs](https://developers.openai.com/codex/enterprise/access-tokens).
+- **If you can't create one.** A workspace owner must turn on "Allow users to create personal access tokens" and "Allow members to use Codex access tokens" at `https://chatgpt.com/admin/permissions`. Create the token on `chatgpt.com`, not on `admin.openai.com`.
+- **It expires.** You choose the expiry when you create it, and this repo uses 90 days. When it expires, a Codex preflight fails with an access error. Create a new token and replace the secret: `gh secret set SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN --env sandcastle-codex`.
+- **CLI version.** The Codex scope needs Codex CLI 0.138.0-alpha.6 or later. The image pins a newer version.
+- **Do not also set `SANDCASTLE_CODEX_API_KEY`.** Having both credentials set is refused as ambiguous access.
+- **Manual only.** `codex` is deliberately left out of `SANDCASTLE_SCHEDULED_PREFLIGHT_PROVIDERS`, so the weekly run never uses the token.
+
+`sandcastle-runner.config.json` sets `registry.harnesses.codex.defaultCredentialMode` to `subscription`. Without it, a Codex preflight assumes API-key billing and fails with a billing-mode mismatch, because the preflight never guesses the billing mode from whichever secret is present.
+
 ## Weekly scheduled run
 
 The workflow also runs every Monday at 06:00 UTC. The goal is to catch a retired model, a model ID that has drifted, or an expired key before a real delivery fails.
