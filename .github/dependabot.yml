@@ -4,6 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Types must match the Node major we run on (.nvmrc and engines say 24).
+      # Raise this by hand when the runtime moves to a new major.
+      - dependency-name: "@types/node"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -16,6 +21,10 @@ updates:
     directory: /docker/node24
     schedule:
       interval: weekly
+    ignore:
+      # This image is Node 24 by name. A new Node major gets its own image.
+      - dependency-name: node
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: docker
     directory: /docker/python
     schedule:
