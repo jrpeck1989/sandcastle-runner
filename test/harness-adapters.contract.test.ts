@@ -17,6 +17,7 @@ import {
   type HarnessCommandExecutor,
   type HarnessInvocation,
 } from "../src/core/harness-runner.ts";
+import { antigravityTranscript } from "./helpers/antigravity-transcripts.ts";
 
 const REVIEW_SCHEMA = {
   type: "object",
@@ -51,7 +52,8 @@ interface HarnessFixtureSpec {
     readonly cacheReadInputTokens: number;
     readonly cacheCreationInputTokens: number;
     readonly totalTokens: number;
-    readonly reportedCostUsd: number;
+    readonly reasoningTokens?: number;
+    readonly reportedCostUsd?: number;
   };
   readonly expectedProbeFlag: string;
   readonly expectedReviewReadOnlyFlag: string;
@@ -221,41 +223,31 @@ const HARNESS_FIXTURES: readonly HarnessFixtureSpec[] = [
     expectedMaxBudgetEnforcement: "not-supported",
     expectedTimeoutEnforcement: "orchestrator-and-client-flag",
     successLines: (answeringModel, answerText) => [
-      JSON.stringify({ type: "init", model: "gemini-4-neon", cli_version: "1.9.0", session_id: "agy-1" }),
+      JSON.stringify({ event: "init", conversation_id: "agy-1", init: { model: "gemini-4-neon" } }),
       JSON.stringify({
-        type: "result",
-        status: "success",
-        model: answeringModel,
-        response: answerText,
-        stats: {
-          models: {
-            [answeringModel]: {
-              tokens: { input: 500, output: 120, cached: 300 },
-              cost_usd: 0.009,
-            },
-          },
-          total_cost_usd: 0.009,
+        event: "result",
+        result: {
+          conversation_id: "agy-1",
+          status: "SUCCESS",
+          response: answerText,
+          num_turns: 1,
+          usage: { input_tokens: 500, output_tokens: 120, thinking_tokens: 40, cache_read_tokens: 300, total_tokens: 620 },
         },
       }),
+      JSON.stringify({ event: "sandcastle.answering_model", conversation_id: "agy-1", models: [answeringModel] }),
     ],
     initOnlyLines: (requestedModel, answerText) => [
-      JSON.stringify({ type: "init", model: requestedModel }),
-      JSON.stringify({ type: "result", status: "success", response: answerText }),
+      JSON.stringify({ event: "init", conversation_id: "agy-1", init: { model: requestedModel } }),
+      JSON.stringify({ event: "result", result: { conversation_id: "agy-1", status: "SUCCESS", response: answerText } }),
     ],
-    authErrorLines: [
-      JSON.stringify({ type: "init", model: "gemini-4-neon" }),
-      JSON.stringify({ type: "result", status: "error", error: { code: "API_KEY_INVALID", message: "API key not valid" } }),
-    ],
-    modelUnavailableLines: [
-      JSON.stringify({ type: "init", model: "gemini-4-neon" }),
-      `AGY_ERROR ${JSON.stringify({ code: "MODEL_NOT_FOUND", message: "model gemini-4-neon not found" })}`,
-    ],
+    authErrorLines: antigravityTranscript("bad-key"),
+    modelUnavailableLines: antigravityTranscript("bad-model"),
     providerErrorLines: [
-      JSON.stringify({ type: "init", model: "gemini-4-neon" }),
-      JSON.stringify({ type: "result", status: "error", error: { message: "503 backend unavailable" } }),
+      JSON.stringify({ event: "init", conversation_id: "agy-1", init: { model: "gemini-4-neon" } }),
+      JSON.stringify({ event: "result", result: { conversation_id: "agy-1", status: "ERROR", response: "", error: "503 backend unavailable" } }),
     ],
     malformedLines: [
-      JSON.stringify({ type: "init", model: "gemini-4-neon" }),
+      JSON.stringify({ event: "init", conversation_id: "agy-1", init: { model: "gemini-4-neon" } }),
       "<html>502 Bad Gateway</html>",
     ],
     expectedUsage: {
@@ -263,11 +255,11 @@ const HARNESS_FIXTURES: readonly HarnessFixtureSpec[] = [
       outputTokens: 120,
       cacheReadInputTokens: 300,
       cacheCreationInputTokens: 0,
+      reasoningTokens: 40,
       totalTokens: 920,
-      reportedCostUsd: 0.009,
     },
     expectedProbeFlag: "--disable-slash-commands",
-    expectedReviewReadOnlyFlag: "--mode plan",
+    expectedReviewReadOnlyFlag: '"deny":["command(*)","write_file(*)"',
     expectedSchemaFlag: "--json-schema",
     expectedWorkFlag: "--mode auto",
   },

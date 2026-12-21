@@ -16,6 +16,7 @@ import {
   validatePlanClaimContext,
   validatePublishContext,
   validateReportContext,
+  validateSettleContext,
   type DeliveryPlanRecord,
 } from "../src/core/action-stages.ts";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
@@ -37,6 +38,7 @@ describe("action-stages pure core", () => {
       "engineer",
       "publish",
       "report",
+      "settle",
       "preflight",
       "simulate",
       "stack",
@@ -312,6 +314,22 @@ describe("action-stages pure core", () => {
     });
   });
 
+  describe("validateSettleContext", () => {
+    it("accepts the delivery App token and Linear key, and refuses provider and review-app credentials", () => {
+      expect(validateSettleContext({ env: { GITHUB_TOKEN: "dummy-settle", LINEAR_API_KEY: "dummy-linear" } })).toEqual([]);
+      const problems = validateSettleContext({
+        env: {
+          SANDCASTLE_CODEX_API_KEY: "",
+          SANDCASTLE_REVIEW_APP_PRIVATE_KEY: "dummy-review-key",
+          GITHUB_REPORT_TOKEN: "dummy-report",
+        },
+      });
+      expect(problems.some((p) => p.includes("SANDCASTLE_CODEX_API_KEY"))).toBe(true);
+      expect(problems.some((p) => p.includes("SANDCASTLE_REVIEW_APP_PRIVATE_KEY"))).toBe(true);
+      expect(problems.some((p) => p.includes("GITHUB_REPORT_TOKEN"))).toBe(true);
+    });
+  });
+
   describe("parseDeliveryPlan and GitHub output formatting", () => {
     it("round-trips a valid delivery plan and rejects malformed plans", () => {
       const plan: DeliveryPlanRecord = {
@@ -346,6 +364,11 @@ describe("action-stages pure core", () => {
 
       const bad = parseDeliveryPlan({ ...plan, baseSha: "not-a-sha" });
       expect(bad.ok).toBe(false);
+
+      const rejecting = { ...plan, mode: "simulated", simulatedReview: "reject" } as const;
+      expect(parseDeliveryPlan(rejecting)).toEqual({ ok: true, plan: rejecting });
+      expect(parseDeliveryPlan({ ...rejecting, mode: "live" }).ok).toBe(false);
+      expect(parseDeliveryPlan({ ...rejecting, simulatedReview: "maybe" }).ok).toBe(false);
     });
 
     it("escapes error annotations and formats safe multiline GitHub outputs", () => {

@@ -6,7 +6,7 @@
  * - Running from a hostile consumer checkout NEVER loads code, `node_modules`,
  *   prompts, skills, schemas, or config scripts from the consumer workspace.
  * - Tampered released skills fail closed on SHA-256 verification.
- * - All trusted stages (`plan-claim`, `engineer`, `publish`, `report`,
+ * - All trusted stages (`plan-claim`, `engineer`, `publish`, `report`, `settle`,
  *   `preflight`, `simulate`, `stack`) execute cleanly from the released bundle
  *   and enforce their credential boundaries.
  */
@@ -177,7 +177,7 @@ describe("bundled Node 24 JavaScript action", () => {
     expect(prSkillResult.stdout + prSkillResult.stderr).toContain("make-a-pr/SKILL.md does not match its pinned checksum");
   }, 60_000);
 
-  it("chains plan-claim -> engineer -> publish -> report -> stack cleanly in simulated mode with strict isolation", () => {
+  it("chains plan-claim -> engineer -> publish -> report -> settle -> stack cleanly in simulated mode with strict isolation", () => {
     const workspace = join(scratch, "staged-sim");
     const artifacts = join(scratch, "staged-artifacts");
     const outputFile = join(scratch, "github-output.txt");
@@ -244,6 +244,22 @@ describe("bundled Node 24 JavaScript action", () => {
       GITHUB_OUTPUT: outputFile,
     });
     expect(report.status).toBe(0);
+
+    const trackerConfig = /^tracker_config<<SANDCASTLE_EOF\n(.+)\n/m.exec(outputs)?.[1] ?? "";
+    expect(JSON.parse(trackerConfig)).toMatchObject({ type: "github-issues" });
+    const settle = run(workspace, {
+      INPUT_STAGE: "settle",
+      INPUT_MODE: "simulated",
+      INPUT_TICKET: "7",
+      "INPUT_TRACKER-CONFIG": trackerConfig,
+      "INPUT_JOB-RESULTS": JSON.stringify({
+        "plan-claim": { result: "success", outputs: {} },
+        publish: { result: "success", outputs: { published: "true" } },
+        report: { result: "success", outputs: {} },
+      }),
+    });
+    expect(settle.status).toBe(0);
+    expect(settle.stdout).toContain("factory:awaiting-human");
 
     const stack = run(workspace, {
       INPUT_STAGE: "stack",

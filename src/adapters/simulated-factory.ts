@@ -8,6 +8,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseRunnerConfig, type ResolvedRunnerConfig } from "../core/config-schema.ts";
+import type { EngineerRoleScope } from "../core/action-stages.ts";
 import { runTicket, type RunTicketResult } from "../core/delivery-engine.ts";
 import { systemClock, type GitHost, type Notifier } from "../core/engine-ports.ts";
 import type { AgentRunRequest, AgentRunResult } from "../core/git-workspace-port.ts";
@@ -72,6 +73,7 @@ export interface SimulatedRunOptions {
   readonly stopAfterVerify?: boolean;
   readonly stopAfterReview?: boolean;
   readonly stopAfterPrCopy?: boolean;
+  readonly roleScope?: EngineerRoleScope;
   readonly config?: ResolvedRunnerConfig;
   readonly unverifiedImplementModel?: boolean;
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
@@ -326,6 +328,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
       ...(runOptions.stopAfterVerify === undefined ? {} : { stopAfterVerify: runOptions.stopAfterVerify }),
       ...(runOptions.stopAfterReview === undefined ? {} : { stopAfterReview: runOptions.stopAfterReview }),
       ...(runOptions.stopAfterPrCopy === undefined ? {} : { stopAfterPrCopy: runOptions.stopAfterPrCopy }),
+      ...(runOptions.roleScope === undefined ? {} : { roleScope: runOptions.roleScope }),
       ...(runOptions.runUrl === undefined ? {} : { runUrl: runOptions.runUrl }),
     });
 

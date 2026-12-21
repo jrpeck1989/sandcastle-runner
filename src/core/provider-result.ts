@@ -5,6 +5,7 @@
  * A zero exit code is never trusted on its own: every supported CLI can exit 0
  * while reporting an error inside its JSONL stream.
  */
+import { readAntigravityRun } from "./antigravity-stream.ts";
 import type { HarnessId } from "./harness-registry.ts";
 import type { RoleLiveProof } from "./live-proof.ts";
 import { isRecord } from "./primitives.ts";
@@ -94,25 +95,9 @@ const codexFinal = (events: readonly Record<string, unknown>[]): FinalResult | u
   return text === undefined ? undefined : { kind: "answer", text };
 };
 
-const antigravityFinal = (
-  events: readonly Record<string, unknown>[],
-  lines: readonly string[],
-): FinalResult | undefined => {
-  const agyError = lines.find((line) => line.includes("AGY_ERROR"));
-  if (agyError !== undefined) return { kind: "error", text: agyError };
-  const result = events.findLast((event) => event.type === "result");
-  if (result === undefined) return undefined;
-  if (result.status !== "success") {
-    return { kind: "error", text: errorText(result.error ?? result.status) };
-  }
-  const text = str(result.response);
-  const structuredOutput = result.structured_output;
-  if (text === undefined && structuredOutput === undefined) return undefined;
-  return {
-    kind: "answer",
-    text: text ?? JSON.stringify(structuredOutput),
-    ...(structuredOutput !== undefined ? { structuredOutput } : {}),
-  };
+const antigravityFinal = (lines: readonly string[]): FinalResult | undefined => {
+  const { outcome } = readAntigravityRun(lines);
+  return outcome?.kind === "error" ? { kind: "error", text: outcome.message } : outcome;
 };
 
 const opencodeFinal = (events: readonly Record<string, unknown>[]): FinalResult | undefined => {
@@ -147,7 +132,7 @@ export const finalResult = (harness: HarnessId, lines: readonly string[]): Final
     case "codex":
       return codexFinal(events);
     case "antigravity":
-      return antigravityFinal(events, lines);
+      return antigravityFinal(lines);
     case "opencode":
       return opencodeFinal(events);
   }

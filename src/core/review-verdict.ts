@@ -117,7 +117,7 @@ export interface ReviewRoundRecord {
 }
 
 export interface ReviewRecord {
-  readonly status: "approved" | "blocked";
+  readonly status: "approved" | "changes-requested" | "blocked";
   readonly fixCyclesRun: number;
   readonly maxFixCycles: number;
   readonly maxReviewParseRetries: number;

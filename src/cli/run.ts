@@ -1,7 +1,7 @@
 /**
  * Full single-ticket `run` CLI command plus standalone `publish` and `report`
- * stage commands designed to compose cleanly with the 4-job GitHub Actions
- * security boundary (Plan & Claim, Engineer, Publish, Report).
+ * stage commands designed to compose cleanly with the 5-job GitHub Actions
+ * security boundary (Plan & Claim, Engineer, Publish, Report, Settle Ticket).
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";

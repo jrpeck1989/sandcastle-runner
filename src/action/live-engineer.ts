@@ -1,0 +1,512 @@
+/**
+ * Live GitHub Actions Engineer stage runner (`role-scope`: `all`, `implement`,
+ * `review`, `fix`, `pr-writer`).
+ *
+ * Security boundaries enforced here:
+ * - Zero GitHub or issue-tracker credentials reach this job or any container.
+ * - Unpacks `repo-base.bundle` (and prior `candidate.bundle` in provider-separated
+ *   runs) into a disposable bare local origin so `gitWorkspace` retains its full
+ *   isolated-clone, fsck-fetch, tamper-diff, and read-only review protections.
+ * - Checks `.sandcastle/.env` inside the base commit before starting any container.
+ * - Runs each model invocation in a fresh hardened container holding ONLY its
+ *   single provider credential, and every project check in a fresh secret-free
+ *   container (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--network=none`).
+ * - Exports `checkpoint.json`, `candidate.bundle`, `check-evidence.json`, and
+ *   `review-record.json` into `artifact-dir` for downstream stages (`Publish`).
+ */
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { createContainerSandboxRunner, hostContainerUser } from "../adapters/agent-container.ts";
+import { exportCandidateBundle, unpackEngineerOrigin } from "../adapters/candidate-bundle.ts";
+import { createContainerCheckRunner, createContainerCliExec } from "../adapters/check-container.ts";
+import { git, gitTry } from "../adapters/git.ts";
+import { gitWorkspace } from "../adapters/git-workspace.ts";
+import { agentRunner } from "../adapters/local-profile.ts";
+import { createLiveSandboxProbe } from "../adapters/preflight-probes.ts";
+import { removeTree } from "../adapters/remove-tree.ts";
+import { loadBundledSkills } from "../adapters/skills-loader.ts";
+import type { CliResult } from "../cli/index.ts";
+import {
+  checkProviderMatchesScope,
+  errorCommand,
+  parseTicketContext,
+  rolesForEngineerScope,
+  type DeliveryPlanRecord,
+  type EngineerRoleScope,
+  type TicketContextRecord,
+} from "../core/action-stages.ts";
+import { containerCliEnvironment } from "../core/check-container.ts";
+import type { CheckOutcome } from "../core/check-outcome.ts";
+import {
+  parseCheckpointRecord,
+  type CheckpointRecord,
+  type CheckpointStore,
+} from "../core/checkpoint.ts";
+import { brandLiveWriter, validateParentSpecification } from "../core/claim-gate.ts";
+import type { ResolvedRunnerConfig } from "../core/config-schema.ts";
+import { allProviderCredentialNames } from "../core/credential-guard.ts";
+import { runTicket, type RunTicketResult } from "../core/delivery-engine.ts";
+import { checkSandboxEnvFile } from "../core/env-guard.ts";
+import type { HarnessId } from "../core/harness-registry.ts";
+import {
+  DEFAULT_QUEUE_POLICY,
+  queuePolicyFromConfig,
+  type IssueTrackerWriter,
+  type QueueSnapshot,
+  type ReadOnlyIssueTracker,
+  type TrackedTicket,
+} from "../core/issue-tracker.ts";
+import { liveHostEnvForHarnesses } from "../core/live-preflight.ts";
+import { createLiveProofAuthority } from "../core/live-proof.ts";
+import { loaded } from "../core/pull-evidence.ts";
+import { redactSecrets, secretValuesFrom } from "../core/redaction.ts";
+import type { ReviewRecord } from "../core/review-verdict.ts";
+import { DEFAULT_SANDBOX_IMAGE } from "../core/sandbox-policy.ts";
+import { finishEngineerJob } from "./engineer-result.ts";
+
+type HostEnv = Readonly<Record<string, string | undefined>>;
+
+const RUNTIME_QUERY_MS = 20_000;
+
+export interface LiveEngineerOptions {
+  readonly cwd: string;
+  readonly env: HostEnv;
+  readonly config: ResolvedRunnerConfig;
+  readonly plan: DeliveryPlanRecord | undefined;
+  readonly roleScope: EngineerRoleScope;
+  readonly provider?: HarnessId;
+  readonly artifactDir?: string;
+  readonly writeOutputs: (outputs: Readonly<Record<string, string>>) => void;
+}
+
+const writeJsonAtomic = (filePath: string, value: unknown): void => {
+  mkdirSync(resolve(filePath, ".."), { recursive: true });
+  const tempPath = `${filePath}.${randomBytes(6).toString("hex")}.tmp`;
+  writeFileSync(tempPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  renameSync(tempPath, filePath);
+};
+
+const readCheckpointJsonFile = (
+  checkpointPath: string,
+): { readonly ok: true; readonly record: CheckpointRecord } | { readonly ok: false; readonly reason: string } => {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(checkpointPath, "utf8")) as unknown;
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `Invalid JSON in checkpoint.json: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  return parseCheckpointRecord(raw);
+};
+
+const createArtifactCheckpointStore = (checkpointPath: string): CheckpointStore => ({
+  load: () => {
+    if (!existsSync(checkpointPath)) return Promise.resolve(null);
+    const parsed = readCheckpointJsonFile(checkpointPath);
+    if (!parsed.ok) return Promise.reject(new Error(`Invalid checkpoint at ${checkpointPath}: ${parsed.reason}`));
+    return Promise.resolve(parsed.record);
+  },
+  save: (record) => {
+    writeJsonAtomic(checkpointPath, record);
+    return Promise.resolve();
+  },
+  clear: () => {
+    rmSync(checkpointPath, { force: true });
+    return Promise.resolve();
+  },
+});
+
+const createOfflineTicketTracker = (
+  trackerType: ResolvedRunnerConfig["tracker"]["type"],
+  repositoryId: string,
+  context: TicketContextRecord,
+): ReadOnlyIssueTracker => {
+  const trackedTicket: TrackedTicket = {
+    id: context.ticket.id,
+    displayId: context.ticket.displayId,
+    title: context.ticket.title,
+    body: context.ticket.body,
+    ...(context.ticket.url === undefined ? {} : { url: context.ticket.url }),
+    state: context.ticket.state,
+    labels: context.ticket.labels,
+    parentId: context.ticket.parentId,
+    subIssueCount: 0,
+    blockedBy: { status: "loaded", items: [] },
+    blocking: { status: "loaded", items: [] },
+  };
+  return {
+    trackerType,
+    readQueueSnapshot: (readOptions = {}): Promise<QueueSnapshot> => {
+      const explicitTicketId = readOptions.explicitTicketId ?? null;
+      return Promise.resolve({
+        trackerType,
+        scope: repositoryId,
+        policy: readOptions.policy ?? DEFAULT_QUEUE_POLICY,
+        tickets: [trackedTicket],
+        explicit:
+          explicitTicketId === null
+            ? null
+            : explicitTicketId === trackedTicket.id
+              ? { id: trackedTicket.id, displayId: trackedTicket.displayId, status: "found" }
+              : { id: explicitTicketId, displayId: explicitTicketId, status: "not-found" },
+        defaultBranch: loaded(context.defaultBranch),
+        pulls: loaded([]),
+        stacks: loaded([]),
+      });
+    },
+    readParentSpec: (parentId) =>
+      Promise.resolve(context.parent !== null && context.parent.id === parentId ? context.parent : null),
+    readComments: (ticketId) =>
+      Promise.resolve(ticketId === context.ticket.id ? context.comments : []),
+  };
+};
+
+const createProbeDir = async (workDir: string): Promise<string> => {
+  const dir = mkdtempSync(join(workDir, "probe-"));
+  await git(["-c", "core.hooksPath=/dev/null", "init", "--quiet", dir], { cwd: workDir });
+  writeFileSync(join(dir, "AGENTS.md"), "# Preflight\n\nThis directory is only a connection test. Do not change anything.\n");
+  return dir;
+};
+
+const redactJson = <T>(value: T, secrets: readonly string[]): T =>
+  JSON.parse(redactSecrets(JSON.stringify(value), secrets)) as T;
+
+const extractCheckOutcome = (result: RunTicketResult): CheckOutcome | undefined => {
+  if (result.outcome === "refused") return undefined;
+  return result.check ?? undefined;
+};
+
+const extractReviewRecord = (result: RunTicketResult, config: ResolvedRunnerConfig): ReviewRecord | undefined => {
+  if (result.outcome === "approved" || result.outcome === "published" || result.outcome === "needs-fix") {
+    return result.review;
+  }
+  if (result.outcome === "blocked" || result.outcome === "ready-for-review") {
+    if (result.review !== undefined) return result.review;
+    const rs = result.checkpoint?.reviewState;
+    if (rs !== undefined) {
+      return {
+        status: rs.approvedEvidence !== undefined ? "approved" : result.outcome === "blocked" ? "blocked" : "changes-requested",
+        fixCyclesRun: rs.fixCyclesRun,
+        maxFixCycles: config.maxFixCycles,
+        maxReviewParseRetries: config.maxReviewParseRetries,
+        rounds: rs.rounds,
+        remainingFindings: rs.outstandingFindings,
+      };
+    }
+  }
+  return undefined;
+};
+
+/** Executes the live Engineer stage inside hardened containers with zero GitHub credentials. */
+export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<CliResult> => {
+  const { cwd, env, config, plan, roleScope, provider, artifactDir, writeOutputs } = options;
+  const secrets = secretValuesFrom(env);
+
+  const failClosed = (message: string): CliResult => {
+    writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    const safe = redactSecrets(message, secrets);
+    return { exitCode: 1, stdout: errorCommand(safe), stderr: `${safe}\n` };
+  };
+
+  if (artifactDir === undefined || artifactDir.trim() === "") {
+    return failClosed("Live Engineer requires INPUT_ARTIFACT-DIR pointing to the plan/stage artifact directory.");
+  }
+  const outDir = resolve(cwd, artifactDir);
+
+  if (plan === undefined) {
+    return failClosed("Live Engineer requires a validated delivery-plan.json (pass INPUT_PLAN-PATH).");
+  }
+  if (!plan.shouldRun || plan.ticketId === undefined || plan.branch === undefined || plan.baseBranch === undefined || plan.baseSha === undefined) {
+    return failClosed("Delivery plan is missing ticketId, branch, baseBranch, or baseSha (or shouldRun is false).");
+  }
+
+  const checkCommand = config.checks.command?.trim() ?? "";
+  if (checkCommand === "") {
+    return failClosed("Missing checks.command in sandcastle-runner configuration.");
+  }
+
+  if (provider !== undefined) {
+    const scopeProblems = checkProviderMatchesScope(provider, roleScope, config);
+    if (scopeProblems.length > 0) {
+      return failClosed(scopeProblems.join(" "));
+    }
+  }
+
+  const ticketContextPath = join(outDir, "ticket-context.json");
+  if (!existsSync(ticketContextPath)) {
+    return failClosed(`Missing ticket-context.json at "${ticketContextPath}". Plan & Claim must export ticket context for live Engineer.`);
+  }
+  let rawTicketContext: unknown;
+  try {
+    rawTicketContext = JSON.parse(readFileSync(ticketContextPath, "utf8")) as unknown;
+  } catch (error) {
+    return failClosed(`Invalid JSON in ticket-context.json: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const parsedContext = parseTicketContext(rawTicketContext);
+  if (!parsedContext.ok) {
+    return failClosed(`Invalid ticket-context.json: ${parsedContext.reason}`);
+  }
+  const ticketContext = parsedContext.context;
+  if (ticketContext.ticket.id !== plan.ticketId) {
+    return failClosed(
+      `Ticket context ID "${ticketContext.ticket.id}" does not match delivery plan ticket "${plan.ticketId}".`,
+    );
+  }
+  const parentCheck = validateParentSpecification(ticketContext.parent);
+  if (!parentCheck.ok) {
+    return failClosed(`Refused live Engineer: ${parentCheck.reason}`);
+  }
+
+  const checkpointPath = join(outDir, "checkpoint.json");
+  const candidateBundlePath = join(outDir, "candidate.bundle");
+  let expectedPriorHead: string | undefined;
+
+  if (roleScope === "review" || roleScope === "fix" || roleScope === "pr-writer") {
+    if (!existsSync(checkpointPath)) {
+      return failClosed(`Role scope "${roleScope}" requires a prior checkpoint.json in "${outDir}".`);
+    }
+    if (!existsSync(candidateBundlePath)) {
+      return failClosed(`Role scope "${roleScope}" requires a prior candidate.bundle in "${outDir}".`);
+    }
+    const parsedCp = readCheckpointJsonFile(checkpointPath);
+    if (!parsedCp.ok) {
+      return failClosed(`Invalid prior checkpoint.json: ${parsedCp.reason}`);
+    }
+    if (parsedCp.record.headSha === null) {
+      return failClosed(`Prior checkpoint.json for role scope "${roleScope}" has null headSha.`);
+    }
+    expectedPriorHead = parsedCp.record.headSha;
+  }
+
+  const runtime = config.container.runtime;
+  const image = config.container.image ?? DEFAULT_SANDBOX_IMAGE;
+  const effectiveConfig: ResolvedRunnerConfig = { ...config, container: { ...config.container, runtime, image } };
+  const exec = createContainerCliExec();
+  const info = await exec({
+    command: runtime,
+    args: ["info"],
+    env: containerCliEnvironment(env),
+    timeoutMs: RUNTIME_QUERY_MS,
+  });
+  if (info.exitCode !== 0) {
+    return failClosed(
+      `${runtime} is not available for live Engineer: ${info.error ?? (info.lines.slice(-1).join("") || "`info` failed")}.`,
+    );
+  }
+
+  const workDir = mkdtempSync(join(tmpdir(), "sandcastle-live-engineer-"));
+  try {
+    const unpacked = await unpackEngineerOrigin({
+      workDir,
+      baseBundlePath: join(outDir, "repo-base.bundle"),
+      baseBranch: plan.baseBranch,
+      baseSha: plan.baseSha,
+      ...(existsSync(candidateBundlePath)
+        ? {
+            candidateBundlePath,
+            branch: plan.branch,
+            ...(expectedPriorHead === undefined ? {} : { expectedHeadSha: expectedPriorHead }),
+          }
+        : {}),
+    });
+    if (!unpacked.ok) {
+      return failClosed(unpacked.reason);
+    }
+
+    // Refuse any forbidden secret/host key inside the consumer repository's `.sandcastle/.env` before starting any container.
+    const bundledSandboxEnv = await gitTry(["-c", "core.hooksPath=/dev/null", "show", `${plan.baseSha}:.sandcastle/.env`], {
+      cwd: unpacked.originDir,
+    });
+    if (bundledSandboxEnv.code === 0) {
+      const envProblems = checkSandboxEnvFile(bundledSandboxEnv.stdout, effectiveConfig.registry);
+      if (envProblems.length > 0) {
+        return failClosed(envProblems.join(" "));
+      }
+    }
+
+    const instructions = await gitTry(["-c", "core.hooksPath=/dev/null", "show", `${plan.baseSha}:AGENTS.md`], {
+      cwd: unpacked.originDir,
+    });
+
+    const scopedRoles = rolesForEngineerScope(roleScope, effectiveConfig);
+    const activeHarnesses = [
+      ...new Set(
+        scopedRoles
+          .map((role) => effectiveConfig.roles[role]?.harness)
+          .filter((h): h is HarnessId => h !== undefined),
+      ),
+    ];
+    const hostEnv = liveHostEnvForHarnesses(env, activeHarnesses, effectiveConfig.registry);
+    // Strip provider secrets from process.env once captured in hostEnv so git/container CLIs never inherit them.
+    if (env === process.env) {
+      for (const name of allProviderCredentialNames(effectiveConfig.registry)) {
+        Reflect.deleteProperty(process.env, name);
+      }
+    }
+
+    const user = hostContainerUser();
+    const sandboxRunner = createContainerSandboxRunner({
+      runtime,
+      exec,
+      hostEnv: env,
+      ...(user === undefined ? {} : { user }),
+    });
+    const checkRunner = createContainerCheckRunner({
+      runtime,
+      image,
+      exec,
+      hostEnv: env,
+      resources: effectiveConfig.container.resources,
+      selinuxLabel: runtime === "podman",
+      ...(user === undefined ? {} : { user }),
+    });
+
+    const probeDir = await createProbeDir(workDir);
+    const authority = createLiveProofAuthority("live-sandbox-adapter");
+    const probe = createLiveSandboxProbe({
+      repoDir: probeDir,
+      config: effectiveConfig,
+      runner: sandboxRunner,
+      branchPrefix: "probe",
+      authority,
+    });
+
+    const policy = queuePolicyFromConfig(effectiveConfig);
+    const tracker = createOfflineTicketTracker(effectiveConfig.tracker.type, plan.repositoryId, ticketContext);
+    // Engineer holds ZERO GitHub/Linear credentials; stage labels are updated only by Plan & Claim / Publish / Report.
+    const noopWriter: IssueTrackerWriter = {
+      setStage: (ticketId, stage) =>
+        Promise.resolve({ ticketId, stage, changed: false, addedLabels: [], removedLabels: [] }),
+      postHandover: (ticketId) => Promise.resolve({ ticketId }),
+    };
+    const checkpoints = createArtifactCheckpointStore(checkpointPath);
+    const planBase = { branch: plan.baseBranch, sha: plan.baseSha };
+
+    const result = await runTicket({
+      mode: "live",
+      repositoryId: plan.repositoryId,
+      ticketId: plan.ticketId,
+      runId: plan.runId,
+      config: effectiveConfig,
+      queuePolicy: policy,
+      roleScope,
+      stopAfterPrCopy:
+        roleScope === "all" ||
+        roleScope === "pr-writer" ||
+        (roleScope === "review" && effectiveConfig.prCopyMode === "deterministic"),
+      tracker,
+      writer: brandLiveWriter(noopWriter),
+      verifyLiveProof: authority.verifyPreflightProof,
+      workspace: gitWorkspace({
+        repoDir: unpacked.repoDir,
+        worktreeRoot: join(workDir, "worktrees"),
+        branchPrefix: policy.branchPrefix,
+        checkCommand,
+        checkLimitMs: effectiveConfig.checks.timeoutMs,
+        checkRunner,
+        runAgent: agentRunner(effectiveConfig, sandboxRunner),
+      }),
+      checkpoints,
+      secrets,
+      preflight: {
+        kind: "run",
+        hostEnv,
+        probe,
+        verifyRoleProof: authority.verifyRoleProof,
+        mintPreflightProof: authority.mintPreflightProof,
+      },
+      prompt: {
+        skills: loadBundledSkills(),
+        checkCommand,
+        ...(instructions.code === 0 ? { repoInstructions: instructions.stdout } : {}),
+      },
+      selectTicket: (snapshot, ticketId) => {
+        const ticket = snapshot.tickets.find((candidate) => candidate.id === ticketId);
+        if (ticket === undefined) {
+          return { ok: false, reason: `Planned ticket "${ticketId}" was not found in ticket-context.json.` };
+        }
+        return { ok: true, ticket, base: planBase };
+      },
+    });
+
+    // Ensure final checkpoint is persisted in artifact-dir.
+    const finalCheckpoint: CheckpointRecord | undefined =
+      result.outcome !== "refused" ? result.checkpoint : undefined;
+    if (finalCheckpoint !== undefined) {
+      writeJsonAtomic(checkpointPath, finalCheckpoint);
+    }
+
+    const succeeded =
+      result.outcome === "approved" ||
+      result.outcome === "ready-for-review" ||
+      result.outcome === "needs-fix" ||
+      result.outcome === "published";
+
+    // Export candidate.bundle whenever the branch exists in local origin (required on every non-refused success).
+    const branchRefCheck = await gitTry(
+      ["-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "--quiet", `refs/heads/${plan.branch}^{commit}`],
+      { cwd: unpacked.originDir },
+    );
+    if (branchRefCheck.code === 0) {
+      const exported = await exportCandidateBundle({
+        originDir: unpacked.originDir,
+        branch: plan.branch,
+        bundlePath: candidateBundlePath,
+      });
+      if (!exported.ok && succeeded) {
+        return failClosed(`Failed to export candidate.bundle: ${exported.reason}`);
+      }
+    } else if (succeeded) {
+      return failClosed(`Expected branch "${plan.branch}" was not present in Engineer origin after ${roleScope}.`);
+    }
+
+    // Write check evidence when this scope ran verification checks (`all`, `implement`, `fix`),
+    // preserving prior verified check evidence during read-only `review` / `pr-writer` jobs.
+    const checkEvidencePath = join(outDir, "check-evidence.json");
+    const ranChecksInScope = roleScope === "all" || roleScope === "implement" || roleScope === "fix";
+    const check = extractCheckOutcome(result);
+    if (ranChecksInScope || !existsSync(checkEvidencePath)) {
+      const headSha = result.outcome === "refused" ? null : result.head;
+      writeJsonAtomic(
+        checkEvidencePath,
+        redactJson(
+          {
+            outcome: result.outcome,
+            roleScope,
+            provider: provider ?? plan.providerTopology.singleProvider ?? effectiveConfig.roles.implement.harness,
+            branch: plan.branch,
+            baseBranch: plan.baseBranch,
+            baseSha: plan.baseSha,
+            headSha,
+            checkCommand,
+            ...(check === undefined ? {} : { check }),
+          },
+          secrets,
+        ),
+      );
+    }
+
+    // Write review record whenever review state exists.
+    const review = extractReviewRecord(result, effectiveConfig);
+    if (review !== undefined) {
+      writeJsonAtomic(join(outDir, "review-record.json"), redactJson(review, secrets));
+    }
+
+    const approved = result.outcome === "approved" || result.outcome === "published";
+    const needsFix = result.outcome === "needs-fix";
+    writeOutputs({
+      outcome: result.outcome,
+      approved: approved ? "true" : "false",
+      needs_fix: needsFix ? "true" : "false",
+      checkpoint_path: existsSync(checkpointPath) ? checkpointPath : "",
+    });
+
+    return finishEngineerJob({ result, roleScope, env, secrets, labels: policy.labels });
+  } finally {
+    removeTree(workDir);
+  }
+};
