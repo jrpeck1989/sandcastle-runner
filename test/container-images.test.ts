@@ -25,7 +25,7 @@ const EMUDHRA_CA_MIN_VERSION = "20250419~deb12u2";
 const CONVENIENCE_BASE_PREFIXES: Readonly<Record<ConvenienceImageVariant, string>> = {
   node24: "node:24-bookworm-slim@sha256:",
   python: "python:3.13-slim-bookworm@sha256:",
-  go: "golang:1.24-bookworm@sha256:",
+  go: "golang:1.27-bookworm@sha256:",
 };
 
 describe("harness-binaries multi-arch Dockerfile", () => {
