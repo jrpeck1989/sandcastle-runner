@@ -272,7 +272,7 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
       } else if (step.run !== undefined) {
         const outputFile = join(temp, "github-output");
         writeFileSync(outputFile, "");
-        execFileSync("bash", ["-e", "-c", step.run], { cwd: temp, env: { PATH: process.env.PATH, ...env, GITHUB_OUTPUT: outputFile } });
+        execFileSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", "-c", step.run], { cwd: temp, env: { PATH: process.env.PATH, ...env, GITHUB_OUTPUT: outputFile } });
         outputs = Object.fromEntries(
           readFileSync(outputFile, "utf8")
             .split("\n")
