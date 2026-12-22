@@ -544,8 +544,8 @@ describe("role-scoped delivery engine (provider-separated workflow)", () => {
     expect(res.outcome).toBe("refused");
   });
 
-  it("fails closed as blocked when rereview still rejects after fix even if maxFixCycles > 1", async () => {
-    const config = makeMultiProviderConfig("deterministic");
+  it.each([1, 2, 3, 5])("hands a rejected re-review back to Fix until maxFixCycles=%i or the 3 workflow rounds run out, then blocks", async (maxFixCycles) => {
+    const config = { ...makeMultiProviderConfig("deterministic"), maxFixCycles };
     const checkpoints = createInMemoryCheckpointStore();
     const tracker = createSimulatedTracker({
       scope: "example-org/example-repo",
@@ -674,14 +674,20 @@ describe("role-scoped delivery engine (provider-separated workflow)", () => {
     expect(
       (await runTicket({ ...baseDeps, roleScope: "review", preflight: { kind: "run", hostEnv: { SANDCASTLE_CLAUDE_API_KEY: "dummy-claude" }, probe: makeSimProbe() } })).outcome,
     ).toBe("needs-fix");
-    expect(
-      (await runTicket({ ...baseDeps, roleScope: "fix", preflight: { kind: "run", hostEnv: { SANDCASTLE_OPENROUTER_API_KEY: "dummy-or" }, probe: makeSimProbe() } })).outcome,
-    ).toBe("ready-for-review");
-    const rereview = await runTicket({
-      ...baseDeps,
-      roleScope: "review",
-      preflight: { kind: "run", hostEnv: { SANDCASTLE_CLAUDE_API_KEY: "dummy-claude" }, probe: makeSimProbe() },
-    });
-    expect(rereview.outcome).toBe("blocked");
+    const outcomes: string[] = [];
+    let rereview;
+    do {
+      expect(
+        (await runTicket({ ...baseDeps, roleScope: "fix", preflight: { kind: "run", hostEnv: { SANDCASTLE_OPENROUTER_API_KEY: "dummy-or" }, probe: makeSimProbe() } })).outcome,
+      ).toBe("ready-for-review");
+      rereview = await runTicket({
+        ...baseDeps,
+        roleScope: "review",
+        preflight: { kind: "run", hostEnv: { SANDCASTLE_CLAUDE_API_KEY: "dummy-claude" }, probe: makeSimProbe() },
+      });
+      outcomes.push(rereview.outcome);
+    } while (rereview.outcome === "needs-fix" && outcomes.length < 10);
+    const expected = { 1: ["blocked"], 2: ["needs-fix", "blocked"], 3: ["needs-fix", "needs-fix", "blocked"], 5: ["needs-fix", "needs-fix", "blocked"] };
+    expect(outcomes).toEqual(expected[maxFixCycles as keyof typeof expected]);
   });
 });

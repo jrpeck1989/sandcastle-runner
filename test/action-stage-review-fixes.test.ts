@@ -330,8 +330,8 @@ describe("simulated review rejection (#22)", () => {
     expect(rejected.summary).toContain("Suggested fix:");
   }, 60_000);
 
-  it("sends the first separate review to Fix, then ends the re-review unapproved without failing the job", async () => {
-    const { planned, engineer } = await planWith(separated);
+  it("sends the first separate review to Fix, then ends the last re-review unapproved without failing the job", async () => {
+    const { planned, engineer } = await planWith({ ...separated, maxFixCycles: 1 });
     expect(planned.exitCode).toBe(0);
     expect(await engineer("implement")).toMatchObject({ exitCode: 0, outcome: "ready-for-review", approved: "false" });
     expect(await engineer("review")).toMatchObject({ exitCode: 0, outcome: "needs-fix", approved: "false", needsFix: "true" });

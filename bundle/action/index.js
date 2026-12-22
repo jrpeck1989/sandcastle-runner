@@ -82428,6 +82428,9 @@ var planProviderTopology = (config2) => {
     }
   };
 };
+var PROVIDER_SEPARATED_MAX_FIX_CYCLES = 3;
+var fixCyclesForScope = (roleScope, configured) => roleScope === "all" ? configured : Math.min(configured, PROVIDER_SEPARATED_MAX_FIX_CYCLES);
+var fixCycleLimitWarning = (topology, maxFixCycles) => topology.mode === "provider-separated" && maxFixCycles > PROVIDER_SEPARATED_MAX_FIX_CYCLES ? `maxFixCycles is ${String(maxFixCycles)}, but a delivery whose roles use different providers runs at most ${String(PROVIDER_SEPARATED_MAX_FIX_CYCLES)} fix cycles.` : void 0;
 var validatePlanClaimContext = (input) => {
   const registry = input.registry ?? getDefaultRegistry();
   const problems = [];
@@ -86704,7 +86707,7 @@ var runTicket = async (deps) => {
       };
     }
     const activeSession = session2;
-    const maxFixCycles = deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles;
+    const maxFixCycles = fixCyclesForScope(roleScope, deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles);
     const maxReviewParseRetries = deps.config.maxReviewParseRetries;
     const reviewStructuredMode = deps.config.registry.harnesses[reviewAssignment.harness].structuredOutput;
     const reviewOutputSchema = reviewStructuredMode === "native-json-schema" ? REVIEW_VERDICT_JSON_SCHEMA : void 0;
@@ -87349,7 +87352,7 @@ var runTicket = async (deps) => {
           reviewState: currentReviewState()
         });
         if (roleScope === "review") {
-          if (fixCyclesRun === 0 && fixCyclesRun < maxFixCycles && outstandingFindings.length > 0) {
+          if (fixCyclesRun < maxFixCycles && outstandingFindings.length > 0) {
             const needsFixReview = buildReviewRecord2("changes-requested");
             return {
               outcome: "needs-fix",
@@ -87383,7 +87386,7 @@ var runTicket = async (deps) => {
           return await parkReviewBlock([
             {
               code: deps.fixBudget?.exhaustedCode ?? "review-exhausted",
-              detail: `review did not approve after ${String(fixCyclesRun)} fix cycle(s); remaining findings: ${remainingIds}`
+              detail: `review did not approve after ${String(fixCyclesRun)} / ${String(maxFixCycles)} fix cycle(s); remaining findings: ${remainingIds}`
             }
           ]);
         }
@@ -89044,8 +89047,8 @@ var createSimulatedFactory = async (options = {}) => {
     const hostEnv = runOptions.hostEnv ?? dummyHostEnvForConfig(effectiveConfig);
     const repoInstructionsPath = join16(project3.repoDir, "AGENTS.md");
     const repoInstructions = existsSync8(repoInstructionsPath) ? readFileSync6(repoInstructionsPath, "utf8") : void 0;
-    let reviewCallIndex = 0;
-    let fixCycleIndex = 0;
+    let reviewCallIndex = runOptions.priorFixCycles ?? 0;
+    let fixCycleIndex = runOptions.priorFixCycles ?? 0;
     const usage = createUsageRecorder(effectiveConfig);
     const runId = runOptions.runId ?? `sim-run-${String(runCounter)}`;
     const baseWorkspace = gitWorkspace({
@@ -93404,6 +93407,8 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
 ` };
   }
   const topology = planProviderTopology(config2);
+  const fixCycleLimit = fixCycleLimitWarning(topology, config2.maxFixCycles);
+  const fixCycleNotice = fixCycleLimit === void 0 ? "" : annotationCommand("warning", fixCycleLimit);
   const skills = loadBundledSkills();
   const policyDigest = computePolicyDigest({
     config: config2,
@@ -93441,7 +93446,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       writeConfigSnapshot(resolve11(planPath2, ".."), loadedConfig.sourcePath);
     }
     writeOutputs(env, planOutputs(plan2, config2, planPath2));
-    return { exitCode: 0, stdout: `${JSON.stringify(plan2, null, 2)}
+    return { exitCode: 0, stdout: `${fixCycleNotice}${JSON.stringify(plan2, null, 2)}
 `, stderr: "" };
   }
   const token = (env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "").trim();
@@ -93598,26 +93603,29 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   }
   await tracker.setStage(selected.id, "implementing");
   writeOutputs(env, planOutputs(plan, config2, planPath));
-  return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}
+  return { exitCode: 0, stdout: `${fixCycleNotice}${JSON.stringify(plan, null, 2)}
 `, stderr: "" };
 };
-var priorCheckpointStage = (cwd, artifactDir) => {
-  if (artifactDir === void 0) return void 0;
+var readPriorFixCycles = (cwd, artifactDir) => {
+  if (artifactDir === void 0) return 0;
   const path2 = join23(resolve11(cwd, artifactDir), "checkpoint.json");
-  if (!existsSync14(path2)) return void 0;
+  if (!existsSync14(path2)) return 0;
   const parsed = parseCheckpointRecord(JSON.parse(readFileSync12(path2, "utf8")));
-  return parsed.ok ? parsed.record.stage : void 0;
+  return parsed.ok ? parsed.record.reviewState?.fixCyclesRun ?? 0 : 0;
 };
-var runRejectedSimulation = async (factory, ticketId, roleScope, isRereview) => {
-  const runScope = (scope5, config2 = factory.config) => factory.run({ ticketId, behaviour: "complete", reviewerBehaviour: "exhaust-fixes", roleScope: scope5, config: config2 });
-  if (roleScope === "review" && isRereview) return runScope("all", { ...factory.config, maxFixCycles: 1 });
+var runRejectedSimulation = async (factory, ticketId, roleScope, priorFixCycles) => {
+  const runScope = (scope5, priorCycles = 0) => factory.run({ ticketId, behaviour: "complete", reviewerBehaviour: "exhaust-fixes", roleScope: scope5, priorFixCycles: priorCycles });
   if (roleScope === "all" || roleScope === "pr-writer") return runScope("all");
   let result2 = await runScope("implement");
-  const laterRoles = { implement: [], review: ["review"], fix: ["review", "fix"] };
-  for (const role of laterRoles[roleScope]) {
+  if (roleScope === "implement") return result2;
+  const replay = [];
+  for (let after3 = 0; after3 < priorFixCycles; after3 += 1) replay.push({ role: "review", after: after3 }, { role: "fix", after: after3 });
+  replay.push({ role: "review", after: priorFixCycles });
+  if (roleScope === "fix") replay.push({ role: "fix", after: priorFixCycles });
+  for (const { role, after: after3 } of replay) {
     if (result2.outcome === "refused" || result2.outcome === "blocked") break;
     await factory.tracker.setStage(ticketId, null);
-    result2 = await runScope(role);
+    result2 = await runScope(role, after3);
   }
   return result2;
 };
@@ -93665,7 +93673,7 @@ var runEngineerStage = async ({ cwd, env }) => {
     });
     try {
       const ticketId = ticketInput ?? plan?.ticketId ?? SIMULATED_ISSUE_ID;
-      const result2 = plan?.simulatedReview === "reject" ? await runRejectedSimulation(factory, ticketId, roleScope, priorCheckpointStage(cwd, artifactDir) === "fixed") : await factory.run({
+      const result2 = plan?.simulatedReview === "reject" ? await runRejectedSimulation(factory, ticketId, roleScope, readPriorFixCycles(cwd, artifactDir)) : await factory.run({
         ticketId,
         behaviour: "complete",
         reviewerBehaviour: "approve-first",
