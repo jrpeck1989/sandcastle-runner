@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveLabelVocabulary } from "../src/core/issue-tracker.ts";
-import { decideSettlement, parseSettleJobs, renderSettleHandover, type SettleJobs } from "../src/core/settle-ticket.ts";
+import { decideSettlement, fixCyclesStarted, parseSettleJobs, renderSettleHandover, type SettleJobs } from "../src/core/settle-ticket.ts";
 
 const PR_URL = "https://github.com/example-org/example-repo/pull/41";
 const RUN_URL = "https://github.com/example-org/example-repo/actions/runs/99/attempts/1";
@@ -201,6 +201,84 @@ describe("renderSettleHandover", () => {
   it("never uses a keyword that would close the ticket", () => {
     for (const overrides of [{ report: failure }, { publish: failure, report: SKIPPED }, { publish: SKIPPED, report: SKIPPED }]) {
       expect(render(overrides)).not.toMatch(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:#|https?:)/i);
+    }
+  });
+});
+
+describe("fixCyclesStarted", () => {
+  const ended = (result: string, outputs: Record<string, string> = {}) => ({ result, outputs });
+
+  it("reads a single-provider job's own count, even when that job failed", () => {
+    expect(fixCyclesStarted(jobs({ "engineer-claude": ended("failure", { fix_cycles_run: "2" }) }))).toBe(2);
+  });
+
+  /** Fix rounds of a provider-separated delivery. A job that ended before its fix began reports "0", or nothing at all. */
+  const rounds = (...fixes: readonly ReturnType<typeof ended>[]) =>
+    jobs({
+      "engineer-claude": SKIPPED,
+      "engineer-implement-claude": ended("success"),
+      "engineer-review-codex": ended("success", { needs_fix: "true" }),
+      "engineer-fix-codex": SKIPPED,
+      ...Object.fromEntries(fixes.map((job, index) => [`engineer-fix-${index === 0 ? "" : `${String(index + 1)}-`}claude`, job])),
+      ...Object.fromEntries(fixes.map((_job, index) => [`engineer-rereview-${index === 0 ? "" : `${String(index + 1)}-`}codex`, ended("success", { needs_fix: "true" })])),
+    });
+  const fixed = ended("success", { fix_cycles_run: "1" });
+
+  it.each([
+    ["no round", [], 0],
+    ["one round", [fixed], 1],
+    ["two rounds", [fixed, fixed], 2],
+    ["three rounds", [fixed, fixed, fixed], 3],
+    ["a fix that failed in round 2", [fixed, ended("failure", { fix_cycles_run: "1" })], 2],
+    ["a fix that was cancelled in round 3", [fixed, fixed, ended("cancelled", { fix_cycles_run: "1" })], 3],
+    ["round 2 failing before its fix began", [fixed, ended("failure", { fix_cycles_run: "0" })], 1],
+    ["round 2 failing before the runner began", [fixed, ended("failure")], 1],
+    ["round 3 cancelled while it waited", [fixed, fixed, ended("cancelled")], 2],
+    ["a cancel before any fix", [ended("cancelled"), ended("cancelled"), ended("cancelled")], 0],
+  ] as const)("charges only the fixes that started: %s", (_name, fixes, count) => {
+    expect(fixCyclesStarted(rounds(...fixes))).toBe(count);
+  });
+
+  it("charges nothing when a single-provider job never got as far as the runner", () => {
+    expect(fixCyclesStarted(jobs({ "engineer-claude": ended("cancelled") }))).toBe(0);
+    expect(fixCyclesStarted(jobs({ "engineer-claude": SKIPPED }))).toBe(0);
+  });
+
+  it("does not guess when a job that succeeded did not report its fixes", () => {
+    expect(fixCyclesStarted(jobs())).toBeNull();
+    expect(fixCyclesStarted(rounds(fixed, ended("success")))).toBeNull();
+  });
+});
+
+describe("a stack drain that could not save the fix budget", () => {
+  const failed = { "stack-record": { result: "failure", outputs: {} } };
+  const comment = (overrides: Record<string, unknown>) => {
+    const settlement = decideSettlement(jobs(overrides));
+    if (settlement.stage !== "blocked") throw new Error("the ticket was released");
+    return renderSettleHandover(settlement, { displayId: "#7", labels: resolveLabelVocabulary(), secrets: [] });
+  };
+
+  it("blocks a delivered ticket instead of releasing it", () => {
+    expect(decideSettlement(jobs(failed))).toEqual({
+      stage: "blocked",
+      stoppedAt: "Save Fix Budget",
+      reason: "failed",
+      jobs: ["stack-record"],
+      prUrl: PR_URL,
+      budgetUnsaved: true,
+    });
+    expect(comment(failed)).toContain("Re-run failed jobs");
+  });
+
+  it("keeps the first cause of a blocked ticket and adds the unsaved budget", () => {
+    const text = comment({ ...failed, publish: SKIPPED, report: SKIPPED });
+    expect(text).toContain("did not approve the change");
+    expect(text).toContain("fix budget was not saved either");
+  });
+
+  it("changes nothing when the job was skipped or succeeded", () => {
+    for (const result of ["skipped", "success"]) {
+      expect(decideSettlement(jobs({ "stack-record": { result, outputs: {} } }))).toEqual({ stage: "awaiting-human", prUrl: PR_URL });
     }
   });
 });

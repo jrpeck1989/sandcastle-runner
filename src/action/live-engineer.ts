@@ -64,6 +64,8 @@ import { loaded } from "../core/pull-evidence.ts";
 import { redactSecrets, secretValuesFrom } from "../core/redaction.ts";
 import type { ReviewRecord } from "../core/review-verdict.ts";
 import { DEFAULT_SANDBOX_IMAGE } from "../core/sandbox-policy.ts";
+import { chargingFixes } from "../core/stack-automation.ts";
+import { fixBudgetFor } from "../core/stack-queue.ts";
 import { finishEngineerJob } from "./engineer-result.ts";
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
@@ -205,6 +207,13 @@ const extractReviewRecord = (result: RunTicketResult, config: ResolvedRunnerConf
 export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<CliResult> => {
   const { cwd, env, config, plan, roleScope, provider, artifactDir, writeOutputs } = options;
   const secrets = secretValuesFrom(env);
+
+  // Reported before each fix starts, so Drain counts a cycle even if this job dies during it.
+  let fixCyclesRun = 0;
+  const reportFixCycles = (): void => {
+    writeOutputs({ fix_cycles_run: String(fixCyclesRun) });
+  };
+  reportFixCycles();
 
   const failClosed = (message: string): CliResult => {
     writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
@@ -401,7 +410,8 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       tracker,
       writer: brandLiveWriter(noopWriter),
       verifyLiveProof: authority.verifyPreflightProof,
-      workspace: gitWorkspace({
+      ...(plan.stackWork === undefined ? {} : { fixBudget: fixBudgetFor(plan.stackWork) }),
+      workspace: chargingFixes(gitWorkspace({
         repoDir: unpacked.repoDir,
         worktreeRoot: join(workDir, "worktrees"),
         branchPrefix: policy.branchPrefix,
@@ -409,6 +419,10 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
         checkLimitMs: effectiveConfig.checks.timeoutMs,
         checkRunner,
         runAgent: agentRunner(effectiveConfig, sandboxRunner),
+      }), () => {
+        fixCyclesRun += 1;
+        reportFixCycles();
+        return Promise.resolve();
       }),
       checkpoints,
       secrets,

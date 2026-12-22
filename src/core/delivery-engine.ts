@@ -338,7 +338,7 @@ export type RunTicketResult = RefusedResult | BlockedResult | ReadyResult | Need
 export const isReviewRejection = (result: RunTicketResult): boolean =>
   result.outcome === "blocked" &&
   result.reasons.length > 0 &&
-  result.reasons.every((reason) => reason.code === "review-exhausted");
+  result.reasons.every((reason) => reason.code === "review-exhausted" || reason.code === "change-request-exhausted");
 
 export type TicketSelection =
   | { readonly ok: true; readonly ticket: TrackedTicket; readonly base: BaseRef }
@@ -1427,6 +1427,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         round: resumeDecision.checkpoint.round,
         checkStatus: "passed",
         newCommits: resumeDecision.checkpoint.newCommits ?? 0,
+        ...(resumeDecision.checkpoint.reviewState === undefined ? {} : { reviewState: resumeDecision.checkpoint.reviewState }),
       });
       await safeNotify(notifier, {
         type: "ready-for-review",
@@ -1631,6 +1632,10 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         headSha: currentHead,
         checkStatus: "passed",
         newCommits: totalNewCommits,
+        // A later provider-separated review job still has to answer the findings this run started with.
+        ...(resumedFromCheckpoint && resumeDecision.status === "resume" && resumeDecision.checkpoint.reviewState !== undefined
+          ? { reviewState: resumeDecision.checkpoint.reviewState }
+          : {}),
       });
 
       await safeNotify(notifier, {
@@ -1665,7 +1670,11 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     // 11. Independent Review & Bounded Fix Loop.
     const activeSession = session;
 
-    const maxFixCycles = fixCyclesForScope(roleScope, deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles);
+    const maxFixCycles = fixCyclesForScope(
+      roleScope,
+      deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles,
+      deps.fixBudget?.alreadyRun,
+    );
     const maxReviewParseRetries = deps.config.maxReviewParseRetries;
     const reviewStructuredMode = deps.config.registry.harnesses[reviewAssignment.harness].structuredOutput;
     const reviewOutputSchema =

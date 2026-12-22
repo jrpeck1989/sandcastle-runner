@@ -23,6 +23,8 @@ export interface SettleJobs {
   readonly engineers: ReadonlyMap<string, SettleJob>;
   readonly publish: SettleJob;
   readonly report: SettleJob;
+  /** Saves the fix budget of a stack drain. Absent before that job ran, and skipped in every other delivery. */
+  readonly record?: SettleJob;
 }
 
 export type SettleJobsParseResult =
@@ -51,16 +53,19 @@ export const parseSettleJobs = (text: string): SettleJobsParseResult => {
     return { ok: false, reason: "the job results must include plan-claim, publish, and report" };
   }
   const engineers = new Map([...jobs].filter(([id]) => id.startsWith("engineer-")));
-  return { ok: true, jobs: { planClaim, engineers, publish, report } };
+  const record = jobs.get("stack-record");
+  return { ok: true, jobs: { planClaim, engineers, publish, report, ...(record === undefined ? {} : { record }) } };
 };
 
 export interface BlockedSettlement {
   readonly stage: "blocked";
-  readonly stoppedAt: "Plan & Claim" | "Engineer" | "Publish" | "Report";
+  readonly stoppedAt: "Plan & Claim" | "Engineer" | "Publish" | "Report" | "Save Fix Budget";
   readonly reason: "failed" | "cancelled" | "not-approved";
   /** Jobs that failed. Empty after a cancel, because GitHub marks every waiting job as cancelled too. */
   readonly jobs: readonly string[];
   readonly prUrl?: string;
+  /** Set when a stack drain could not save this run's fix budget. */
+  readonly budgetUnsaved?: true;
 }
 
 export type TicketSettlement = { readonly stage: "awaiting-human"; readonly prUrl?: string } | BlockedSettlement;
@@ -73,6 +78,23 @@ const PULL_REQUEST_URL = /^https:\/\/[A-Za-z0-9./_-]+\/pull\/\d+$/;
  * an Engineer run that finished without an approval and so failed no job.
  */
 export const decideSettlement = (jobs: SettleJobs): TicketSettlement => {
+  const settlement = settleDelivery(jobs);
+  const { record } = jobs;
+  if (record === undefined || record.result === "success" || record.result === "skipped") return settlement;
+  // Releasing the ticket now would let the next run answer the same work again with a fresh budget.
+  return settlement.stage === "blocked"
+    ? { ...settlement, budgetUnsaved: true }
+    : {
+        stage: "blocked",
+        stoppedAt: "Save Fix Budget",
+        reason: record.result === "cancelled" ? "cancelled" : "failed",
+        jobs: record.result === "cancelled" ? [] : ["stack-record"],
+        ...(settlement.prUrl === undefined ? {} : { prUrl: settlement.prUrl }),
+        budgetUnsaved: true,
+      };
+};
+
+const settleDelivery = (jobs: SettleJobs): TicketSettlement => {
   const { planClaim, engineers, publish, report } = jobs;
   const url = publish.outputs.pr_url;
   const pr = typeof url === "string" && PULL_REQUEST_URL.test(url) ? { prUrl: url } : {};
@@ -99,6 +121,25 @@ export const decideSettlement = (jobs: SettleJobs): TicketSettlement => {
   return stoppedBy("Publish", "publish", publish.result);
 };
 
+/** Jobs that never fix anything: the other roles of a provider-separated delivery. */
+const NEVER_FIXES = /^engineer-(?:implement|review|rereview|pr-writer)-/;
+
+/**
+ * Fix cycles this delivery started, or null when a job that succeeded did not
+ * say. Every job that can fix reports its count just before each fix, so one
+ * that failed or was cancelled without a report never started any.
+ */
+export const fixCyclesStarted = ({ engineers }: SettleJobs): number | null => {
+  let started = 0;
+  for (const [id, { result, outputs }] of engineers) {
+    if (result === "skipped" || NEVER_FIXES.test(id)) continue;
+    const count = outputs.fix_cycles_run;
+    if (typeof count === "string" && /^\d{1,3}$/.test(count)) started += Number(count);
+    else if (result === "success") return null;
+  }
+  return started;
+};
+
 export interface SettleHandoverOptions {
   readonly displayId: string;
   readonly labels: LabelVocabulary;
@@ -117,6 +158,9 @@ const whyItStopped = ({ stoppedAt, reason, jobs, prUrl }: BlockedSettlement): st
   const how = reason === "cancelled" ? "was cancelled" : "failed";
   const names = jobs.length === 0 ? "" : ` (${jobs.map((job) => `\`${job}\``).join(", ")})`;
   const stopped = `The **${stoppedAt}** stage ${how}${names}.`;
+  if (stoppedAt === "Save Fix Budget") {
+    return `${stopped} The pull request${prUrl === undefined ? "" : ` ${prUrl}`} is published and reviewed, but the runner could not save how many fixes this ticket has used.`;
+  }
   if (stoppedAt === "Report") {
     return `${stopped} The pull request${prUrl === undefined ? "" : ` ${prUrl}`} is published, but it has no independent review check yet.`;
   }
@@ -135,7 +179,7 @@ const whatToDoNext = ({ stoppedAt, reason }: BlockedSettlement, labels: LabelVoc
   const rerun =
     "Open the run below, correct the cause, and choose **Re-run failed jobs**. Do it within a day, because the run's files are deleted after that.";
   const onSuccess = `If the re-run succeeds, this ticket moves to \`${labels.awaitingHuman}\` by itself.`;
-  if (stoppedAt === "Report") return [`${rerun} ${onSuccess}`];
+  if (stoppedAt === "Report" || stoppedAt === "Save Fix Budget") return [`${rerun} ${onSuccess}`];
   if (stoppedAt === "Publish") {
     const pushed = branch === undefined ? "the ticket's branch" : `\`${branch}\``;
     return [`${rerun} ${onSuccess}`, "", `To start over instead, delete ${pushed} and its pull request if they exist, then ${handBack}.`];
@@ -158,6 +202,9 @@ export const renderSettleHandover = (settlement: BlockedSettlement, options: Set
     "### What to do next",
     "",
     ...whatToDoNext(settlement, labels, branch),
+    ...(settlement.budgetUnsaved === true && settlement.stoppedAt !== "Save Fix Budget"
+      ? ["", "This run's fix budget was not saved either. Choose **Re-run failed jobs** in the run before you hand the ticket back, or the ticket gets its fixes again."]
+      : []),
     ...(runUrl === undefined ? [] : ["", `Run: ${runUrl}`]),
   ];
   return `${lines.join("\n")}\n`;

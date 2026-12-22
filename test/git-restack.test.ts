@@ -61,6 +61,19 @@ describe("createGitRestacker", { timeout: 60_000 }, () => {
     expect(await project.remoteTip(branchOf(2))).toBe(childTip);
   });
 
+  it("moves nothing when it may only read, but still recognises a branch that is up to date", async () => {
+    const { childTip } = await stackOfTwo();
+    const reader = createGitRestacker({ repoDir: project.repoDir, gitEnv: project.gitEnv, readOnly: true });
+    const request = { issue: 2, branch: branchOf(2), baseBranch: branchOf(1), adoptUnrecorded: false };
+    expect(await reader.restack(request)).toMatchObject({ status: "up-to-date", tip: childTip });
+
+    await project.pushAsPerson(branchOf(1), "one.txt", "one, revised\n");
+    const refs = await inRemote(["for-each-ref"]);
+
+    expect(await reader.restack(request)).toMatchObject({ status: "failed" });
+    expect(await inRemote(["for-each-ref"])).toBe(refs);
+  });
+
   it("replays a child onto its advanced parent, keeping authorship and saving the old tip", async () => {
     const { childTip } = await stackOfTwo();
     const parentTip = await project.pushAsPerson(branchOf(1), "one.txt", "one, revised\n");

@@ -38,6 +38,7 @@ export * from "./preflight-probes.ts";
 export * from "./preflight-runner.ts";
 export * from "./checkpoint-store.ts";
 export * from "./repair-state-store.ts";
+export * from "./git-repair-state-store.ts";
 export * from "./git-restack.ts";
 export * from "./github-stacks.ts";
 export * from "./simulated-factory.ts";

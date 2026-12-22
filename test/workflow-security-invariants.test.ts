@@ -331,7 +331,9 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     const job = parsed.jobs.settle;
     expect(job?.if).toBe("always() && needs.plan-claim.outputs.should_run == 'true'");
     // Every other job is a direct dependency, so `toJSON(needs)` names whichever one stopped.
-    expect([job?.needs ?? []].flat().sort()).toEqual(Object.keys(parsed.jobs).filter((id) => id !== "settle").sort());
+    // The two drain jobs come after it: they need a queue with no running ticket in it.
+    const later = ["settle", "stack-drain", "stack-continue"];
+    expect([job?.needs ?? []].flat().sort()).toEqual(Object.keys(parsed.jobs).filter((id) => !later.includes(id)).sort());
 
     expect(parsed.jobs["plan-claim"]?.outputs?.tracker_config).toBe("${{ steps.plan.outputs.tracker_config }}");
     const actionSteps = (job?.steps ?? []).filter((step) => (step.run ?? "").includes("action/index.js"));
@@ -341,6 +343,95 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
       expect(step.env?.["INPUT_TRACKER-CONFIG"]).toBe("${{ needs.plan-claim.outputs.tracker_config }}");
       expect(step.env?.["INPUT_JOB-RESULTS"]).toBe("${{ toJSON(needs) }}");
     }
+  });
+
+  it("scopes Drain to Publish's write scopes, with no checkout, provider credential, or agent-written artifact", () => {
+    const job = parsed.jobs["stack-drain"];
+    expect(job?.permissions).toEqual({});
+    expect([job?.needs ?? []].flat()).toEqual(["plan-claim", "settle"]);
+    expect(job?.if?.replace(/\s+/g, " ").trim()).toBe(
+      "always() && needs.plan-claim.result == 'success' && needs.plan-claim.outputs.auto_drain == 'true'",
+    );
+    expect(collectSecretsReferenced(job)).toEqual(["SANDCASTLE_APP_CLIENT_ID", "SANDCASTLE_APP_PRIVATE_KEY"]);
+    const scopesOf = (jobId: string) =>
+      Object.fromEntries(
+        appTokenStepsOf(parsed.jobs[jobId] ?? {}).flatMap((step) =>
+          Object.entries(step.with ?? {}).filter(([name]) => name.startsWith("permission-")),
+        ),
+      );
+    expect(scopesOf("stack-drain")).toEqual({ ...scopesOf("publish"), "permission-checks": "read", "permission-statuses": "read" });
+    const steps = job?.steps ?? [];
+    expect(steps.filter((step) => step.uses?.startsWith("actions/checkout@"))).toEqual([]);
+    expect(steps.filter((step) => step.uses?.startsWith("actions/download-artifact@")).map((step) => step.with?.name)).toEqual([
+      "sandcastle-runner-bundle",
+      "delivery-plan",
+    ]);
+  });
+
+  it("saves the fix budget before Settle releases the ticket, from the same job results and with contents:write only", () => {
+    const job = parsed.jobs["stack-record"];
+    expect(job?.permissions).toEqual({});
+    // Settle waits for it, and it must see every job Settle sees.
+    const settleNeeds = [parsed.jobs.settle?.needs ?? []].flat();
+    expect(settleNeeds).toContain("stack-record");
+    expect([job?.needs ?? []].flat()).toEqual(settleNeeds.filter((id) => id !== "stack-record"));
+    expect(job?.if).toContain("needs.plan-claim.outputs.auto_drain == 'true'");
+    expect(collectSecretsReferenced(job)).toEqual(["SANDCASTLE_APP_CLIENT_ID", "SANDCASTLE_APP_PRIVATE_KEY"]);
+    const [token] = appTokenStepsOf(job ?? {});
+    expect(Object.entries(token?.with ?? {}).filter(([name]) => name.startsWith("permission-"))).toEqual([["permission-contents", "write"]]);
+    expect((job?.steps ?? []).filter((step) => step.uses?.startsWith("actions/checkout@"))).toEqual([]);
+    expect((job?.steps ?? []).at(-1)?.env?.["INPUT_JOB-RESULTS"]).toBe("${{ toJSON(needs) }}");
+  });
+
+  it("lets only Continue Drain start a workflow, with a token that can do nothing else", () => {
+    const starters = Object.entries(parsed.jobs).filter(([, job]) => JSON.stringify(job).includes("permission-actions"));
+    expect(starters.map(([jobId]) => jobId)).toEqual(["stack-continue"]);
+    const job = parsed.jobs["stack-continue"];
+    expect(job?.permissions).toEqual({});
+    expect(collectSecretsReferenced(job)).toEqual(["SANDCASTLE_APP_CLIENT_ID", "SANDCASTLE_APP_PRIVATE_KEY"]);
+    const [token] = appTokenStepsOf(job ?? {});
+    expect(Object.entries(token?.with ?? {}).filter(([name]) => name.startsWith("permission-"))).toEqual([["permission-actions", "write"]]);
+    for (const needed of ["!cancelled()", "inputs.mode == 'live'", "needs.stack-drain.result == 'success'", "outputs.continue == 'true'"]) {
+      expect(job?.if).toContain(needed);
+    }
+    // No job may ask the caller for more than contents:read, or every existing caller would fail at startup.
+    for (const [jobId, { permissions }] of Object.entries(parsed.jobs)) {
+      expect([{}, { contents: "read" }], jobId).toContainEqual(permissions);
+    }
+  });
+
+  it("hands the drain stages every value they read (#21)", () => {
+    const envsOf = (jobId: string, stage: string) =>
+      (parsed.jobs[jobId]?.steps ?? []).filter((step) => step.env?.INPUT_STAGE === stage).map((step) => step.env ?? {});
+    const count = "${{ github.event.inputs['drain-count'] }}";
+    for (const env of envsOf("plan-claim", "plan-claim")) {
+      expect(env).toMatchObject({ "INPUT_STACK-DRAIN": "${{ inputs.stack-drain }}", "INPUT_DRAIN-COUNT": count });
+    }
+    const drains = envsOf("stack-drain", "drain");
+    expect(drains).toHaveLength(2);
+    for (const env of drains) {
+      expect(env).toMatchObject({
+        INPUT_TICKET: "${{ inputs.issue }}",
+        "INPUT_DRAIN-COUNT": count,
+        "INPUT_REVIEW-APP": "${{ inputs.review-app }}",
+        "INPUT_CHECK-NAME": "${{ inputs.review-check-name }}",
+        "INPUT_SETTLE-RESULT": "${{ needs.settle.result }}",
+        "INPUT_SETTLE-STAGE": "${{ needs.settle.outputs.stage }}",
+        "INPUT_SETTLE-REASON": "${{ needs.settle.outputs.reason }}",
+      });
+    }
+    expect(envsOf("stack-continue", "continue-drain")).toEqual([
+      expect.objectContaining({
+        "INPUT_DRAIN-COUNT": "${{ needs.stack-drain.outputs.drain_count }}",
+        "INPUT_EVENT-INPUTS": "${{ toJSON(github.event.inputs) }}",
+      }),
+    ]);
+    expect(Object.keys(parsed.jobs.settle?.outputs ?? {})).toEqual(["stage", "reason"]);
+    for (const provider of ["claude", "codex", "antigravity", "opencode"]) {
+      expect(parsed.jobs[`engineer-${provider}`]?.outputs?.fix_cycles_run).toBe("${{ steps.eng-live.outputs.fix_cycles_run }}");
+    }
+    const upload = parsed.jobs["plan-claim"]?.steps?.find((step) => step.with?.name === "delivery-plan");
+    expect(upload?.if).toContain("steps.plan.outputs.auto_drain == 'true'");
   });
 
   it("never interpolates an expression into a shell script", () => {
@@ -482,8 +573,9 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
 
     // Downstream jobs read the consumer config snapshot from plan-claim's artifact, found through INPUT_ARTIFACT-DIR.
     // Settle must also work when that artifact was never uploaded, so it reads plan-claim's job outputs (tested above).
+    // Continue Drain reads no config at all.
     for (const jobId of Object.keys(parsed.jobs)) {
-      if (jobId === "plan-claim" || jobId === "settle") continue;
+      if (jobId === "plan-claim" || jobId === "settle" || jobId === "stack-continue") continue;
       const job = parsed.jobs[jobId];
       const actionSteps = (job?.steps ?? []).filter((s) => (s.run ?? "").includes("action/index.js"));
       expect(actionSteps.length, `${jobId} should have action steps`).toBeGreaterThan(0);

@@ -8,6 +8,7 @@ import {
   ACTION_STAGES,
   DELIVERY_PLAN_SCHEMA_VERSION,
   errorCommand,
+  fixCyclesForScope,
   formatGitHubOutputs,
   parseDeliveryPlan,
   planProviderTopology,
@@ -42,7 +43,21 @@ describe("action-stages pure core", () => {
       "preflight",
       "simulate",
       "stack",
+      "record-delivery",
+      "drain",
+      "continue-drain",
     ]);
+  });
+
+  it.each([
+    ["all", 5, 0, 5],
+    ["review", 5, 0, 3],
+    ["review", 5, 1, 4],
+    ["fix", 5, 3, 5],
+    ["fix", 2, 1, 2],
+    ["review", 3, 3, 3],
+  ] as const)("stops scope %s with a budget of %i, of which %i are used, at %i fix cycles", (scope, budget, used, stop) => {
+    expect(fixCyclesForScope(scope, budget, used)).toBe(stop);
   });
 
   describe("planProviderTopology", () => {

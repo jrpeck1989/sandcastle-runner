@@ -2,7 +2,10 @@
 
 This module is optional. It runs only when `stack.mode` is `"github-native"`. In every other mode, `runStackAutomation` returns before it reads or writes anything.
 
-No CLI command calls it yet. Use it as a library function: `runStackAutomation` from `sandcastle-runner/core`, with the adapters from `sandcastle-runner/adapters`.
+You can use it in two ways. Both follow the same rules for restacks, budgets and which ticket comes next.
+
+- **On your machine:** no CLI command calls it yet. Call `runStackAutomation` from `sandcastle-runner/core`, with the adapters from `sandcastle-runner/adapters`. One call works through the queue.
+- **In GitHub Actions:** the delivery workflow works through the queue, one workflow run per ticket. See [Draining in GitHub Actions](#draining-in-github-actions).
 
 ## Configuration
 
@@ -40,6 +43,76 @@ The pass repeats these steps until nothing can run or the limit is reached. It n
 
 The pass stops early if another run owns a ticket, or if the runner's host fails.
 
+## Draining in GitHub Actions
+
+Each ticket gets its own run of the delivery workflow, so it passes through the same separate jobs as any other ticket. Three more jobs run around it:
+
+1. **Save Fix Budget** stores how many fixes the ticket has used, before the ticket is released. If it fails, the ticket is blocked instead.
+2. **Drain Stack Queue** runs after the ticket is settled. It restacks, registers stacks, and checks whether another ticket can run. It has the same write access as Publish. It has no model credential and never runs code from your repository.
+3. **Continue Drain** starts your workflow again. Its token can start workflows and nothing else.
+
+### Setup
+
+Draining is off until you do all of this:
+
+1. Set `stack.mode` to `"github-native"` and `stack.autoDrain` to `true` in the runner config. The tracker must be `github-issues`.
+2. Give the delivery GitHub App (`SANDCASTLE_APP_CLIENT_ID`) the repository permission **Actions: Read and write**, then accept the change on the installation. You do this once per installation, not for every drain.
+3. Pass `stack-drain: true` and your `review-app` to the delivery workflow.
+4. Declare a `drain-count` input in your own workflow. New workflows from `sandcastle-runner init` already have it. You do not need to pass it on, because the delivery workflow reads it from the event.
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      issue: { type: string, default: "" }
+      mode: { type: choice, options: [simulated, live], default: simulated }
+      drain-count:
+        description: Leave blank. The runner sets it when it drains a stack queue
+        type: string
+        default: ""
+  schedule: # Optional. See "What stops a drain".
+    - cron: "17 * * * *"
+
+permissions: {}
+
+concurrency: # One run at a time, so a scheduled run and a follow-up run never overlap.
+  group: sandcastle-delivery
+  cancel-in-progress: false
+
+jobs:
+  deliver:
+    uses: jrpeck1989/sandcastle-runner/.github/workflows/delivery.yml@<release commit SHA>
+    permissions:
+      contents: read
+    with:
+      issue: ${{ inputs.issue }}
+      mode: ${{ inputs.mode || 'live' }}
+      stack-drain: true
+      review-app: my-review-app
+    secrets: # ...
+```
+
+If step 2 or the `drain-count` input is missing, the first ticket is still delivered. Continue Drain then fails and says what to add. If `stack.autoDrain` is on but `stack-drain: true` is missing, the run delivers one ticket and shows a warning.
+
+### What stops a drain
+
+- `stack.maxTicketsPerDrain` tickets have run. Each follow-up run carries the count in `drain-count`, and a run at the limit is refused before it claims a ticket. A value the runner cannot read is refused too.
+- Nothing can start.
+- A delivery failed or was cancelled, or its ticket could not be settled. A change that the independent review rejected does not stop the drain: its ticket is blocked, and the next one runs.
+- You named a ticket in `issue`. That run delivers only that ticket.
+
+A dependent ticket has to wait until the checks of its parent PR pass. If they are still running when Drain looks, the drain stops. A `schedule` trigger picks it up again later.
+
+### Differences from a local drain
+
+- A local drain goes on after a ticket fails its checks or needs a person. In GitHub Actions, every failed delivery stops the drain.
+- A run without `drain-count` that finds a PR to restack delivers nothing itself. Its Drain job restacks, and the next run delivers.
+- A rejected change is not pushed, so its commits and findings exist only in that run. The fixes it made still count. If you hand the ticket back, the work starts over with only the fixes that are left, which can be none.
+- If a run fails after the review approved the change, the next run reviews the change again.
+- When different providers write and review, a change request starts with a new review instead of a fix. Such a run makes at most 3 fixes. If the budget is larger, the rest is available after you hand the ticket back.
+- A fix job that fails or is cancelled is charged only if its fix had started.
+- Budgets are stored in git refs under `refs/sandcastle/repair-state/`, one per ticket. They are not branches. Do not delete them.
+
 ## Restacking rewrites the branch
 
 This is the only place where the runner force-pushes. These rules protect your commits:
@@ -67,4 +140,4 @@ Remove `factory:blocked` to hand a ticket back. A spent budget stays spent:
 
 The ordinary review budget returns to zero only after an independent approval.
 
-Budgets are stored in one file per ticket, separate from checkpoints. Keep that directory between runs. If a file is damaged, the pass stops instead of starting a new budget.
+On your machine, budgets are stored in one file per ticket, separate from checkpoints. Keep that directory between runs. If a file is damaged, the pass stops instead of starting a new budget.

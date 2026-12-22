@@ -20,6 +20,7 @@ import {
 import type { TicketState } from "./dependency-graph.ts";
 import type { ParentSpec, TicketComment } from "./issue-tracker.ts";
 import { isRecord } from "./primitives.ts";
+import { parsePlannedStackWork, type PlannedStackWork } from "./stack-drain.ts";
 
 export const ACTION_STAGES = [
   "plan-claim",
@@ -30,6 +31,9 @@ export const ACTION_STAGES = [
   "preflight",
   "simulate",
   "stack",
+  "record-delivery",
+  "drain",
+  "continue-drain",
 ] as const;
 export type ActionStageName = (typeof ACTION_STAGES)[number];
 
@@ -79,6 +83,8 @@ export interface DeliveryPlanRecord {
   readonly autoDrain: boolean;
   /** Simulated plans only. Absent means the scripted reviewer approves. */
   readonly simulatedReview?: SimulatedReview;
+  /** What this run works on when it drains a stack queue. Absent on every other plan. */
+  readonly stackWork?: PlannedStackWork;
 }
 
 export interface TicketContextTicket {
@@ -255,9 +261,12 @@ export const planProviderTopology = (
 /** Fix-and-re-review rounds spelled out as jobs in `.github/workflows/delivery.yml` for provider-separated runs. */
 export const PROVIDER_SEPARATED_MAX_FIX_CYCLES = 3;
 
-/** Fix cycles a run may make. Every scope but `all` is one job of the provider-separated workflow, which has a fixed number of rounds. */
-export const fixCyclesForScope = (roleScope: EngineerRoleScope, configured: number): number =>
-  roleScope === "all" ? configured : Math.min(configured, PROVIDER_SEPARATED_MAX_FIX_CYCLES);
+/**
+ * The fix cycle count at which a run stops. Every scope but `all` is one job of the provider-separated workflow, which
+ * has a fixed number of rounds. `alreadyRun` counts cycles that earlier runs made, which use none of this run's rounds.
+ */
+export const fixCyclesForScope = (roleScope: EngineerRoleScope, configured: number, alreadyRun = 0): number =>
+  roleScope === "all" ? configured : Math.min(configured, alreadyRun + PROVIDER_SEPARATED_MAX_FIX_CYCLES);
 
 /** The warning for a provider-separated delivery that runs fewer fix cycles than the config allows, else `undefined`. */
 export const fixCycleLimitWarning = (
@@ -469,6 +478,26 @@ export const validateSettleContext = (input: SettleGuardInput): string[] => {
   return problems;
 };
 
+/**
+ * Verifies the Continue Drain job's isolation: it starts one workflow run and
+ * nothing else, so it holds no provider, tracker, App-key, publish, or report
+ * credential.
+ */
+export const validateContinueDrainContext = (input: SettleGuardInput): string[] => {
+  const forbidden = [
+    ...allProviderCredentialNames(input.registry ?? getDefaultRegistry()),
+    ...PUBLISH_APP_KEYS,
+    ...REVIEW_APP_KEYS,
+    "GITHUB_TOKEN",
+    "GITHUB_PUBLISH_TOKEN",
+    "GITHUB_REPORT_TOKEN",
+    "LINEAR_API_KEY",
+  ];
+  return forbidden
+    .filter((name) => name in input.env)
+    .map((name) => `${name} is set. Continue Drain must hold only an actions-write token.`);
+};
+
 export type DeliveryPlanParseResult =
   | { readonly ok: true; readonly plan: DeliveryPlanRecord }
   | { readonly ok: false; readonly reason: string };
@@ -504,6 +533,9 @@ export const parseDeliveryPlan = (raw: unknown): DeliveryPlanParseResult => {
   if (raw.simulatedReview !== undefined && (simulatedReview === undefined || raw.mode !== "simulated")) {
     return { ok: false, reason: "delivery plan simulatedReview must be approve or reject, on a simulated plan only" };
   }
+
+  const stackWork = raw.stackWork === undefined ? undefined : parsePlannedStackWork(raw.stackWork);
+  if (stackWork === null) return { ok: false, reason: "delivery plan stackWork is invalid" };
 
   if (!isRecord(raw.providerTopology)) {
     return { ok: false, reason: "delivery plan providerTopology must be an object" };
@@ -567,6 +599,7 @@ export const parseDeliveryPlan = (raw: unknown): DeliveryPlanParseResult => {
     stackMode: raw.stackMode as StackMode,
     autoDrain: raw.autoDrain,
     ...(simulatedReview === undefined ? {} : { simulatedReview }),
+    ...(stackWork === undefined ? {} : { stackWork }),
   };
   return { ok: true, plan };
 };

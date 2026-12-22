@@ -57,9 +57,14 @@ export interface WorkflowRunOptions {
    * the hardest case for the jobs after it.
    */
   readonly interrupt?: Readonly<Record<string, Exclude<JobResult, "success">>>;
+  /** The `github` context. */
+  readonly github?: Readonly<Record<string, unknown>>;
+  /** Gives the token a GitHub App token step returns for the permissions it asks for. */
+  readonly onToken?: (jobId: string, settings: Readonly<Record<string, string>>) => string;
 }
 
 export interface WorkflowRun {
+  readonly results: Readonly<Record<string, { readonly result: JobResult; readonly outputs: Readonly<Record<string, string>> }>>;
   /** Jobs that started, in order. */
   readonly started: readonly string[];
   readonly artifacts: readonly string[];
@@ -156,7 +161,13 @@ const evaluateExpression = (source: string, context: Context, functions: Functio
     }
     if (!(token.text in context)) throw new Error(`Context "${token.text}" is not available in: ${source}`);
     let value = context[token.text];
-    while (take(".")) {
+    for (;;) {
+      if (take("[")) {
+        value = property(value, asText(or()));
+        expect("]");
+        continue;
+      }
+      if (!take(".")) break;
       if (take("*")) value = filtered(isObject(value) ? Object.values(value) : []);
       else {
         const name = tokens[at];
@@ -250,14 +261,14 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
     const condition = jobs[jobId]?.if;
     const success = (): boolean => [...ancestorsOf(jobId)].every((id) => finished[id]?.result === "success");
     if (condition === undefined) return success();
-    const value = truthy(evaluateExpression(condition, { needs, inputs }, { ...BASE_FUNCTIONS, always: () => true, success }));
+    const value = truthy(evaluateExpression(condition, { needs, inputs }, { ...BASE_FUNCTIONS, always: () => true, cancelled: () => false, success }));
     return /\b(?:always|success|failure|cancelled)\(\)/.test(condition) ? value : value && success();
   };
 
-  const runSteps = async (jobId: string, job: WorkflowJob, needs: Context): Promise<Record<string, string>> => {
+  const runSteps = async (jobId: string, job: WorkflowJob, needs: Context): Promise<{ readonly ok: boolean; readonly outputs: Record<string, string> }> => {
     const temp = mkdtempSync(join(scratch, `${jobId}-`));
     const steps: Record<string, { readonly outputs: Readonly<Record<string, string>> }> = {};
-    const base = { needs, inputs, secrets, steps, runner: { temp }, github: { token: "" }, job: {} };
+    const base = { needs, inputs, secrets, steps, runner: { temp }, github: options.github ?? { token: "" }, job: {} };
     const jobEnv = interpolateAll(job.env, base);
     for (const step of job.steps ?? []) {
       const context = { ...base, env: jobEnv };
@@ -267,8 +278,13 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
       let outputs: Readonly<Record<string, string>> = {};
       if (step.run !== undefined && ACTION_COMMAND.test(step.run.trim())) {
         const reply = await onAction({ jobId, env });
-        if (!reply.ok) throw new Error(`the action failed in step "${step.name ?? ""}"`);
         outputs = reply.outputs;
+        if (!reply.ok) {
+          // GitHub still evaluates the job's outputs, so what the step wrote before it failed is kept.
+          errors.push(`${jobId}: the action failed in step "${step.name ?? ""}"`);
+          if (step.id !== undefined) steps[step.id] = { outputs };
+          return { ok: false, outputs: interpolateAll(job.outputs, base) };
+        }
       } else if (step.run !== undefined) {
         const outputFile = join(temp, "github-output");
         writeFileSync(outputFile, "");
@@ -289,12 +305,14 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
         if (settings.name === undefined || existsSync(to)) throw new Error(`artifact "${settings.name ?? ""}" already exists`);
         mkdirSync(to);
         if (existsSync(settings.path ?? "")) cpSync(settings.path ?? "", to, { recursive: true });
+      } else if (options.onToken !== undefined && step.uses?.startsWith("actions/create-github-app-token@") === true) {
+        outputs = { token: options.onToken(jobId, settings) };
       } else if (!/^actions\/(?:checkout|setup-node|create-github-app-token)@/.test(step.uses ?? "")) {
         throw new Error(`unknown step "${step.name ?? step.uses ?? ""}"`);
       }
       if (step.id !== undefined) steps[step.id] = { outputs };
     }
-    return interpolateAll(job.outputs, base);
+    return { ok: true, outputs: interpolateAll(job.outputs, base) };
   };
 
   const waiting = new Set(Object.keys(jobs));
@@ -311,13 +329,15 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
     }
     started.push(jobId);
     try {
-      finished[jobId] = { result: stop ?? "success", outputs: await runSteps(jobId, job, needs) };
+      const { ok, outputs } = await runSteps(jobId, job, needs);
+      finished[jobId] = { result: stop ?? (ok ? "success" : "failure"), outputs };
     } catch (error) {
       errors.push(`${jobId}: ${error instanceof Error ? error.message : String(error)}`);
       finished[jobId] = { result: "failure", outputs: {} };
     }
   }
   return {
+    results: finished,
     started,
     artifacts: readdirSync(store).sort(),
     errors,

@@ -22,13 +22,15 @@ export interface GitRestackerOptions {
   /** Orchestrator's clone of the repository. */
   readonly repoDir: string;
   readonly gitEnv?: Readonly<Record<string, string>>;
+  /** Only report whether a branch is up to date. A branch that has to move comes back as `failed`, and nothing is pushed. */
+  readonly readOnly?: boolean;
 }
 
 type OwnCommits =
   | { readonly ok: true; readonly commits: readonly BranchCommit[]; readonly recordedBase: { readonly branch: string; readonly sha: string } | null }
   | { readonly ok: false; readonly detail: string };
 
-export const createGitRestacker = ({ repoDir, gitEnv }: GitRestackerOptions): BranchRestacker => {
+export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRestackerOptions): BranchRestacker => {
   const inRepo: GitOptions = { cwd: repoDir, ...(gitEnv === undefined ? {} : { env: gitEnv }) };
   const run = (args: readonly string[], stdin?: string) =>
     git([...ORCHESTRATOR_GIT_FLAGS, ...args], { ...inRepo, ...(stdin === undefined ? {} : { stdin }) });
@@ -122,6 +124,8 @@ export const createGitRestacker = ({ repoDir, gitEnv }: GitRestackerOptions): Br
     if (own.recordedBase?.branch === baseBranch && own.recordedBase.sha === baseTip) {
       return { status: "up-to-date", tip, baseSha: baseTip };
     }
+
+    if (readOnly) return { status: "failed", detail: `${branch} has to be restacked onto ${baseBranch} first` };
 
     let newTip = await git([...ORCHESTRATOR_IDENTITY, "commit-tree", `${baseTip}^{tree}`, "-p", baseTip], {
       ...inRepo,
