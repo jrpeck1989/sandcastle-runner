@@ -2,7 +2,7 @@ name: Sandcastle Runner
 description: Executes one trusted stage of sandcastle-runner strictly from this release bundle without loading code from the consumer checkout.
 inputs:
   stage:
-    description: "Trusted stage to run: plan-claim, engineer, publish, report, settle, preflight, simulate, or stack."
+    description: "Trusted stage to run: plan-claim, engineer, publish, report, settle, drain, continue-drain, preflight, simulate, or stack."
     required: true
   mode:
     description: "Execution mode: simulated or live."
@@ -69,6 +69,30 @@ inputs:
     description: "What the scripted reviewer does in a simulated plan-claim stage: approve or reject."
     required: false
     default: approve
+  stack-drain:
+    description: "Set to 'true' to let plan-claim follow the stack rules when stack.autoDrain is on."
+    required: false
+  drain-count:
+    description: "Tickets this stack drain has already run. Blank when a run starts a drain."
+    required: false
+  settle-result:
+    description: "Result of the Settle Ticket job, for the drain stage."
+    required: false
+  settle-stage:
+    description: "The settle stage's 'stage' output, for the drain stage."
+    required: false
+  settle-reason:
+    description: "The settle stage's 'reason' output, for the drain stage."
+    required: false
+  settle-stopped-at:
+    description: "The settle stage's 'stopped_at' output, for the drain stage."
+    required: false
+  fix-cycles-run:
+    description: "The settle stage's 'fix_cycles_run' output, for the drain stage."
+    required: false
+  event-inputs:
+    description: "toJSON(github.event.inputs), which the continue-drain stage passes on to the next run."
+    required: false
 outputs:
   should_run:
     description: "Whether downstream delivery stages should run ('true' or 'false')."
@@ -96,6 +120,20 @@ outputs:
     description: "Configured stack mode (none, branch, github-native)."
   tracker_config:
     description: "Validated tracker settings as JSON, for the settle stage."
+  auto_drain:
+    description: "'true' when this run drains the stack queue."
+  stage:
+    description: "Settle stage: the ticket stage it chose."
+  reason:
+    description: "Settle stage: why the ticket is blocked (empty otherwise)."
+  stopped_at:
+    description: "Settle stage: the job group that stopped the delivery (empty otherwise)."
+  fix_cycles_run:
+    description: "Fix attempts that started (empty when unknown)."
+  continue:
+    description: "Drain stage: 'true' when a follow-up run should start."
+  drain_count:
+    description: "Drain stage: tickets this drain has run."
   outcome:
     description: "Stage outcome classification."
   approved:

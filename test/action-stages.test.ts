@@ -42,6 +42,8 @@ describe("action-stages pure core", () => {
       "preflight",
       "simulate",
       "stack",
+      "drain",
+      "continue-drain",
     ]);
   });
 

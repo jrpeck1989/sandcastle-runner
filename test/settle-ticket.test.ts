@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { resolveLabelVocabulary } from "../src/core/issue-tracker.ts";
-import { decideSettlement, parseSettleJobs, renderSettleHandover, type SettleJobs } from "../src/core/settle-ticket.ts";
+import { decideSettlement, fixCyclesStarted, parseSettleJobs, renderSettleHandover, type SettleJobs } from "../src/core/settle-ticket.ts";
 
 const PR_URL = "https://github.com/example-org/example-repo/pull/41";
 const RUN_URL = "https://github.com/example-org/example-repo/actions/runs/99/attempts/1";
@@ -202,5 +202,29 @@ describe("renderSettleHandover", () => {
     for (const overrides of [{ report: failure }, { publish: failure, report: SKIPPED }, { publish: SKIPPED, report: SKIPPED }]) {
       expect(render(overrides)).not.toMatch(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:#|https?:)/i);
     }
+  });
+});
+
+describe("fixCyclesStarted", () => {
+  const ended = (result: string, outputs: Record<string, string> = {}) => ({ result, outputs });
+
+  it("reads a single-provider job's own count, even when that job failed", () => {
+    expect(fixCyclesStarted(jobs({ "engineer-claude": ended("failure", { fix_cycles_run: "2" }) }))).toBe(2);
+  });
+
+  it("counts the fix jobs of a provider-separated delivery", () => {
+    const split = {
+      "engineer-claude": SKIPPED,
+      "engineer-implement-claude": ended("success"),
+      "engineer-review-codex": ended("success"),
+      "engineer-fix-claude": ended("failure"),
+      "engineer-fix-codex": SKIPPED,
+    };
+    expect(fixCyclesStarted(jobs(split))).toBe(1);
+  });
+
+  it("does not guess when the job could not say, and knows that nothing ran", () => {
+    expect(fixCyclesStarted(jobs({ "engineer-claude": ended("cancelled") }))).toBeNull();
+    expect(fixCyclesStarted(jobs({ "engineer-claude": SKIPPED }))).toBe(0);
   });
 });

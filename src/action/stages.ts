@@ -1306,10 +1306,11 @@ const readPlan = (path: string): DeliveryPlanRecord => {
 const runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContext): Promise<CliResult> => {
   const mode = parseMode(actionInput(env, "mode"));
   const fail = (reason: string): CliResult => ({ exitCode: 1, stdout: errorCommand(reason), stderr: "" });
-  const planPath = actionInput(env, "plan-path");
-  if (planPath === undefined) return fail("Drain needs the plan-path of the delivery plan from Plan & Claim.");
-  const plan = readPlan(resolve(cwd, planPath));
-  const loadedConfig = loadStageConfig(cwd, undefined, dirname(resolve(cwd, planPath)));
+  const artifactDir = actionInput(env, "artifact-dir");
+  if (artifactDir === undefined) return fail("Drain needs the artifact-dir that holds Plan & Claim's delivery plan.");
+  const planDir = resolve(cwd, artifactDir);
+  const plan = readPlan(join(planDir, "delivery-plan.json"));
+  const loadedConfig = loadStageConfig(cwd, undefined, planDir);
   if (!loadedConfig.ok) return loadedConfig.result;
   const { config } = loadedConfig;
   const problems = validatePublishContext({ env, registry: config.registry });

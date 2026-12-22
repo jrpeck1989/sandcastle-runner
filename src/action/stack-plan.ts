@@ -17,7 +17,7 @@ import type { QueuePolicy, QueueSnapshot } from "../core/issue-tracker.ts";
 import { branchForTicket } from "../core/pull-evidence.ts";
 import { cascadeRestack } from "../core/restack.ts";
 import type { PlannedStackWork } from "../core/stack-drain.ts";
-import { budgetForWork, createStackSelector, queueStop, seedCheckpoint, type StackWork } from "../core/stack-queue.ts";
+import { budgetForWork, createStackSelector, queueStop, seedCheckpoint, type StackCandidate, type StackWork } from "../core/stack-queue.ts";
 
 /** No checkpoint outlives a workflow run, so work that was approved but not published is reviewed again. */
 export const NO_CHECKPOINTS: CheckpointStore = {
@@ -57,6 +57,8 @@ export const planStackWork = async (options: StackPlanOptions): Promise<StackPla
   if (stopped !== null) return { kind: "none", reason: `Nothing can start: ${stopped.detail}.` };
 
   const gitEnv = gitHttpAuthEnv(token);
+  const reader = createGitRestacker({ repoDir: cwd, gitEnv, readOnly: true });
+  const mustMove: string[] = [];
   const selector = createStackSelector({
     config,
     policy,
@@ -65,12 +67,19 @@ export const planStackWork = async (options: StackPlanOptions): Promise<StackPla
     checkpoints: NO_CHECKPOINTS,
     repairStates: createGitRepairStateStore({ repoDir: cwd, gitEnv }),
     changeRequests: createGitHubChangeRequestReader({ repo, client: createGitHubHttpClient(token, fetchFn) }),
-    restacker: createGitRestacker({ repoDir: cwd, gitEnv, readOnly: true }),
+    restacker: {
+      ...reader,
+      restack: async (request) => {
+        const outcome = await reader.restack(request);
+        if (outcome.status === "failed") mustMove.push(outcome.detail);
+        return outcome;
+      },
+    },
     branchExists: (issue) => remoteHasBranch(cwd, branchForTicket(String(issue), policy.branchPrefix), gitEnv),
   });
   const steps = await cascadeRestack({
     snapshot,
-    restacker: createGitRestacker({ repoDir: cwd, gitEnv, readOnly: true }),
+    restacker: reader,
     pullBases: { setPullBase: () => Promise.reject(new Error("the Drain job has to do this")) },
     beforePush: () => Promise.resolve(),
   });
@@ -88,7 +97,14 @@ export const planStackWork = async (options: StackPlanOptions): Promise<StackPla
     };
   }
 
-  const next = await selector.choose(snapshot, steps, (ticketId) => requested === null || ticketId === requested);
+  let next: StackCandidate;
+  try {
+    next = await selector.choose(snapshot, steps, (ticketId) => requested === null || ticketId === requested);
+  } catch (error) {
+    // A branch without a pull request that has to move first. The Drain job can do that; this job cannot.
+    if (mustMove.length === 0) throw error;
+    return { kind: "none", reason: `Nothing can start yet: ${mustMove.join("; ")}.` };
+  }
   if (next === null) return { kind: "none", reason: "No queued ticket can run until a person or CI acts." };
   if ("park" in next) {
     return { kind: "none", reason: `${next.ticket.displayId} needs a person: ${next.park.reason.detail}` };
