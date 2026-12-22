@@ -255,8 +255,12 @@ export const planProviderTopology = (
 /** Fix-and-re-review rounds spelled out as jobs in `.github/workflows/delivery.yml` for provider-separated runs. */
 export const PROVIDER_SEPARATED_MAX_FIX_CYCLES = 3;
 
-/** Says that a provider-separated delivery runs fewer fix cycles than the config allows, or `undefined` when it does not. */
-export const describeFixCycleLimit = (
+/** Fix cycles a run may make. Every scope but `all` is one job of the provider-separated workflow, which has a fixed number of rounds. */
+export const fixCyclesForScope = (roleScope: EngineerRoleScope, configured: number): number =>
+  roleScope === "all" ? configured : Math.min(configured, PROVIDER_SEPARATED_MAX_FIX_CYCLES);
+
+/** The warning for a provider-separated delivery that runs fewer fix cycles than the config allows, else `undefined`. */
+export const fixCycleLimitWarning = (
   topology: Pick<ProviderTopology, "mode">,
   maxFixCycles: number,
 ): string | undefined =>

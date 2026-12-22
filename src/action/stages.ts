@@ -36,9 +36,9 @@ import {
   ACTION_STAGES,
   annotationCommand,
   DELIVERY_PLAN_SCHEMA_VERSION,
-  describeFixCycleLimit,
   ENGINEER_ROLE_SCOPES,
   errorCommand,
+  fixCycleLimitWarning,
   formatGitHubOutputs,
   parseDeliveryPlan,
   planProviderTopology,
@@ -326,8 +326,8 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   }
 
   const topology = planProviderTopology(config);
-  const fixCycleLimit = describeFixCycleLimit(topology, config.maxFixCycles);
-  const fixCycleWarning = fixCycleLimit === undefined ? "" : annotationCommand("warning", fixCycleLimit);
+  const fixCycleLimit = fixCycleLimitWarning(topology, config.maxFixCycles);
+  const fixCycleNotice = fixCycleLimit === undefined ? "" : annotationCommand("warning", fixCycleLimit);
   const skills = loadBundledSkills();
   const policyDigest = computePolicyDigest({
     config,
@@ -366,7 +366,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
     }
     writeOutputs(env, planOutputs(plan, config, planPath));
-    return { exitCode: 0, stdout: `${fixCycleWarning}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+    return { exitCode: 0, stdout: `${fixCycleNotice}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
 
   // Live Plan & Claim: verify protected default branch, queue eligibility, and claim ticket with read + issues:write token only.
@@ -540,11 +540,11 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   // Claim last: if anything above fails, the ticket stays unclaimed and the queue stays free.
   await tracker.setStage(selected.id, "implementing");
   writeOutputs(env, planOutputs(plan, config, planPath));
-  return { exitCode: 0, stdout: `${fixCycleWarning}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+  return { exitCode: 0, stdout: `${fixCycleNotice}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
 };
 
 /** Fix cycles the earlier jobs made, read from the checkpoint they left in the artifact. */
-const priorFixCycles = (cwd: string, artifactDir: string | undefined): number => {
+const readPriorFixCycles = (cwd: string, artifactDir: string | undefined): number => {
   if (artifactDir === undefined) return 0;
   const path = join(resolve(cwd, artifactDir), "checkpoint.json");
   if (!existsSync(path)) return 0;
@@ -561,19 +561,19 @@ const runRejectedSimulation = async (
   factory: SimulatedFactory,
   ticketId: string,
   roleScope: EngineerRoleScope,
-  fixCyclesDone: number,
+  priorFixCycles: number,
 ): Promise<RunTicketResult> => {
-  const runScope = (scope: EngineerRoleScope, fixCyclesAlreadyRun = 0): Promise<RunTicketResult> =>
-    factory.run({ ticketId, behaviour: "complete", reviewerBehaviour: "exhaust-fixes", roleScope: scope, fixCyclesAlreadyRun });
+  const runScope = (scope: EngineerRoleScope, priorCycles = 0): Promise<RunTicketResult> =>
+    factory.run({ ticketId, behaviour: "complete", reviewerBehaviour: "exhaust-fixes", roleScope: scope, priorFixCycles: priorCycles });
 
   if (roleScope === "all" || roleScope === "pr-writer") return runScope("all");
 
   let result = await runScope("implement");
   if (roleScope === "implement") return result;
   const replay: { readonly role: "review" | "fix"; readonly after: number }[] = [];
-  for (let after = 0; after < fixCyclesDone; after += 1) replay.push({ role: "review", after }, { role: "fix", after });
-  replay.push({ role: "review", after: fixCyclesDone });
-  if (roleScope === "fix") replay.push({ role: "fix", after: fixCyclesDone });
+  for (let after = 0; after < priorFixCycles; after += 1) replay.push({ role: "review", after }, { role: "fix", after });
+  replay.push({ role: "review", after: priorFixCycles });
+  if (roleScope === "fix") replay.push({ role: "fix", after: priorFixCycles });
   for (const { role, after } of replay) {
     if (result.outcome === "refused" || result.outcome === "blocked") break;
     // The previous role left its stage label on the practice ticket, which would stop the next one selecting it.
@@ -632,7 +632,7 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
       const ticketId = ticketInput ?? plan?.ticketId ?? SIMULATED_ISSUE_ID;
       const result =
         plan?.simulatedReview === "reject"
-          ? await runRejectedSimulation(factory, ticketId, roleScope, priorFixCycles(cwd, artifactDir))
+          ? await runRejectedSimulation(factory, ticketId, roleScope, readPriorFixCycles(cwd, artifactDir))
           : await factory.run({
               ticketId,
               behaviour: "complete",

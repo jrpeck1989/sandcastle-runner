@@ -15,7 +15,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-export type JobResult = "success" | "failure" | "cancelled" | "skipped";
+type JobResult = "success" | "failure" | "cancelled" | "skipped";
 
 export interface WorkflowStep {
   readonly id?: string;
@@ -51,12 +51,15 @@ export interface WorkflowRunOptions {
   readonly secrets?: Readonly<Record<string, string>>;
   readonly scratch: string;
   readonly onAction: (call: ActionCall) => Promise<ActionReply>;
-  /** Ends a job that would have started with this result instead of running its steps. */
-  readonly interrupt?: Readonly<Record<string, "failure" | "cancelled">>;
+  /**
+   * Ends a job with this result although its condition held. A failed or cancelled
+   * job stops after its last step, so it keeps its outputs and artifacts, which is
+   * the hardest case for the jobs after it.
+   */
+  readonly interrupt?: Readonly<Record<string, Exclude<JobResult, "success">>>;
 }
 
 export interface WorkflowRun {
-  readonly results: Readonly<Record<string, JobResult>>;
   /** Jobs that started, in order. */
   readonly started: readonly string[];
   readonly artifacts: readonly string[];
@@ -114,7 +117,7 @@ const looselyEqual = (left: unknown, right: unknown): boolean => {
 };
 
 /** Evaluates one GitHub Actions expression, without the surrounding `${{ }}`. */
-export const evaluateExpression = (source: string, context: Context, functions: Functions = {}): unknown => {
+const evaluateExpression = (source: string, context: Context, functions: Functions = {}): unknown => {
   const tokens = tokenise(source);
   let at = 0;
   const isOperator = (text: string): boolean => tokens[at]?.kind === "operator" && tokens[at]?.text === text;
@@ -217,7 +220,7 @@ const interpolate = (template: unknown, context: Context): string =>
 const interpolateAll = (values: Readonly<Record<string, unknown>> | undefined, context: Context): Record<string, string> =>
   Object.fromEntries(Object.entries(values ?? {}).map(([name, value]) => [name, interpolate(value, context)]));
 
-export const needsOf = (job: WorkflowJob | undefined): readonly string[] => [job?.needs ?? []].flat();
+const needsOf = (job: WorkflowJob | undefined): readonly string[] => [job?.needs ?? []].flat();
 
 const ACTION_COMMAND = /^node "\$(?:RUNNER_TEMP\/sandcastle-runner|GITHUB_WORKSPACE\/_runner\/bundle)\/action\/index\.js"$/;
 
@@ -301,25 +304,20 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
     if (jobId === undefined || job === undefined) throw new Error(`Jobs need each other or a missing job: ${[...waiting].join(", ")}`);
     waiting.delete(jobId);
     const needs = Object.fromEntries(needsOf(job).map((id) => [id, finished[id]]));
-    if (!shouldStart(jobId, needs)) {
+    const stop = interrupt[jobId];
+    if (!shouldStart(jobId, needs) || stop === "skipped") {
       finished[jobId] = { result: "skipped", outputs: {} };
       continue;
     }
     started.push(jobId);
-    const stop = interrupt[jobId];
-    if (stop !== undefined) {
-      finished[jobId] = { result: stop, outputs: {} };
-      continue;
-    }
     try {
-      finished[jobId] = { result: "success", outputs: await runSteps(jobId, job, needs) };
+      finished[jobId] = { result: stop ?? "success", outputs: await runSteps(jobId, job, needs) };
     } catch (error) {
       errors.push(`${jobId}: ${error instanceof Error ? error.message : String(error)}`);
       finished[jobId] = { result: "failure", outputs: {} };
     }
   }
   return {
-    results: Object.fromEntries(Object.entries(finished).map(([id, { result }]) => [id, result])),
     started,
     artifacts: readdirSync(store).sort(),
     errors,

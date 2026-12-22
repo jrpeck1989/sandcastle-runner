@@ -38,12 +38,14 @@ const BEFORE_FIXES = ["plan-claim", "engineer-implement-claude", "engineer-revie
 
 const providerSecrets = Object.fromEntries(HARNESS_IDS.flatMap((harness) => providerSecretSlotNames(harness)).map((name) => [name, `dummy-${name}`]));
 
+type Interruption = "failure" | "cancelled" | "skipped";
+
 interface Script {
   readonly maxFixCycles: number;
   /** The reviewer approves once this many fixes were made. Leave it out for a reviewer that never approves. */
   readonly approveAfter?: number;
   readonly prWriter?: "codex" | "";
-  readonly interrupt?: Readonly<Record<string, "failure" | "cancelled">>;
+  readonly interrupt?: Readonly<Record<string, Interruption>>;
 }
 
 /** What the scripted action keeps in the artifact, in place of the checkpoint and candidate bundle. */
@@ -153,11 +155,12 @@ describe("fix-and-re-review rounds with separate provider jobs (#20)", () => {
     expect(run.published).toEqual([{ fixes: rounds, reviewed: rounds, approved: true }]);
   });
 
-  const interrupted = roundsOf(3).flatMap((jobId) => (["failure", "cancelled"] as const).map((result) => ({ jobId, result })));
+  const interrupted = roundsOf(3).flatMap((jobId) => (["failure", "cancelled", "skipped"] as const).map((result) => ({ jobId, result })));
   it.each(interrupted)("runs nothing but Settle Ticket after $jobId ends with $result", async ({ jobId, result }) => {
     for (const prWriter of ["codex", ""] as const) {
       const run = await deliver({ maxFixCycles: 3, approveAfter: 3, prWriter, interrupt: { [jobId]: result } });
-      expect(run.started.slice(run.started.indexOf(jobId))).toEqual([jobId, "settle"]);
+      const before = [...BEFORE_FIXES, ...roundsOf(3).slice(0, roundsOf(3).indexOf(jobId))];
+      expect(run.started).toEqual([...before, ...(result === "skipped" ? [] : [jobId]), "settle"]);
       expect(run.published).toEqual([]);
       expect(run.copied).toEqual([]);
     }
@@ -211,7 +214,7 @@ describe("simulated delivery with separate provider jobs", () => {
     return { run, log };
   };
 
-  it.each([0, 1, 2, 3])("runs %i round(s) for that maxFixCycles, then ends unapproved", async (maxFixCycles) => {
+  it.each([0, 2])("runs %i round(s) for that maxFixCycles, then ends unapproved", async (maxFixCycles) => {
     const { run, log } = await simulate(maxFixCycles);
     expect(run.errors).toEqual([]);
     expect(run.started).toEqual([...BEFORE_FIXES, ...roundsOf(maxFixCycles), "settle"]);

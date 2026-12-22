@@ -75,7 +75,7 @@ export interface SimulatedRunOptions {
   readonly stopAfterPrCopy?: boolean;
   readonly roleScope?: EngineerRoleScope;
   /** Fix cycles made by earlier runs of this ticket, so the scripted reviewer and fixer continue from there. */
-  readonly fixCyclesAlreadyRun?: number;
+  readonly priorFixCycles?: number;
   readonly config?: ResolvedRunnerConfig;
   readonly unverifiedImplementModel?: boolean;
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
@@ -200,8 +200,8 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
     const repoInstructionsPath = join(project.repoDir, "AGENTS.md");
     const repoInstructions = existsSync(repoInstructionsPath) ? readFileSync(repoInstructionsPath, "utf8") : undefined;
 
-    let reviewCallIndex = runOptions.fixCyclesAlreadyRun ?? 0;
-    let fixCycleIndex = runOptions.fixCyclesAlreadyRun ?? 0;
+    let reviewCallIndex = runOptions.priorFixCycles ?? 0;
+    let fixCycleIndex = runOptions.priorFixCycles ?? 0;
 
     const usage = createUsageRecorder(effectiveConfig);
     const runId = runOptions.runId ?? `sim-run-${String(runCounter)}`;

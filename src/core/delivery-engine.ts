@@ -8,7 +8,7 @@
  * (`IssueTracker`, `GitWorkspace`, `GitHost`, `CheckpointStore`, `Notifier`,
  * `Clock`, and `ProbeFn`). Zero I/O and zero `@ai-hero/sandcastle` imports.
  */
-import { PROVIDER_SEPARATED_MAX_FIX_CYCLES, rolesForEngineerScope, type EngineerRoleScope } from "./action-stages.ts";
+import { fixCyclesForScope, rolesForEngineerScope, type EngineerRoleScope } from "./action-stages.ts";
 import { errorMessage } from "./bounded-sandbox.ts";
 import type { CheckOutcome } from "./check-outcome.ts";
 import {
@@ -1665,10 +1665,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     // 11. Independent Review & Bounded Fix Loop.
     const activeSession = session;
 
-    const configuredFixCycles = deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles;
-    // A role scope other than `all` is one job of the provider-separated workflow, which has a fixed number of rounds.
-    const maxFixCycles =
-      roleScope === "all" ? configuredFixCycles : Math.min(configuredFixCycles, PROVIDER_SEPARATED_MAX_FIX_CYCLES);
+    const maxFixCycles = fixCyclesForScope(roleScope, deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles);
     const maxReviewParseRetries = deps.config.maxReviewParseRetries;
     const reviewStructuredMode = deps.config.registry.harnesses[reviewAssignment.harness].structuredOutput;
     const reviewOutputSchema =

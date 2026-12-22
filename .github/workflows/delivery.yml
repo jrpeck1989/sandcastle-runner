@@ -16,8 +16,9 @@ name: Sandcastle Delivery (Reusable)
 #      fast path (full `maxFixCycles` loop) when all active roles share one
 #      provider, and expands into provider-separated jobs when roles use different
 #      providers. Those jobs run up to `maxFixCycles` fix -> re-review rounds, at
-#      most 3. Only the review that approves uploads what PR copy and Publish read,
-#      so unapproved code never reaches them.
+#      most 3. PR copy reads only what the approving review uploaded, and Publish
+#      only what an approving review or PR copy uploaded, so unapproved code never
+#      reaches them.
 #      Exports checkpoint.json, candidate.bundle, check evidence, and review
 #      record into its artifact.
 #   3. Publish: trusted release bundle only; short-lived GitHub App token scoped
@@ -507,8 +508,9 @@ jobs:
   # (delivery-plan.json, runner-config.json, candidate.bundle, checkpoint.json)
   # between implement -> review -> (fix -> rereview, up to 3 rounds) -> pr-writer.
   # A review that asks for changes sets `needs_fix` while `maxFixCycles` allows
-  # another round. The review that approves uploads `engineer-approved` (or
-  # `engineer-output` when PR copy needs no provider), and nothing else does.
+  # another round. Only the review that approves uploads `engineer-approved`, which
+  # is all pr-writer reads. Publish reads `engineer-output`, which comes from
+  # pr-writer, or from the approving review when PR copy needs no provider.
   # ============================================================================
   engineer-implement-claude:
     name: Engineer Implement (Claude)
@@ -1066,11 +1068,11 @@ jobs:
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
 
-  # Fix rounds. Every job of every round is spelled out, so each one's provider, its
-  # `needs`, and its single credential can be read and tested here. Only the step
-  # lists are shared: rounds 2 and 3 reuse round 1's through YAML aliases. The
-  # artifact names under `env` are what differs: each round reads the previous
-  # round's review and never overwrites an earlier artifact.
+  # Fix rounds. Every job of every round is spelled out with its provider, `needs`,
+  # and conditions. Only the step lists, which hold the one provider credential, are
+  # shared: rounds 2 and 3 reuse the same provider's steps from round 1 through YAML
+  # aliases. The artifact names under `env` are what differs: each round reads the
+  # previous round's review and never overwrites an earlier artifact.
   engineer-fix-claude:
     name: Engineer Fix (Claude)
     needs:
