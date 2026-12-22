@@ -1,5 +1,6 @@
 /** Cascading restack recovery and stale approvals, end to end. */
 import { describe, expect } from "vitest";
+import { mergeOnGitHub, rebaseLikeGitHub } from "./helpers/github-merge.ts";
 import { stackTest, ticket, type Create, type StackProject } from "./helpers/stack-project.ts";
 
 /** Three stacked PRs, all approved and awaiting a human. */
@@ -16,6 +17,18 @@ const approvalsOn = (project: StackProject, headSha: string): readonly string[] 
     .map((request) => request.body as { readonly head_sha: string; readonly external_id: string })
     .filter((check) => check.head_sha === headSha)
     .map((check) => check.external_id);
+
+/** Merges the bottom PR of a stack of three. GitHub then retargets and rebases the PRs above it by itself. */
+const mergeBottom = async (s: StackProject): Promise<string> => {
+  const oldMiddle = await s.tip(2);
+  const trunk = await mergeOnGitHub(s.project, "factory/issue-1", "squash");
+  s.github.markMerged(s.pullOf(1));
+  s.github.closeIssue(1);
+  await s.github.client.request("PATCH", `https://api.github.com/repos/example-org/example-repo/pulls/${s.pullOf(2)}`, { base: "main" });
+  await rebaseLikeGitHub(s.project, "factory/issue-2", "factory/issue-1", "main");
+  await rebaseLikeGitHub(s.project, "factory/issue-3", oldMiddle, "factory/issue-2");
+  return trunk;
+};
 
 describe.concurrent("stack automation: restack recovery", { timeout: 60_000 }, () => {
   stackTest("moves every child, parents first, when a parent advances, and reviews each one again", async ({ create }) => {
@@ -51,6 +64,58 @@ describe.concurrent("stack automation: restack recovery", { timeout: 60_000 }, (
     expect(s.github.pull(s.pullOf(3))).toMatchObject({ baseRef: "factory/issue-2", baseSha: await s.tip(2) });
     // GitHub keeps merged PRs in their stack, so the same stack is still in use.
     expect(s.github.stackMembers()).toEqual([{ number: 1, pulls: [s.pullOf(1), s.pullOf(2), s.pullOf(3)] }]);
+  });
+
+  stackTest("carries on by itself after GitHub merged the bottom PR and rebased the rest, and reviews both again", async ({ create }) => {
+    const s = await deliveredStack(create);
+    const trunk = await mergeBottom(s);
+    const rebased = [await s.tip(2), await s.tip(3)];
+
+    const result = await s.run();
+
+    expect(result).toMatchObject({ stop: "idle", parked: [] });
+    expect(result.restacks.map((step) => [step.ticketId, step.status])).toEqual([["2", "restacked"], ["3", "restacked"]]);
+    expect(s.takeCalls()).toEqual(["review 2", "review 3"]);
+    expect(await s.subjects(2, trunk)).toEqual(["Build part 2", "Start factory work on #2"]);
+    expect(await s.subjects(3, await s.tip(2))).toEqual(["Build part 3", "Start factory work on #3"]);
+    for (const [index, issue] of [2, 3].entries()) {
+      expect(approvalsOn(s, rebased[index] ?? "")).toEqual([]);
+      expect(approvalsOn(s, await s.tip(issue))).toHaveLength(1);
+      expect(s.github.labels(issue)).toContain("factory:awaiting-human");
+    }
+
+    // The next merge works the same way, because the restack saved the heads it pushed.
+    const next = await mergeOnGitHub(s.project, "factory/issue-2", "merge");
+    s.github.markMerged(s.pullOf(2));
+    s.github.closeIssue(2);
+    await rebaseLikeGitHub(s.project, "factory/issue-3", "factory/issue-2", "main");
+    expect(await s.run()).toMatchObject({ stop: "idle", parked: [] });
+    expect(s.takeCalls()).toEqual(["review 3"]);
+    expect(await s.subjects(3, next)).toEqual(["Build part 3", "Start factory work on #3"]);
+  });
+
+  stackTest("blocks a PR that a person changed after GitHub rebased it, and leaves the PR above it alone", async ({ create }) => {
+    const s = await deliveredStack(create);
+    await mergeBottom(s);
+    const tip = await s.project.pushAsPerson("factory/issue-2", "extra.txt", "By hand\n");
+    const above = await s.tip(3);
+
+    const result = await s.run();
+
+    expect(result.parked).toMatchObject([{ ticketId: "2", reason: { code: "restack-refused" } }]);
+    expect(s.takeCalls()).toEqual([]);
+    expect([await s.tip(2), await s.tip(3)]).toEqual([tip, above]);
+  });
+
+  stackTest("still knows which commits a change request was about after GitHub rebased them", async ({ create }) => {
+    const s = await deliveredStack(create);
+    s.github.addReview(s.pullOf(2), { id: 501, state: "CHANGES_REQUESTED", body: "Please name the unit." });
+    await mergeBottom(s);
+
+    await s.run();
+
+    // The branch did not change since the review, so the fix comes first instead of another look.
+    expect(s.takeCalls().slice(0, 2)).toEqual(["fix 2", "review 2"]);
   });
 
   stackTest("drops the old approval even when the new review cannot run", async ({ create }) => {

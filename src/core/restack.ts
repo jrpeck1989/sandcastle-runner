@@ -15,18 +15,26 @@ import { stagesOfLabels, type LabelVocabulary, type QueueSnapshot, type TrackedT
 import { openRunnerPulls } from "./native-stacks.ts";
 import { ticketIdOfBranch, type PullRequestRecord } from "./pull-evidence.ts";
 
+export interface RestackMove {
+  readonly oldTip: string;
+  readonly newTip: string;
+  /** Set when GitHub rebased the branch: the published head that `oldTip` was proven to hold the same work as. */
+  readonly publishedTip?: string;
+}
+
 export interface RestackRequest {
   readonly issue: number;
   readonly branch: string;
   /** The branch this one should sit on now. */
   readonly baseBranch: string;
   /**
-   * Accept a branch with no readable base record. Only for a branch a human
-   * rewrote and then explicitly handed back.
+   * Accept a branch with no readable base record that is not provably the
+   * runner's own published work. Only for a branch a human rewrote and then
+   * explicitly handed back.
    */
   readonly adoptUnrecorded: boolean;
   /** Called once a clean replay exists, right before it is pushed, so the caller can record its intent first. */
-  readonly beforePush?: (move: { readonly oldTip: string; readonly newTip: string }) => Promise<void>;
+  readonly beforePush?: (move: RestackMove) => Promise<void>;
 }
 
 export type RestackResult =
@@ -47,6 +55,8 @@ export type RestackResult =
   | { readonly status: "failed"; readonly detail: string };
 
 export interface BranchRestacker {
+  /** Saves the head just published for a branch, so that it can still be recognised after GitHub rebases it. */
+  savePublished(branch: string, headSha: string): Promise<void>;
   restack(request: RestackRequest): Promise<RestackResult>;
 }
 
@@ -141,7 +151,7 @@ export interface CascadeRestackOptions {
   readonly restacker: BranchRestacker;
   readonly pullBases: PullBaseEditor;
   /** Records the move before it is pushed, so a crash cannot leave a stale approval in use. */
-  readonly beforePush: (ticketId: TicketId, move: { readonly oldTip: string; readonly newTip: string }) => Promise<void>;
+  readonly beforePush: (ticketId: TicketId, move: RestackMove) => Promise<void>;
 }
 
 /**

@@ -15,9 +15,11 @@ import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { errorMessage } from "../core/bounded-sandbox.ts";
 import { shortSha } from "../core/primitives.ts";
 import { gitTry, type GitOptions } from "./git.ts";
 import { ORCHESTRATOR_GIT_FLAGS } from "./git-workspace.ts";
+import { savePublishedHead } from "./published-head.ts";
 import { removeTree } from "./remove-tree.ts";
 
 const SHA_40 = /^[0-9a-f]{40}$/;
@@ -246,6 +248,8 @@ export interface ImportAndPushCandidateBundleOptions {
   readonly remoteUrl: string;
   /** Short-lived publish token (passed only via git env for http(s) remotes, never CLI args/URL). */
   readonly token?: string;
+  /** Also save the pushed head under its own ref, so a stacked branch is still recognised after GitHub rebases it. */
+  readonly saveHead?: boolean;
 }
 
 export type ImportAndPushFailureCode =
@@ -258,7 +262,12 @@ export type ImportAndPushFailureCode =
   | "push-rejected";
 
 export type ImportAndPushCandidateBundleResult =
-  | { readonly ok: true; readonly headSha: string }
+  | {
+      readonly ok: true;
+      readonly headSha: string;
+      /** Why the pushed head could not be saved. The branch itself was pushed. */
+      readonly saveHeadProblem?: string;
+    }
   | { readonly ok: false; readonly code: ImportAndPushFailureCode; readonly reason: string };
 
 /**
@@ -401,6 +410,13 @@ export const importAndPushCandidateBundle = async (
       };
     }
 
+    if (options.saveHead === true) {
+      try {
+        await savePublishedHead({ ...remoteOpts, cwd: tempRepo, remote: remoteUrl, branch, sha: importedHead });
+      } catch (error) {
+        return { ok: true, headSha: importedHead, saveHeadProblem: errorMessage(error) };
+      }
+    }
     return { ok: true, headSha: importedHead };
   } finally {
     removeTree(tempRepo);

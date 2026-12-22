@@ -112,6 +112,7 @@ A dependent ticket has to wait until the checks of its parent PR pass. If they a
 - When different providers write and review, a change request starts with a new review instead of a fix. Such a run makes at most 3 fixes. If the budget is larger, the rest is available after you hand the ticket back.
 - A fix job that fails or is cancelled is charged only if its fix had started.
 - Budgets are stored in git refs under `refs/sandcastle/repair-state/`, one per ticket. They are not branches. Do not delete them.
+- The last head the runner published for each branch is saved in the same way, under `refs/sandcastle/published/`. See [When GitHub rebases a stack itself](#when-github-rebases-a-stack-itself).
 
 ## Restacking rewrites the branch
 
@@ -123,6 +124,23 @@ This is the only place where the runner force-pushes. These rules protect your c
 - A branch with its own merge commits is not replayed, because GitHub stacks need a linear history. Rebase it by hand.
 
 An independent approval covers one exact base and head commit. A restack changes both, so every restacked PR is reviewed again. Each review counts towards `maxTicketsPerDrain`.
+
+## When GitHub rebases a stack itself
+
+When you merge the bottom PR of a stack, GitHub points the next PR at the merged-into branch and force-pushes a rebase of it. That rebase drops empty commits, and the runner's base record is one. The record says where a ticket's own commits begin, so the runner has to prove that in another way before it goes on.
+
+Each time the runner publishes or restacks a branch, it saves that head under `refs/sandcastle/published/<branch>`. When a branch has no base record, the runner replays the saved commits onto the branch's base and compares the result with what is there now. The files, author, author date and message of every commit must be the same. If they are, it restores the base record, saves GitHub's version on a recovery branch, and has the PR reviewed again. The old approval is never reused.
+
+The ticket gets `factory:blocked`, and nothing is pushed, when:
+
+- anybody added, removed or edited a commit, even an empty one or only its message
+- the branch still holds commits of the PR below it
+- the branch does not sit on the current commit of its base, for example because something else was merged after GitHub's rebase. In a taller stack, sitting on the commit that the runner itself just moved the PR below away from is fine
+- there is no saved head, because the PR was last published by a runner version that did not save one
+
+Look at the branch. If it is what you want and sits on its current base, hand the ticket back: the runner then accepts it as it is and has it reviewed. If the base moved on, rebase the branch first.
+
+This works the same on your machine and in GitHub Actions. Do not delete these refs.
 
 ## Formal change requests
 

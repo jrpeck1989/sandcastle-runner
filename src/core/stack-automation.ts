@@ -23,6 +23,7 @@ import type { GitWorkspace } from "./git-workspace-port.ts";
 import type { BlockCode } from "./implement-outcome.ts";
 import { queuePolicyFromConfig, stagesOfLabels } from "./issue-tracker.ts";
 import type { GitHubStackRegistrar, StackRegistration } from "./native-stacks.ts";
+import { branchForTicket } from "./pull-evidence.ts";
 import { collectRedactableValues } from "./redaction.ts";
 import { chargeFixCycles, recordApproved, type RepairStateStore } from "./repair-state.ts";
 import type { BranchRestacker, PullBaseEditor, RestackStep } from "./restack.ts";
@@ -187,6 +188,7 @@ export const runStackAutomation = async (deps: StackAutomationDeps): Promise<Sta
 
     if (result.outcome === "published") {
       await updateState(ticket.id, (current) => recordApproved(current, reviewId));
+      await deps.restacker.savePublished(branchForTicket(ticket.id, policy.branchPrefix), result.head);
     } else if (result.outcome === "blocked") {
       await updateState(ticket.id, (current) => ({
         ...current,

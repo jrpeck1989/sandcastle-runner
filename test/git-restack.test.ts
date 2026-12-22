@@ -8,9 +8,11 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { createGitRestacker } from "../src/adapters/git-restack.ts";
 import { git } from "../src/adapters/git.ts";
 import { createTempProject, type TempProject } from "../src/adapters/temp-project.ts";
+import { savePublishedHead } from "../src/adapters/published-head.ts";
 import { baseRecordMessage, parseBaseRecord } from "../src/core/issue-branch.ts";
 import { keptRef } from "../src/core/kept-commits.ts";
 import type { BranchRestacker } from "../src/core/restack.ts";
+import { mergeOnGitHub, rebaseLikeGitHub } from "./helpers/github-merge.ts";
 
 let project: TempProject;
 let restacker: BranchRestacker;
@@ -101,7 +103,7 @@ describe("createGitRestacker", { timeout: 60_000 }, () => {
     expect(subjects).toEqual(["Change two.txt by hand", "Start factory work on #2"]);
   });
 
-  it("accepts a branch GitHub already rebased after a merge and refreshes its record", async () => {
+  it("accepts a branch rebased with its record kept, and refreshes that record", async () => {
     await stackOfTwo();
     const trunk = await project.pushAsPerson("main", "one.txt", "one\n");
     await project.gitAsPerson(["fetch", "--quiet", "origin"]);
@@ -208,5 +210,172 @@ describe("createGitRestacker", { timeout: 60_000 }, () => {
     await project.pushAsPerson("main", "trunk.txt", "moved\n");
 
     expect(await restack(1, "main")).toMatchObject({ status: "refused", tip: forged });
+  });
+});
+
+describe("a branch GitHub rebased after its parent merged, which drops the base record", { timeout: 60_000 }, () => {
+  const published = (issue: number) => `refs/sandcastle/published/${branchOf(issue)}`;
+  const publish = async (issue: number): Promise<string> => {
+    const head = await project.remoteTip(branchOf(issue));
+    await git(["fetch", "--quiet", "origin"], { cwd: project.repoDir, env: project.gitEnv });
+    await savePublishedHead({ cwd: project.repoDir, env: project.gitEnv, remote: "origin", branch: branchOf(issue), sha: head });
+    return head;
+  };
+  const publishedStack = async (): Promise<string> => {
+    await stackOfTwo();
+    await publish(1);
+    return publish(2);
+  };
+  const subjectsAfter = async (issue: number, base: string) =>
+    (await project.remoteLog(branchOf(issue), base)).map((commit) => commit.subject);
+  const expectRefused = async (result: Awaited<ReturnType<typeof restack>>, issue: number, tip: string, reason: RegExp) => {
+    expect(result).toMatchObject({ status: "refused", tip });
+    expect(result.status === "refused" ? result.detail : "").toMatch(reason);
+    expect(await project.remoteTip(branchOf(issue))).toBe(tip);
+  };
+  /** Rewrites the tip of issue 2 the way a person with push access could. */
+  const amend = async (args: readonly string[]): Promise<string> => {
+    await project.gitAsPerson(["fetch", "--quiet", "origin"]);
+    await project.gitAsPerson(["checkout", "--quiet", "-B", "amend", `origin/${branchOf(2)}`]);
+    await project.gitAsPerson(["commit", "--quiet", "--amend", "--allow-empty", ...args]);
+    await project.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:${branchOf(2)}`]);
+    return project.remoteTip(branchOf(2));
+  };
+
+  it.each(["merge", "squash", "rebase"] as const)("restores the record after a %s merge, from a clone that never saw the old head", async (method) => {
+    const publishedTip = await publishedStack();
+    const trunk = await mergeOnGitHub(project, branchOf(1), method);
+    const rebased = await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+    expect(await subjectsAfter(2, trunk)).toEqual(["Change two.txt by hand"]);
+    const fresh = join(project.root, "fresh");
+    await git(["clone", "--quiet", "--no-checkout", `file://${project.remoteDir}`, fresh], { cwd: project.root, env: project.gitEnv });
+    const moves: unknown[] = [];
+
+    const result = await createGitRestacker({ repoDir: fresh, gitEnv: project.gitEnv }).restack({
+      issue: 2, branch: branchOf(2), baseBranch: "main", adoptUnrecorded: false,
+      beforePush: (move) => { moves.push(move); return Promise.resolve(); },
+    });
+
+    const newTip = await project.remoteTip(branchOf(2));
+    expect(result).toMatchObject({ status: "restacked", oldTip: rebased, newTip, baseSha: trunk });
+    expect(moves).toEqual([{ oldTip: rebased, newTip, publishedTip }]);
+    const commits = await project.remoteLog(branchOf(2), trunk);
+    expect(commits.map((commit) => commit.subject)).toEqual(["Change two.txt by hand", "Start factory work on #2"]);
+    expect(parseBaseRecord(commits[1]?.message ?? "")).toEqual({ issue: 2, branch: "main", sha: trunk });
+    if (result.status !== "restacked") throw new Error("expected a restack");
+    expect(await project.remoteTip(result.recoveryBranch)).toBe(rebased);
+    // The moved commits are now the last published ones, so the next merge below can be verified too.
+    expect(await inRemote(["rev-parse", published(2)])).toBe(newTip);
+  });
+
+  it("only reports that the branch has to move when it may only read", async () => {
+    await publishedStack();
+    await mergeOnGitHub(project, branchOf(1), "squash");
+    await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+    const refs = await inRemote(["for-each-ref"]);
+    const reader = createGitRestacker({ repoDir: project.repoDir, gitEnv: project.gitEnv, readOnly: true });
+
+    expect(await reader.restack({ issue: 2, branch: branchOf(2), baseBranch: "main", adoptUnrecorded: false })).toMatchObject({ status: "failed" });
+    expect(await inRemote(["for-each-ref"])).toBe(refs);
+  });
+
+  it("carries a stack of three on, where the top PR sits on the middle one as GitHub left it", async () => {
+    await stackOfTwo();
+    await startBranch(3, branchOf(2));
+    await project.pushAsPerson(branchOf(3), "three.txt", "three\n");
+    for (const issue of [1, 2, 3]) await publish(issue);
+    const oldMiddle = await project.remoteTip(branchOf(2));
+    const trunk = await mergeOnGitHub(project, branchOf(1), "squash");
+    await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+    await rebaseLikeGitHub(project, branchOf(3), oldMiddle, branchOf(2));
+
+    expect(await restack(2, "main")).toMatchObject({ status: "restacked", baseSha: trunk });
+    expect(await restack(3, branchOf(2))).toMatchObject({ status: "restacked", baseSha: await project.remoteTip(branchOf(2)) });
+    expect(await subjectsAfter(3, trunk)).toEqual([
+      "Change three.txt by hand", "Start factory work on #3", "Change two.txt by hand", "Start factory work on #2",
+    ]);
+  });
+
+  it("accepts published commits that were empty, which GitHub drops as well", async () => {
+    await stackOfTwo();
+    await project.gitAsPerson(["commit", "--quiet", "--allow-empty", "-m", "Note"]);
+    await project.gitAsPerson(["push", "--quiet", "origin", `HEAD:${branchOf(2)}`]);
+    await publish(2);
+    await mergeOnGitHub(project, branchOf(1), "squash");
+    await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+
+    expect(await restack(2, "main")).toMatchObject({ status: "restacked" });
+  });
+
+  it("refuses a person's extra commit, made before or after GitHub's rebase", async () => {
+    await publishedStack();
+    await mergeOnGitHub(project, branchOf(1), "squash");
+    await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+    const tip = await project.pushAsPerson(branchOf(2), "extra.txt", "extra\n");
+    await expectRefused(await restack(2, "main"), 2, tip, /not the commits the runner last published/);
+  });
+
+  it("refuses an extra commit even when it is empty", async () => {
+    await publishedStack();
+    await mergeOnGitHub(project, branchOf(1), "squash");
+    await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+    await project.gitAsPerson(["commit", "--quiet", "--allow-empty", "-m", "Looks harmless"]);
+    await project.gitAsPerson(["push", "--quiet", "origin", `HEAD:${branchOf(2)}`]);
+    await expectRefused(await restack(2, "main"), 2, await project.remoteTip(branchOf(2)), /not the commits/);
+  });
+
+  it("refuses a whitespace-only change, a new message, and a new author", async () => {
+    await publishedStack();
+    await mergeOnGitHub(project, branchOf(1), "squash");
+    const rebased = await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+    const reset = () => project.gitAsPerson(["push", "--quiet", "--force", "origin", `${rebased}:refs/heads/${branchOf(2)}`]);
+
+    const reworded = await amend(["-m", "Another message"]);
+    await expectRefused(await restack(2, "main"), 2, reworded, /not the commits/);
+    await reset();
+    const reauthored = await amend(["--no-edit", "--author=Someone <someone@example.invalid>"]);
+    await expectRefused(await restack(2, "main"), 2, reauthored, /not the commits/);
+    await reset();
+    await project.gitAsPerson(["checkout", "--quiet", "-B", "space", rebased]);
+    writeFileSync(join(project.personDir, "two.txt"), "  two\n");
+    await project.gitAsPerson(["commit", "--quiet", "--all", "--amend", "--no-edit"]);
+    await project.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:${branchOf(2)}`]);
+    await expectRefused(await restack(2, "main"), 2, await project.remoteTip(branchOf(2)), /not the commits/);
+  });
+
+  it("refuses a branch that still holds its parent's commits", async () => {
+    await publishedStack();
+    const start = await project.remoteTip("main");
+    await project.pushAsPerson("main", "other.txt", "other\n");
+    // Only the records are dropped: the parent's commit moves along with the child's.
+    const tip = await rebaseLikeGitHub(project, branchOf(2), start, "main");
+    await expectRefused(await restack(2, "main"), 2, tip, /not the commits/);
+  });
+
+  it("refuses a rebased branch that does not sit on the current base", async () => {
+    await publishedStack();
+    await mergeOnGitHub(project, branchOf(1), "squash");
+    const tip = await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+    await project.pushAsPerson("main", "later.txt", "later\n");
+    await expectRefused(await restack(2, "main"), 2, tip, /not based on the current main/);
+  });
+
+  it("refuses a branch published before heads were saved, until a person hands it back", async () => {
+    await stackOfTwo();
+    await mergeOnGitHub(project, branchOf(1), "squash");
+    const tip = await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+
+    await expectRefused(await restack(2, "main"), 2, tip, /no saved copy/);
+    expect(await restack(2, "main", true)).toMatchObject({ status: "restacked", oldTip: tip });
+  });
+
+  it("refuses when the saved head carries no record for this ticket", async () => {
+    await stackOfTwo();
+    await publish(1);
+    const other = await project.remoteTip(branchOf(1));
+    await project.gitAsPerson(["push", "--quiet", "origin", `${other}:${published(2)}`]);
+    await mergeOnGitHub(project, branchOf(1), "squash");
+    const tip = await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+    await expectRefused(await restack(2, "main"), 2, tip, /saved copy.*cannot be trusted/);
   });
 });

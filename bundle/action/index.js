@@ -7376,6 +7376,111 @@ import { existsSync as existsSync2, mkdirSync as mkdirSync2, mkdtempSync as mkdt
 import { tmpdir as tmpdir2 } from "node:os";
 import { dirname, join as join4 } from "node:path";
 
+// src/core/bounded-sandbox.ts
+var formatDuration = (ms) => ms < 1e3 ? `${ms}ms` : `${ms / 1e3}s`;
+var DeadlineExceeded = class extends Error {
+  constructor(phase, limitMs) {
+    super(`${phase} exceeded its ${formatDuration(limitMs)} limit`);
+    this.name = "DeadlineExceeded";
+  }
+};
+var errorMessage = (error3) => error3 instanceof Error ? error3.message : String(error3);
+var withDeadline = async (phase, limitMs, work) => {
+  const controller = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      const error3 = new DeadlineExceeded(phase, limitMs);
+      controller.abort(error3);
+      reject(error3);
+    }, limitMs);
+  });
+  try {
+    return await Promise.race([work(controller.signal), deadline]);
+  } finally {
+    if (timer !== void 0) clearTimeout(timer);
+  }
+};
+var timed = async (now3, work) => {
+  const start3 = now3();
+  const value2 = await work();
+  return { value: value2, ms: now3() - start3 };
+};
+var SETUP_FAILED_TEARDOWN = "setup failed; partly started sandbox was cleaned up before execution";
+var teardownAndReport = async (session2, limitMs) => {
+  try {
+    await withDeadline("teardown", limitMs, (signal) => session2.teardown(signal));
+    return { status: "clean" };
+  } catch (error3) {
+    const message = errorMessage(error3);
+    try {
+      await withDeadline("fallback cleanup", limitMs, () => session2.forceCleanup());
+      return { status: "failed", error: message, fallbackCleanup: "clean" };
+    } catch (fallbackError) {
+      return {
+        status: "failed",
+        error: message,
+        fallbackCleanup: "failed",
+        fallbackError: errorMessage(fallbackError)
+      };
+    }
+  }
+};
+var runBoundedSandbox = async (deps) => {
+  const { limits, now: now3 } = deps;
+  const diagnostics = [];
+  const setupStart = now3();
+  let session2;
+  try {
+    session2 = await withDeadline("setup", limits.setupMs, (signal) => deps.setup(signal));
+  } catch (error3) {
+    return {
+      outcome: "setup-failed",
+      timings: { setupMs: now3() - setupStart },
+      teardown: { status: "skipped", reason: SETUP_FAILED_TEARDOWN },
+      diagnostics: [`Setup failed: ${errorMessage(error3)}`]
+    };
+  }
+  const setupMs = now3() - setupStart;
+  const execStart = now3();
+  let outcome;
+  let completionSignal;
+  let exitCode;
+  try {
+    const report = await withDeadline("task", limits.taskMs, (signal) => session2.execute(signal));
+    completionSignal = report.completionSignal;
+    exitCode = report.exitCode;
+    outcome = report.completed ? "succeeded" : "task-failed";
+    if (!report.completed) {
+      diagnostics.push("Task failed: the sandboxed task stopped without completing.");
+    }
+  } catch (error3) {
+    if (error3 instanceof DeadlineExceeded) {
+      outcome = "timed-out";
+      diagnostics.push(`Task timed out: ${error3.message}.`);
+    } else {
+      outcome = "task-failed";
+      diagnostics.push(`Task failed: ${errorMessage(error3)}`);
+    }
+  }
+  const executionMs = now3() - execStart;
+  const { value: teardown, ms: teardownMs } = await timed(now3, () => teardownAndReport(session2, limits.teardownMs));
+  if (teardown.status === "failed") {
+    diagnostics.push(`Teardown failed: ${teardown.error}`);
+    if (teardown.fallbackCleanup === "failed") {
+      diagnostics.push(`Fallback cleanup also failed: ${teardown.fallbackError ?? "unknown error"}.`);
+    }
+  }
+  return {
+    outcome,
+    ...completionSignal !== void 0 ? { completionSignal } : {},
+    ...exitCode !== void 0 ? { exitCode } : {},
+    timings: { setupMs, executionMs, teardownMs },
+    teardown,
+    diagnostics
+  };
+};
+
 // src/core/primitives.ts
 var isRecord = (value2) => typeof value2 === "object" && value2 !== null && !Array.isArray(value2);
 var shortSha = (sha) => sha.slice(0, 7);
@@ -11411,6 +11516,18 @@ var session = (ctx) => {
   };
 };
 
+// src/adapters/published-head.ts
+var REF_ROOT = "refs/sandcastle/published";
+var PUBLISHED_HEADS_REFSPEC = `+${REF_ROOT}/*:${REF_ROOT}/*`;
+var publishedHeadRef = (branch) => `${REF_ROOT}/${branch}`;
+var savePublishedHead = async (options) => {
+  const { cwd, remote, branch, sha, env } = options;
+  await git([...ORCHESTRATOR_GIT_FLAGS, "push", "--quiet", remote, `+${sha}:${publishedHeadRef(branch)}`], {
+    cwd,
+    ...env === void 0 ? {} : { env }
+  });
+};
+
 // src/adapters/candidate-bundle.ts
 var SHA_40 = /^[0-9a-f]{40}$/;
 var BUNDLE_FETCH_FLAGS = [
@@ -11682,6 +11799,13 @@ var importAndPushCandidateBundle = async (options) => {
         code: "push-rejected",
         reason: `Non-force push of ${branch}@${shortSha(importedHead)} failed: ${pushed.stderr.trim() || `git push exited ${String(pushed.code)}`}`
       };
+    }
+    if (options.saveHead === true) {
+      try {
+        await savePublishedHead({ ...remoteOpts, cwd: tempRepo, remote: remoteUrl, branch, sha: importedHead });
+      } catch (error3) {
+        return { ok: true, headSha: importedHead, saveHeadProblem: errorMessage(error3) };
+      }
     }
     return { ok: true, headSha: importedHead };
   } finally {
@@ -15604,7 +15728,7 @@ __export(Effect_exports, {
   tapError: () => tapError3,
   tapErrorCause: () => tapErrorCause3,
   tapErrorTag: () => tapErrorTag2,
-  timed: () => timed2,
+  timed: () => timed22,
   timedWith: () => timedWith2,
   timeout: () => timeout2,
   timeoutFail: () => timeoutFail2,
@@ -24451,7 +24575,7 @@ var tapErrorCause = /* @__PURE__ */ dual(2, (self, f) => matchCauseEffect(self, 
   onFailure: (cause3) => zipRight2(f(cause3), failCause(cause3)),
   onSuccess: succeed
 }));
-var timed = (self) => timedWith(self, currentTimeNanos2);
+var timed2 = (self) => timedWith(self, currentTimeNanos2);
 var timedWith = /* @__PURE__ */ dual(2, (self, nanos2) => summarized(self, nanos2, (start3, end5) => nanos(end5 - start3)));
 var tracerWith3 = tracerWith2;
 var tracer = /* @__PURE__ */ tracerWith3(succeed);
@@ -32932,7 +33056,7 @@ var withConsoleScoped2 = withConsoleScoped;
 var withConsole2 = withConsole;
 var delay2 = delay;
 var sleep4 = sleep3;
-var timed2 = timed;
+var timed22 = timed2;
 var timedWith2 = timedWith;
 var timeout2 = timeout;
 var timeoutOption2 = timeoutOption;
@@ -80253,111 +80377,6 @@ var checkPodmanMachine = async () => new Promise((resolve12, reject) => {
 });
 var isRunningMachine = (machine) => typeof machine === "object" && machine !== null && "Running" in machine && machine.Running === true;
 
-// src/core/bounded-sandbox.ts
-var formatDuration = (ms) => ms < 1e3 ? `${ms}ms` : `${ms / 1e3}s`;
-var DeadlineExceeded = class extends Error {
-  constructor(phase, limitMs) {
-    super(`${phase} exceeded its ${formatDuration(limitMs)} limit`);
-    this.name = "DeadlineExceeded";
-  }
-};
-var errorMessage = (error3) => error3 instanceof Error ? error3.message : String(error3);
-var withDeadline = async (phase, limitMs, work) => {
-  const controller = new AbortController();
-  let timer;
-  const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      const error3 = new DeadlineExceeded(phase, limitMs);
-      controller.abort(error3);
-      reject(error3);
-    }, limitMs);
-  });
-  try {
-    return await Promise.race([work(controller.signal), deadline]);
-  } finally {
-    if (timer !== void 0) clearTimeout(timer);
-  }
-};
-var timed3 = async (now3, work) => {
-  const start3 = now3();
-  const value2 = await work();
-  return { value: value2, ms: now3() - start3 };
-};
-var SETUP_FAILED_TEARDOWN = "setup failed; partly started sandbox was cleaned up before execution";
-var teardownAndReport = async (session2, limitMs) => {
-  try {
-    await withDeadline("teardown", limitMs, (signal) => session2.teardown(signal));
-    return { status: "clean" };
-  } catch (error3) {
-    const message = errorMessage(error3);
-    try {
-      await withDeadline("fallback cleanup", limitMs, () => session2.forceCleanup());
-      return { status: "failed", error: message, fallbackCleanup: "clean" };
-    } catch (fallbackError) {
-      return {
-        status: "failed",
-        error: message,
-        fallbackCleanup: "failed",
-        fallbackError: errorMessage(fallbackError)
-      };
-    }
-  }
-};
-var runBoundedSandbox = async (deps) => {
-  const { limits, now: now3 } = deps;
-  const diagnostics = [];
-  const setupStart = now3();
-  let session2;
-  try {
-    session2 = await withDeadline("setup", limits.setupMs, (signal) => deps.setup(signal));
-  } catch (error3) {
-    return {
-      outcome: "setup-failed",
-      timings: { setupMs: now3() - setupStart },
-      teardown: { status: "skipped", reason: SETUP_FAILED_TEARDOWN },
-      diagnostics: [`Setup failed: ${errorMessage(error3)}`]
-    };
-  }
-  const setupMs = now3() - setupStart;
-  const execStart = now3();
-  let outcome;
-  let completionSignal;
-  let exitCode;
-  try {
-    const report = await withDeadline("task", limits.taskMs, (signal) => session2.execute(signal));
-    completionSignal = report.completionSignal;
-    exitCode = report.exitCode;
-    outcome = report.completed ? "succeeded" : "task-failed";
-    if (!report.completed) {
-      diagnostics.push("Task failed: the sandboxed task stopped without completing.");
-    }
-  } catch (error3) {
-    if (error3 instanceof DeadlineExceeded) {
-      outcome = "timed-out";
-      diagnostics.push(`Task timed out: ${error3.message}.`);
-    } else {
-      outcome = "task-failed";
-      diagnostics.push(`Task failed: ${errorMessage(error3)}`);
-    }
-  }
-  const executionMs = now3() - execStart;
-  const { value: teardown, ms: teardownMs } = await timed3(now3, () => teardownAndReport(session2, limits.teardownMs));
-  if (teardown.status === "failed") {
-    diagnostics.push(`Teardown failed: ${teardown.error}`);
-    if (teardown.fallbackCleanup === "failed") {
-      diagnostics.push(`Fallback cleanup also failed: ${teardown.fallbackError ?? "unknown error"}.`);
-    }
-  }
-  return {
-    outcome,
-    ...completionSignal !== void 0 ? { completionSignal } : {},
-    ...exitCode !== void 0 ? { exitCode } : {},
-    timings: { setupMs, executionMs, teardownMs },
-    teardown,
-    diagnostics
-  };
-};
-
 // src/core/teardown.ts
 var teardownLeftovers = (observed) => {
   const leftovers = [];
@@ -83452,11 +83471,10 @@ var emptyRepairState = (repositoryId, ticketId) => ({
   sameWorkTips: []
 });
 var isSameWork = (state, a2, b) => a2 !== null && b !== null && (a2 === b || state.sameWorkTips.includes(a2) && state.sameWorkTips.includes(b));
-var recordRestack = (state, move) => ({
-  ...state,
-  needsReview: true,
-  sameWorkTips: [...state.sameWorkTips.includes(move.oldTip) ? state.sameWorkTips : [move.oldTip], move.newTip]
-});
+var recordRestack = (state, { oldTip, newTip, publishedTip = oldTip }) => {
+  const known = state.sameWorkTips.includes(oldTip) || state.sameWorkTips.includes(publishedTip) ? state.sameWorkTips : [];
+  return { ...state, needsReview: true, sameWorkTips: [.../* @__PURE__ */ new Set([...known, publishedTip, oldTip, newTip])] };
+};
 var budgetOf = (state, reviewId) => state.changeRequests.find((entry) => entry.reviewId === reviewId) ?? { reviewId, fixCyclesRun: 0, addressed: false };
 var withBudget = (state, budget) => ({
   ...state,
@@ -93523,14 +93541,14 @@ import { tmpdir as tmpdir8 } from "node:os";
 import { join as join23 } from "node:path";
 
 // src/adapters/git-repair-state-store.ts
-var REF_ROOT = "refs/sandcastle/repair-state";
+var REF_ROOT2 = "refs/sandcastle/repair-state";
 var FILE = "repair-state.json";
-var repairStateRef = (ticketId) => `${REF_ROOT}/${encodeURIComponent(ticketId).replaceAll(".", "%2E")}`;
+var repairStateRef = (ticketId) => `${REF_ROOT2}/${encodeURIComponent(ticketId).replaceAll(".", "%2E")}`;
 var createGitRepairStateStore = (options) => {
   const inRepo = { cwd: options.repoDir, ...options.gitEnv === void 0 ? {} : { env: options.gitEnv } };
   const run6 = (args2, stdin4) => git([...ORCHESTRATOR_GIT_FLAGS, ...args2], { ...inRepo, ...stdin4 === void 0 ? {} : { stdin: stdin4 } });
   let fetched;
-  const fetchOnce = () => fetched ??= run6(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "origin", `+${REF_ROOT}/*:${REF_ROOT}/*`]);
+  const fetchOnce = () => fetched ??= run6(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "origin", `+${REF_ROOT2}/*:${REF_ROOT2}/*`]);
   const tipOf2 = async (ref) => {
     const found = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], inRepo);
     return found.code === 0 ? found.stdout.trim() : null;
@@ -93581,42 +93599,6 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
     return found.code === 0 ? found.stdout.trim() : null;
   };
   const isAncestor = async (ancestor, of4) => (await attempt4(["merge-base", "--is-ancestor", ancestor, of4])).code === 0;
-  const ownCommits = async (request2, tip, baseTip) => {
-    const range = `${baseTip}..${tip}`;
-    const line = parseCommitLog(`${await run6(["log", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B%x00", range])}
-`);
-    const recordIndexes = line.flatMap((commit, index) => parseBaseRecord(commit.message)?.issue === request2.issue ? [index] : []);
-    const [recordIndex] = recordIndexes;
-    let commits;
-    let recordedBase = null;
-    if (recordIndex === void 0) {
-      if (!request2.adoptUnrecorded) {
-        return { ok: false, detail: `${request2.branch} has no base record for this ticket, so its own commits cannot be told apart from its parent's` };
-      }
-      if (!await isAncestor(baseTip, tip)) {
-        return { ok: false, detail: `${request2.branch} has no base record and is not based on the current ${request2.baseBranch}; rebase it onto ${request2.baseBranch} by hand first` };
-      }
-      commits = line;
-    } else {
-      if (recordIndexes.length > 1) {
-        return { ok: false, detail: `${request2.branch} records its base ${recordIndexes.length} times, so its history cannot be trusted` };
-      }
-      const recordCommit = line[recordIndex];
-      const record = recordCommit === void 0 ? null : parseBaseRecord(recordCommit.message);
-      const parent = recordCommit?.parents[0];
-      const trusted = record !== null && parent !== void 0 && recordCommit?.parents.length === 1 && (parent === record.sha || await isAncestor(parent, baseTip));
-      if (!trusted) {
-        return { ok: false, detail: `${request2.branch} has a base record that does not match its history` };
-      }
-      recordedBase = parent === record.sha ? { branch: record.branch, sha: record.sha } : null;
-      commits = line.slice(recordIndex + 1);
-    }
-    const merge9 = commits.find((commit) => commit.parents.length !== 1);
-    if (merge9 !== void 0) {
-      return { ok: false, detail: `${request2.branch} contains merge commit ${shortSha(merge9.sha)}, which a replay would flatten; GitHub stacks need linear history` };
-    }
-    return { ok: true, commits, recordedBase };
-  };
   const replay = async (commit, onto) => {
     const merged = await attempt4([
       "merge-tree",
@@ -93641,6 +93623,101 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
 `
       })
     };
+  };
+  const firstParentLine = async (range) => parseCommitLog(`${await run6(["log", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B%x00", range])}
+`);
+  const contentOf = async (sha) => (await run6(["log", "-1", "--date=raw", "--format=%T%x1f%an%x1f%ae%x1f%ad%x1f%B", sha])).trimEnd();
+  const treeOf = (commit) => run6(["rev-parse", "--verify", `${commit}^{tree}`]);
+  const publishedCommits = async (request2, publishedTip, baseTip) => {
+    const line = await firstParentLine(`${baseTip}..${publishedTip}`);
+    const records = line.flatMap((commit, index) => {
+      const record = parseBaseRecord(commit.message);
+      return record?.issue === request2.issue ? [{ commit, index, record }] : [];
+    });
+    const [found] = records;
+    if (found === void 0 || records.length !== 1 || found.commit.parents.length !== 1 || found.commit.parents[0] !== found.record.sha) return null;
+    const commits = line.slice(found.index + 1);
+    return commits.length > 0 && commits.every((commit) => commit.parents.length === 1) ? commits : null;
+  };
+  const startsOf = async (baseBranch, baseTip, tip) => {
+    const anyRestack = buildRecoveryBranchName(baseBranch, "restack", "0").replace(/0$/, "*");
+    const saved = await run6(["for-each-ref", "--format=%(objectname)", `refs/remotes/origin/${anyRestack}`]);
+    const starts = [];
+    for (const start3 of /* @__PURE__ */ new Set([baseTip, ...saved.split("\n").filter((sha) => sha !== "")])) {
+      if (await isAncestor(start3, tip)) starts.push(start3);
+    }
+    return starts;
+  };
+  const verifyAgainstPublished = async (request2, tip, baseTip) => {
+    const { branch, baseBranch } = request2;
+    const no = (detail) => ({ ok: false, detail });
+    await run6(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "origin", PUBLISHED_HEADS_REFSPEC]);
+    const publishedTip = await tipOf2(publishedHeadRef(branch));
+    if (publishedTip === null) return no("there is no saved copy of what the runner last published to compare them with");
+    const published = await publishedCommits(request2, publishedTip, baseTip);
+    if (published === null) return no(`the saved copy of what the runner last published, ${shortSha(publishedTip)}, cannot be trusted`);
+    const starts = await startsOf(baseBranch, baseTip, tip);
+    if (starts.length === 0) return no(`it is not based on the current ${baseBranch}`);
+    for (const start3 of starts) {
+      const commits = await firstParentLine(`${start3}..${tip}`);
+      if (commits.length === 0 || commits[0]?.parents[0] !== start3 || commits.some((commit) => commit.parents.length !== 1)) continue;
+      if (await sameAsReplayed(commits, published, start3)) return { ok: true, commits, recordedBase: null, publishedTip };
+    }
+    return no(`they are not the commits the runner last published at ${shortSha(publishedTip)}`);
+  };
+  const sameAsReplayed = async (commits, published, start3) => {
+    let onto = start3;
+    let matched = 0;
+    for (const commit of published) {
+      const replayed = await replay(commit, onto);
+      if ("files" in replayed) return false;
+      if (await treeOf(replayed.tip) === await treeOf(onto)) continue;
+      const actual = commits[matched];
+      if (actual === void 0 || await contentOf(actual.sha) !== await contentOf(replayed.tip)) return false;
+      matched += 1;
+      onto = replayed.tip;
+    }
+    return matched === commits.length;
+  };
+  const ownCommits = async (request2, tip, baseTip) => {
+    const range = `${baseTip}..${tip}`;
+    const line = await firstParentLine(range);
+    const recordIndexes = line.flatMap((commit, index) => parseBaseRecord(commit.message)?.issue === request2.issue ? [index] : []);
+    const [recordIndex] = recordIndexes;
+    let commits;
+    let recordedBase = null;
+    if (recordIndex === void 0) {
+      const verified = await verifyAgainstPublished(request2, tip, baseTip);
+      if (verified.ok) return verified;
+      if (!request2.adoptUnrecorded) {
+        return {
+          ok: false,
+          detail: `${request2.branch} has no base record for this ticket, so its own commits cannot be told apart from its parent's: ${verified.detail}`
+        };
+      }
+      if (!await isAncestor(baseTip, tip)) {
+        return { ok: false, detail: `${request2.branch} has no base record and is not based on the current ${request2.baseBranch}; rebase it onto ${request2.baseBranch} by hand first` };
+      }
+      commits = line;
+    } else {
+      if (recordIndexes.length > 1) {
+        return { ok: false, detail: `${request2.branch} records its base ${recordIndexes.length} times, so its history cannot be trusted` };
+      }
+      const recordCommit = line[recordIndex];
+      const record = recordCommit === void 0 ? null : parseBaseRecord(recordCommit.message);
+      const parent = recordCommit?.parents[0];
+      const trusted = record !== null && parent !== void 0 && recordCommit?.parents.length === 1 && (parent === record.sha || await isAncestor(parent, baseTip));
+      if (!trusted) {
+        return { ok: false, detail: `${request2.branch} has a base record that does not match its history` };
+      }
+      recordedBase = parent === record.sha ? { branch: record.branch, sha: record.sha } : null;
+      commits = line.slice(recordIndex + 1);
+    }
+    const merge9 = commits.find((commit) => commit.parents.length !== 1);
+    if (merge9 !== void 0) {
+      return { ok: false, detail: `${request2.branch} contains merge commit ${shortSha(merge9.sha)}, which a replay would flatten; GitHub stacks need linear history` };
+    }
+    return { ok: true, commits, recordedBase };
   };
   const restack = async (request2) => {
     const { branch, baseBranch, issue } = request2;
@@ -93673,7 +93750,7 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
       newTip = replayed.tip;
     }
     if (kept !== null) await run6(["update-ref", "-d", keptRef(branch), kept]);
-    await request2.beforePush?.({ oldTip: tip, newTip });
+    await request2.beforePush?.({ oldTip: tip, newTip, ...own.publishedTip === void 0 ? {} : { publishedTip: own.publishedTip } });
     const recoveryBranch = buildRecoveryBranchName(branch, "restack", shortSha(tip));
     const pushed = await attempt4([
       "push",
@@ -93682,7 +93759,8 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
       `--force-with-lease=refs/heads/${branch}:${tip}`,
       "origin",
       `${newTip}:refs/heads/${branch}`,
-      `${tip}:refs/heads/${recoveryBranch}`
+      `${tip}:refs/heads/${recoveryBranch}`,
+      `+${newTip}:${publishedHeadRef(branch)}`
     ]);
     if (pushed.code !== 0) {
       return { status: "failed", detail: `the restacked ${branch} could not be pushed: ${pushed.stderr.replace(/\s+/g, " ").trim()}` };
@@ -93690,6 +93768,7 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
     return { status: "restacked", oldTip: tip, newTip, baseSha: baseTip, recoveryBranch };
   };
   return {
+    savePublished: (branch, sha) => savePublishedHead({ cwd: repoDir, remote: "origin", branch, sha, ...gitEnv === void 0 ? {} : { env: gitEnv } }),
     restack: async (request2) => {
       try {
         return await restack(request2);
@@ -95029,7 +95108,8 @@ var runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
     defaultBranch,
     expectedHeadSha: checkpoint.headSha,
     remoteUrl,
-    ...publishToken === "" ? {} : { token: publishToken }
+    ...publishToken === "" ? {} : { token: publishToken },
+    saveHead: config2.stack.mode === "github-native"
   });
   if (!pushed.ok) {
     writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: pushed.code });
@@ -95047,6 +95127,10 @@ var runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
       stderr: result2.stderr
     };
   }
+  const warning = pushed.saveHeadProblem === void 0 ? "" : annotationCommand(
+    "warning",
+    `The pull request was published, but its head could not be saved. If GitHub rebases this branch after a merge, a person will have to hand the ticket back. ${pushed.saveHeadProblem}`
+  );
   const payload = JSON.parse(result2.stdout);
   writeOutputs(env, {
     published: payload.ok ? "true" : "false",
@@ -95054,7 +95138,7 @@ var runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
     pr_url: payload.pull?.url ?? "",
     outcome: payload.action ?? "published"
   });
-  return result2;
+  return { ...result2, stdout: `${warning}${result2.stdout}` };
 };
 var runReportStage = async ({ cwd, env, fetchFn }) => {
   const mode = parseMode(actionInput(env, "mode"));
