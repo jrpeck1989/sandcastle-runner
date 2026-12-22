@@ -31,6 +31,7 @@ export const ACTION_STAGES = [
   "preflight",
   "simulate",
   "stack",
+  "record-delivery",
   "drain",
   "continue-drain",
 ] as const;

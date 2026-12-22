@@ -2,7 +2,7 @@ name: Sandcastle Runner
 description: Executes one trusted stage of sandcastle-runner strictly from this release bundle without loading code from the consumer checkout.
 inputs:
   stage:
-    description: "Trusted stage to run: plan-claim, engineer, publish, report, settle, drain, continue-drain, preflight, simulate, or stack."
+    description: "Trusted stage to run: plan-claim, engineer, publish, report, settle, record-delivery, drain, continue-drain, preflight, simulate, or stack."
     required: true
   mode:
     description: "Execution mode: simulated or live."
@@ -63,7 +63,7 @@ inputs:
     description: "Tracker settings as JSON for the settle stage (Plan & Claim's tracker_config output)."
     required: false
   job-results:
-    description: "GitHub's toJSON(needs) for the settle stage: the result and outputs of every earlier job."
+    description: "GitHub's toJSON(needs) for the settle and record-delivery stages: the result and outputs of every earlier job."
     required: false
   simulated-review:
     description: "What the scripted reviewer does in a simulated plan-claim stage: approve or reject."
@@ -83,12 +83,6 @@ inputs:
     required: false
   settle-reason:
     description: "The settle stage's 'reason' output, for the drain stage."
-    required: false
-  settle-stopped-at:
-    description: "The settle stage's 'stopped_at' output, for the drain stage."
-    required: false
-  fix-cycles-run:
-    description: "The settle stage's 'fix_cycles_run' output, for the drain stage."
     required: false
   event-inputs:
     description: "toJSON(github.event.inputs), which the continue-drain stage passes on to the next run."
@@ -126,8 +120,6 @@ outputs:
     description: "Settle stage: the ticket stage it chose."
   reason:
     description: "Settle stage: why the ticket is blocked (empty otherwise)."
-  stopped_at:
-    description: "Settle stage: the job group that stopped the delivery (empty otherwise)."
   fix_cycles_run:
     description: "Fix attempts that started (empty when unknown)."
   continue:

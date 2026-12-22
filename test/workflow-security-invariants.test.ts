@@ -366,6 +366,21 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     ]);
   });
 
+  it("saves the fix budget before Settle releases the ticket, from the same job results and with contents:write only", () => {
+    const job = parsed.jobs["stack-record"];
+    expect(job?.permissions).toEqual({});
+    // Settle waits for it, and it must see every job Settle sees.
+    const settleNeeds = [parsed.jobs.settle?.needs ?? []].flat();
+    expect(settleNeeds).toContain("stack-record");
+    expect([job?.needs ?? []].flat()).toEqual(settleNeeds.filter((id) => id !== "stack-record"));
+    expect(job?.if).toContain("needs.plan-claim.outputs.auto_drain == 'true'");
+    expect(collectSecretsReferenced(job)).toEqual(["SANDCASTLE_APP_CLIENT_ID", "SANDCASTLE_APP_PRIVATE_KEY"]);
+    const [token] = appTokenStepsOf(job ?? {});
+    expect(Object.entries(token?.with ?? {}).filter(([name]) => name.startsWith("permission-"))).toEqual([["permission-contents", "write"]]);
+    expect((job?.steps ?? []).filter((step) => step.uses?.startsWith("actions/checkout@"))).toEqual([]);
+    expect((job?.steps ?? []).at(-1)?.env?.["INPUT_JOB-RESULTS"]).toBe("${{ toJSON(needs) }}");
+  });
+
   it("lets only Continue Drain start a workflow, with a token that can do nothing else", () => {
     const starters = Object.entries(parsed.jobs).filter(([, job]) => JSON.stringify(job).includes("permission-actions"));
     expect(starters.map(([jobId]) => jobId)).toEqual(["stack-continue"]);
@@ -401,8 +416,6 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
         "INPUT_SETTLE-RESULT": "${{ needs.settle.result }}",
         "INPUT_SETTLE-STAGE": "${{ needs.settle.outputs.stage }}",
         "INPUT_SETTLE-REASON": "${{ needs.settle.outputs.reason }}",
-        "INPUT_SETTLE-STOPPED-AT": "${{ needs.settle.outputs.stopped_at }}",
-        "INPUT_FIX-CYCLES-RUN": "${{ needs.settle.outputs.fix_cycles_run }}",
       });
     }
     expect(envsOf("stack-continue", "continue-drain")).toEqual([
@@ -411,7 +424,7 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
         "INPUT_EVENT-INPUTS": "${{ toJSON(github.event.inputs) }}",
       }),
     ]);
-    expect(Object.keys(parsed.jobs.settle?.outputs ?? {})).toEqual(["stage", "reason", "stopped_at", "fix_cycles_run"]);
+    expect(Object.keys(parsed.jobs.settle?.outputs ?? {})).toEqual(["stage", "reason"]);
     for (const provider of ["claude", "codex", "antigravity", "opencode"]) {
       expect(parsed.jobs[`engineer-${provider}`]?.outputs?.fix_cycles_run).toBe("${{ steps.eng-live.outputs.fix_cycles_run }}");
     }

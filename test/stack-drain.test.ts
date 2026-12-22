@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import { emptyRepairState } from "../src/core/repair-state.ts";
 import {
   followUpInputs,
+  followUpProblem,
+  parseDeliveryEnding,
   parseCallerWorkflow,
   parseDrainCount,
-  parseDrainDelivery,
   parsePlannedStackWork,
   recordDelivery,
   renderDrainSummary,
@@ -27,14 +28,12 @@ describe("parseDrainCount", () => {
   });
 });
 
-describe("parseDrainDelivery", () => {
-  const settled = { settleResult: "success", stage: "awaiting-human", reason: "", stoppedAt: "", fixCyclesRun: "1" };
+describe("parseDeliveryEnding", () => {
+  const settled = { settleResult: "success", stage: "awaiting-human", reason: "" };
 
   it("reads a delivered and a rejected ticket", () => {
-    expect(parseDrainDelivery(settled)).toEqual({ ended: "awaiting-human", fixCyclesRun: 1, checksPassed: true });
-    expect(parseDrainDelivery({ ...settled, stage: "blocked", reason: "not-approved", stoppedAt: "Engineer" })).toMatchObject({
-      ended: "not-approved",
-    });
+    expect(parseDeliveryEnding(settled)).toBe("awaiting-human");
+    expect(parseDeliveryEnding({ ...settled, stage: "blocked", reason: "not-approved" })).toBe("not-approved");
   });
 
   it.each([
@@ -42,10 +41,21 @@ describe("parseDrainDelivery", () => {
     { settleResult: "cancelled" },
     { settleResult: undefined },
     { stage: "" },
-    { stage: "blocked", reason: "failed", stoppedAt: "Engineer" },
-    { stage: "blocked", reason: "cancelled", stoppedAt: "Engineer" },
+    { stage: "blocked", reason: "failed" },
+    { stage: "blocked", reason: "cancelled" },
   ])("counts %j as a failure", (change) => {
-    expect(parseDrainDelivery({ ...settled, ...change }).ended).toBe("failed");
+    expect(parseDeliveryEnding({ ...settled, ...change })).toBe("failed");
+  });
+});
+
+describe("followUpProblem", () => {
+  const ok = { count: 1, limit: 2, live: true, drains: true };
+
+  it("lets a run go on only below the limit, in live mode, with the drain on", () => {
+    expect(followUpProblem(ok)).toBeNull();
+    expect(followUpProblem({ ...ok, count: 2 })).toContain("the limit is 2");
+    expect(followUpProblem({ ...ok, live: false })).toContain("live mode");
+    expect(followUpProblem({ ...ok, drains: false })).toContain("is off now");
   });
 });
 
@@ -71,6 +81,11 @@ describe("recordDelivery", () => {
     expect(recordDelivery(start, work, ended({ fixCyclesRun: 9 })).ordinaryFixCycles).toBe(3);
   });
 
+  it("records the same result once when the job is run again", () => {
+    const once = recordDelivery(start, work, ended({}));
+    expect(recordDelivery(once, work, ended({}))).toEqual(once);
+  });
+
   it("keeps a change request's budget apart from the ticket's own", () => {
     const state = recordDelivery(start, { ...work, reviewId: 501, alreadyRun: 0, maxFixCycles: 2 }, ended({ ended: "not-approved" }));
     expect(state.ordinaryFixCycles).toBe(1);
@@ -79,15 +94,13 @@ describe("recordDelivery", () => {
 });
 
 describe("stopAfterDelivery", () => {
-  const delivered: DrainDelivery = { ended: "awaiting-human", fixCyclesRun: 0, checksPassed: true };
-
   it.each([
-    [{ delivery: delivered, explicitTicket: false, followUp: true }, null],
-    [{ delivery: { ...delivered, ended: "not-approved" as const }, explicitTicket: false, followUp: false }, null],
+    [{ delivery: "awaiting-human" as const, explicitTicket: false, followUp: true }, null],
+    [{ delivery: "not-approved" as const, explicitTicket: false, followUp: false }, null],
     [{ delivery: null, explicitTicket: false, followUp: false }, null],
     [{ delivery: null, explicitTicket: false, followUp: true }, "nothing-started"],
-    [{ delivery: { ...delivered, ended: "failed" as const }, explicitTicket: false, followUp: false }, "delivery-failed"],
-    [{ delivery: delivered, explicitTicket: true, followUp: false }, "explicit-ticket"],
+    [{ delivery: "failed" as const, explicitTicket: false, followUp: false }, "delivery-failed"],
+    [{ delivery: "awaiting-human" as const, explicitTicket: true, followUp: false }, "explicit-ticket"],
   ])("%j -> %j", (input, stop) => {
     expect(stopAfterDelivery(input)?.stop ?? null).toBe(stop);
   });
@@ -146,12 +159,14 @@ describe("renderDrainSummary", () => {
         { ticketId: "2", pull: 5, branch: "factory/issue-2", status: "conflict", tip: HEAD, detail: "conflict in a.txt, ask @someone" },
       ],
       parked: [],
+      refused: new Map([["3", "the parent issue is empty"]]),
       next: null,
       stop: { stop: "host-fault", detail: "push failed with dummy-secret-value" },
       secrets: ["dummy-secret-value"],
     });
     expect(text).toContain("PR #4 was restacked onto `main`");
     expect(text).toContain("PR #5 could not be restacked: conflict in a.txt");
+    expect(text).toContain("Ticket 3 was passed over: the parent issue is empty");
     expect(text).toContain("**Stopped** (host-fault)");
     expect(text).not.toContain("dummy-secret-value");
     expect(text).not.toMatch(/(^|\s)@someone/);

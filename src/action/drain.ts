@@ -1,9 +1,11 @@
 /**
- * The two GitHub Actions stages that work through a stack queue once a ticket
- * is settled. Neither runs candidate code or a model.
+ * The GitHub Actions stages that work through a stack queue. None of them runs
+ * candidate code or a model.
  *
- * - `drain` holds the same token class as Publish. It records the ticket's
- *   budget, restacks, registers stacks, and checks whether a ticket can run.
+ * - `record-delivery` holds a contents-write token. It saves how much of its fix
+ *   budget the ticket used, while the ticket still blocks every other run.
+ * - `drain` holds the same token class as Publish. Once the ticket is settled it
+ *   restacks, registers stacks, and checks whether another ticket can run.
  * - `continue-drain` holds only an actions-write token. It starts the consumer
  *   workflow again, so the next ticket passes through every separate job.
  */
@@ -27,6 +29,7 @@ import { writeRunSummary } from "../cli/run-output.ts";
 import { errorCommand, type DeliveryPlanRecord } from "../core/action-stages.ts";
 import { errorMessage } from "../core/bounded-sandbox.ts";
 import type { ResolvedRunnerConfig } from "../core/config-schema.ts";
+import type { TicketId } from "../core/dependency-graph.ts";
 import type { IssueTracker, QueuePolicy } from "../core/issue-tracker.ts";
 import { branchForTicket } from "../core/pull-evidence.ts";
 import { emptyRepairState } from "../core/repair-state.ts";
@@ -37,10 +40,12 @@ import {
   recordDelivery,
   renderDrainSummary,
   stopAfterDelivery,
+  type DeliveryEnding,
   type DrainDelivery,
+  type DrainSummaryInput,
 } from "../core/stack-drain.ts";
 import { createStackQueue, ticketLimitOf } from "../core/stack-queue.ts";
-import { NO_CHECKPOINTS, remoteHasBranch } from "./stack-plan.ts";
+import { NO_CHECKPOINTS, remoteHasBranch, unusableParent } from "./stack-plan.ts";
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
 
@@ -58,12 +63,35 @@ export interface DrainOptions {
   readonly priorCount: number | null;
   readonly explicitTicket: boolean;
   /** How this run's ticket ended. Ignored when the run started none. */
-  readonly delivery: DrainDelivery;
+  readonly delivery: DeliveryEnding;
   readonly secrets: readonly string[];
   readonly runUrl?: string;
   readonly fetchFn?: typeof fetch;
   readonly writeOutputs: (outputs: Readonly<Record<string, string>>) => void;
 }
+
+/** Saves what a delivery used of the ticket's fix budget. Must run before the ticket is released. */
+export const saveDelivery = async (options: {
+  readonly plan: DeliveryPlanRecord;
+  readonly delivery: DrainDelivery;
+  readonly token: string;
+  readonly remoteUrl: string;
+}): Promise<void> => {
+  const { plan, delivery, token, remoteUrl } = options;
+  const { ticketId, repositoryId, stackWork } = plan;
+  if (ticketId === undefined || stackWork === undefined) throw new Error("the delivery plan does not say what this run worked on");
+  const repoDir = mkdtempSync(join(tmpdir(), "sandcastle-record-"));
+  try {
+    // Only the budget refs are ever fetched into this repository, never a branch.
+    await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", "--bare", repoDir], { cwd: repoDir });
+    await git(["remote", "add", "origin", remoteUrl], { cwd: repoDir });
+    const states = createGitRepairStateStore({ repoDir, gitEnv: gitHttpAuthEnv(token, remoteUrl) });
+    const state = (await states.load(repositoryId, ticketId)) ?? emptyRepairState(repositoryId, ticketId);
+    await states.save(recordDelivery(state, stackWork, delivery));
+  } finally {
+    removeTree(repoDir);
+  }
+};
 
 export const runDrain = async (options: DrainOptions): Promise<CliResult> => {
   const { env, config, policy, plan, token, repo, tracker, priorCount, secrets, fetchFn, writeOutputs } = options;
@@ -79,19 +107,12 @@ export const runDrain = async (options: DrainOptions): Promise<CliResult> => {
     await git([...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--no-checkout", options.remoteUrl, repoDir], { cwd: workDir, env: gitEnv });
     const repairStates = createGitRepairStateStore({ repoDir, gitEnv });
 
-    if (delivery !== null) {
-      if (plan.ticketId === undefined || plan.stackWork === undefined) {
-        throw new Error("the delivery plan does not say what this run worked on");
-      }
-      const state = (await repairStates.load(repo, plan.ticketId)) ?? emptyRepairState(repo, plan.ticketId);
-      await repairStates.save(recordDelivery(state, plan.stackWork, delivery));
-    }
-
+    const refused = new Map<TicketId, string>();
     const finish = (
-      input: Omit<Parameters<typeof renderDrainSummary>[0], "secrets">,
+      input: Omit<DrainSummaryInput, "secrets" | "refused">,
       result: { readonly exitCode: number; readonly stdout?: string },
     ): CliResult => {
-      const markdown = renderDrainSummary({ ...input, secrets });
+      const markdown = renderDrainSummary({ ...input, refused, secrets });
       writeOutputs({
         continue: input.next === null ? "false" : "true",
         drain_count: String(count),
@@ -124,9 +145,16 @@ export const runDrain = async (options: DrainOptions): Promise<CliResult> => {
     });
     const { restacks, parked } = queue;
     try {
-      const next = await queue.advance(
-        count >= limit ? { limitReached: `this drain has run ${count} of ${limit} ticket(s) (stack.maxTicketsPerDrain); start a new run to continue` } : {},
-      );
+      const limitReached = `this drain has run ${count} of ${limit} ticket(s) (stack.maxTicketsPerDrain); start a new run to continue`;
+      const advance = () =>
+        queue.advance({ ...(count >= limit ? { limitReached } : {}), allowed: (ticketId) => !refused.has(ticketId) });
+      let next = await advance();
+      while (next.kind === "work") {
+        const reason = await unusableParent(tracker, next.work.ticket);
+        if (reason === null) break;
+        refused.set(next.work.ticket.id, reason);
+        next = await advance();
+      }
       if (next.kind === "stop") return finish({ restacks, parked, next: null, stop: next }, { exitCode: 0 });
       return finish({ restacks, parked, next: { displayId: next.work.ticket.displayId, count, limit }, stop: null }, { exitCode: 0 });
     } catch (error) {

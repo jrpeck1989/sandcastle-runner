@@ -11,9 +11,11 @@ import { createGitRestacker } from "../adapters/git-restack.ts";
 import { gitTry } from "../adapters/git.ts";
 import { createGitHubHttpClient } from "../adapters/github-http.ts";
 import { createGitHubChangeRequestReader } from "../adapters/github-stacks.ts";
+import { validateParentSpecification } from "../core/claim-gate.ts";
 import type { CheckpointRecord, CheckpointStore } from "../core/checkpoint.ts";
 import type { ResolvedRunnerConfig } from "../core/config-schema.ts";
-import type { QueuePolicy, QueueSnapshot } from "../core/issue-tracker.ts";
+import type { TicketId } from "../core/dependency-graph.ts";
+import type { QueuePolicy, QueueSnapshot, ReadOnlyIssueTracker, TrackedTicket } from "../core/issue-tracker.ts";
 import { branchForTicket } from "../core/pull-evidence.ts";
 import { cascadeRestack } from "../core/restack.ts";
 import type { PlannedStackWork } from "../core/stack-drain.ts";
@@ -33,6 +35,13 @@ export const remoteHasBranch = async (repoDir: string, branch: string, gitEnv: R
   return found.code === 0;
 };
 
+/** Why the ticket's parent issue cannot be used, or null. The local runner passes over such a ticket too. */
+export const unusableParent = async (tracker: Pick<ReadOnlyIssueTracker, "readParentSpec">, ticket: TrackedTicket): Promise<string | null> => {
+  if (ticket.parentId === null) return null;
+  const checked = validateParentSpecification(await tracker.readParentSpec(ticket.parentId));
+  return checked.ok ? null : checked.reason;
+};
+
 export interface StackPlanOptions {
   readonly cwd: string;
   readonly token: string;
@@ -42,6 +51,7 @@ export interface StackPlanOptions {
   readonly policyDigest: string;
   readonly runId: string;
   readonly snapshot: QueueSnapshot;
+  readonly tracker: Pick<ReadOnlyIssueTracker, "readParentSpec">;
   /** True when an earlier run's Drain job already restacked and parked everything it could. */
   readonly followUp: boolean;
   readonly fetchFn?: typeof fetch;
@@ -49,10 +59,10 @@ export interface StackPlanOptions {
 
 export type StackPlan =
   | { readonly kind: "none"; readonly reason: string }
-  | { readonly kind: "work"; readonly work: StackWork; readonly planned: PlannedStackWork; readonly seed: CheckpointRecord | null };
+  | { readonly kind: "work"; readonly refused: ReadonlyMap<TicketId, string>; readonly work: StackWork; readonly planned: PlannedStackWork; readonly seed: CheckpointRecord | null };
 
 export const planStackWork = async (options: StackPlanOptions): Promise<StackPlan> => {
-  const { cwd, token, repo, config, policy, policyDigest, runId, snapshot, followUp, fetchFn } = options;
+  const { cwd, token, repo, config, policy, policyDigest, runId, snapshot, tracker, followUp, fetchFn } = options;
   const stopped = queueStop(snapshot);
   if (stopped !== null) return { kind: "none", reason: `Nothing can start: ${stopped.detail}.` };
 
@@ -98,20 +108,32 @@ export const planStackWork = async (options: StackPlanOptions): Promise<StackPla
   }
 
   let next: StackCandidate;
+  const refused = new Map<TicketId, string>();
   try {
-    next = await selector.choose(snapshot, steps, (ticketId) => requested === null || ticketId === requested);
+    for (;;) {
+      next = await selector.choose(snapshot, steps, (ticketId) => !refused.has(ticketId) && (requested === null || ticketId === requested));
+      // A ticket a person named is refused later, with an error, instead of being passed over.
+      if (next === null || "park" in next || requested !== null) break;
+      const reason = await unusableParent(tracker, next.ticket);
+      if (reason === null) break;
+      refused.set(next.ticket.id, `${next.ticket.displayId}: ${reason}`);
+    }
   } catch (error) {
     // A branch without a pull request that has to move first. The Drain job can do that; this job cannot.
     if (mustMove.length === 0) throw error;
     return { kind: "none", reason: `Nothing can start yet: ${mustMove.join("; ")}.` };
   }
-  if (next === null) return { kind: "none", reason: "No queued ticket can run until a person or CI acts." };
+  if (next === null) {
+    const passedOver = refused.size === 0 ? "" : ` Passed over: ${[...refused.values()].join("; ")}`;
+    return { kind: "none", reason: `No queued ticket can run until a person or CI acts.${passedOver}` };
+  }
   if ("park" in next) {
     return { kind: "none", reason: `${next.ticket.displayId} needs a person: ${next.park.reason.detail}` };
   }
   const budget = budgetForWork(next, await selector.stateOf(next.ticket.id), config);
   return {
     kind: "work",
+    refused,
     work: next,
     planned: {
       reviewId: next.request?.id ?? null,

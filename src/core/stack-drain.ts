@@ -9,12 +9,14 @@
  * Pure core module: zero I/O and zero `@ai-hero/sandcastle` imports.
  */
 import type { ResolvedRunnerConfig } from "./config-schema.ts";
+import type { TicketId } from "./dependency-graph.ts";
 import { defuseMentions, escapeDetailsTags } from "./pr-copywriter.ts";
 import { isNonNegativeInteger, isPositiveInteger, isRecord } from "./primitives.ts";
 import { sanitise } from "./redaction.ts";
-import { chargeFixCycles, recordApproved, type RepairState } from "./repair-state.ts";
+import { budgetOf, chargeFixCycles, recordApproved, type RepairState } from "./repair-state.ts";
 import type { RestackStep } from "./restack.ts";
-import { fixBudgetFor, type ParkedTicket } from "./stack-queue.ts";
+import { decideSettlement, fixCyclesStarted, type SettleJobs } from "./settle-ticket.ts";
+import { fixBudgetFor, type ParkedTicket, type StackAutomationStop } from "./stack-queue.ts";
 
 /** The `workflow_dispatch` input a follow-up run carries. A run that a person or a schedule started leaves it blank. */
 export const DRAIN_COUNT_INPUT = "drain-count";
@@ -53,41 +55,67 @@ export const parseDrainCount = (raw: string | undefined): DrainCount => {
     : { ok: false, reason: `Invalid ${DRAIN_COUNT_INPUT} "${value}". Leave it blank: the runner sets it when it continues a drain.` };
 };
 
-/** How the ticket of this run ended, as Settle Ticket reported it. */
+/** Why a run that continues a drain must be refused, or null. Checked before anything is claimed. */
+export const followUpProblem = (input: {
+  readonly count: number;
+  readonly limit: number;
+  readonly live: boolean;
+  readonly drains: boolean;
+}): string | null => {
+  const { count, limit, live, drains } = input;
+  if (!live) return "it is not running in live mode. Pass the mode input of the calling workflow on to the delivery workflow.";
+  if (!drains) return "stack.autoDrain or the stack-drain input is off now.";
+  if (count >= limit) return `the drain already ran ${count} ticket(s), and the limit is ${limit}.`;
+  return null;
+};
+
+/** How the ticket of this run ended. */
+export type DeliveryEnding = "awaiting-human" | "not-approved" | "failed";
+
 export interface DrainDelivery {
-  readonly ended: "awaiting-human" | "not-approved" | "failed";
+  readonly ended: DeliveryEnding;
   /** Fix cycles this run started, or null when no job could say. */
   readonly fixCyclesRun: number | null;
   /** True when the change had passed its checks and review before the run failed. */
   readonly checksPassed: boolean;
 }
 
-/** Reads Settle Ticket's job outputs. Anything incomplete counts as a failure, so it stops the drain. */
-export const parseDrainDelivery = (input: {
+/** Reads how a delivery ended from the results of its jobs, before Settle Ticket releases the ticket. */
+export const deliveryFrom = (jobs: SettleJobs): DrainDelivery => {
+  const settlement = decideSettlement(jobs);
+  const fixCyclesRun = fixCyclesStarted(jobs);
+  if (settlement.stage === "awaiting-human") return { ended: "awaiting-human", fixCyclesRun, checksPassed: true };
+  return {
+    ended: settlement.reason === "not-approved" ? "not-approved" : "failed",
+    fixCyclesRun,
+    checksPassed: settlement.stoppedAt === "Publish" || settlement.stoppedAt === "Report",
+  };
+};
+
+/** Reads Settle Ticket's result and job outputs. Anything incomplete counts as a failure, so it stops the drain. */
+export const parseDeliveryEnding = (input: {
   readonly settleResult: string | undefined;
   readonly stage: string | undefined;
   readonly reason: string | undefined;
-  readonly stoppedAt: string | undefined;
-  readonly fixCyclesRun: string | undefined;
-}): DrainDelivery => {
-  const cycles = input.fixCyclesRun ?? "";
-  const fixCyclesRun = /^\d{1,3}$/.test(cycles) ? Number(cycles) : null;
-  const checksPassed = input.stage === "awaiting-human" || input.stoppedAt === "Publish" || input.stoppedAt === "Report";
-  const settled = input.settleResult === "success";
-  if (settled && input.stage === "awaiting-human") return { ended: "awaiting-human", fixCyclesRun, checksPassed };
-  if (settled && input.stage === "blocked" && input.reason === "not-approved") return { ended: "not-approved", fixCyclesRun, checksPassed };
-  return { ended: "failed", fixCyclesRun, checksPassed };
+}): DeliveryEnding => {
+  if (input.settleResult !== "success") return "failed";
+  if (input.stage === "awaiting-human") return "awaiting-human";
+  return input.stage === "blocked" && input.reason === "not-approved" ? "not-approved" : "failed";
 };
 
-/** Updates the ticket's stored budget after a run, as the local runner does while it runs. */
+/**
+ * Updates the ticket's stored budget after a run, as the local runner does while
+ * it runs. A job that is run again records the same result, not a second charge.
+ */
 export const recordDelivery = (state: RepairState, work: PlannedStackWork, delivery: DrainDelivery): RepairState => {
   const { reviewId, headSha, maxFixCycles, alreadyRun } = work;
   if (delivery.ended === "awaiting-human") return recordApproved(state, reviewId);
   const left = Math.max(0, maxFixCycles - alreadyRun);
   // A rejected change leaves nothing on the remote to continue from, so its budget is spent. An unknown count is too.
   const spent = delivery.ended === "not-approved" ? left : Math.min(left, delivery.fixCyclesRun ?? left);
+  const recorded = reviewId === null ? state.ordinaryFixCycles : budgetOf(state, reviewId).fixCyclesRun;
   return {
-    ...chargeFixCycles(state, reviewId, spent),
+    ...chargeFixCycles(state, reviewId, Math.max(0, alreadyRun + spent - recorded)),
     parked: {
       reviewId,
       headSha,
@@ -105,13 +133,13 @@ export type DrainStop = "delivery-failed" | "explicit-ticket" | "nothing-started
  * A rejected change does not end it, because the local runner also moves on.
  */
 export const stopAfterDelivery = (input: {
-  readonly delivery: DrainDelivery | null;
+  readonly delivery: DeliveryEnding | null;
   /** True when a person asked for one ticket by name. */
   readonly explicitTicket: boolean;
   readonly followUp: boolean;
 }): { readonly stop: DrainStop; readonly detail: string } | null => {
   const { delivery, explicitTicket, followUp } = input;
-  if (delivery?.ended === "failed") {
+  if (delivery === "failed") {
     return { stop: "delivery-failed", detail: "this run's delivery failed or was cancelled, so the drain does not start another ticket" };
   }
   if (explicitTicket) {
@@ -158,15 +186,17 @@ export const followUpInputs = (original: unknown, count: number): Readonly<Recor
 export interface DrainSummaryInput {
   readonly restacks: readonly RestackStep[];
   readonly parked: readonly ParkedTicket[];
+  /** Tickets passed over because their parent issue cannot be used, with the reason. */
+  readonly refused: ReadonlyMap<TicketId, string>;
   readonly next: { readonly displayId: string; readonly count: number; readonly limit: number } | null;
-  readonly stop: { readonly stop: string; readonly detail: string } | null;
+  readonly stop: { readonly stop: DrainStop | StackAutomationStop; readonly detail: string } | null;
   readonly secrets: readonly string[];
 }
 
 const MAX_LINE_CHARS = 600;
 
 /** Renders what the drain did for the run page. */
-export const renderDrainSummary = ({ restacks, parked, next, stop, secrets }: DrainSummaryInput): string => {
+export const renderDrainSummary = ({ restacks, parked, refused, next, stop, secrets }: DrainSummaryInput): string => {
   const clean = (text: string): string =>
     escapeDetailsTags(defuseMentions(sanitise(text, secrets, MAX_LINE_CHARS))).replace(/\s+/g, " ").trim();
   const lines = ["## Sandcastle stack drain", ""];
@@ -178,6 +208,7 @@ export const renderDrainSummary = ({ restacks, parked, next, stop, secrets }: Dr
     );
   }
   for (const { ticketId, reason } of parked) lines.push(`- Ticket ${clean(ticketId)} was blocked (${reason.code}): ${clean(reason.detail)}`);
+  for (const [ticketId, reason] of refused) lines.push(`- Ticket ${clean(ticketId)} was passed over: ${clean(reason)}`);
   if (lines.length > 2) lines.push("");
   if (next !== null) {
     lines.push(`**Next:** a follow-up run will start ticket ${clean(next.displayId)}. This drain has run ${next.count} of ${next.limit} ticket(s).`);

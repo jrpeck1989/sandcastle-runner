@@ -42,6 +42,7 @@ describe("action-stages pure core", () => {
       "preflight",
       "simulate",
       "stack",
+      "record-delivery",
       "drain",
       "continue-drain",
     ]);

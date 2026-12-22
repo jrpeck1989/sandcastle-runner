@@ -8,7 +8,9 @@ name: Sandcastle Delivery (Reusable)
 #      scoped strictly to read + issues:write (never contents/PR/checks write);
 #      verifies caller, actor, event, protected default branch, and eligibility;
 #      exports delivery-plan.json, the consumer config snapshot (runner-config.json),
-#      and repo-base.bundle; never executes candidate code.
+#      and repo-base.bundle; never executes candidate code. In a stack drain it can also
+#      export candidate.bundle and checkpoint.json: the commits already on the ticket's
+#      remote branch, and the stage Engineer continues them from.
 #   2. Engineer: ZERO GitHub tokens/credentials (`permissions: {}`); runs
 #      implement -> verify -> review <-> fix -> pr-writer with each agent in a
 #      fresh hardened container holding only its single provider credential and
@@ -32,14 +34,18 @@ name: Sandcastle Delivery (Reusable)
 #      ticket, however it ended. Moves the ticket to awaiting-human, or to blocked
 #      with a comment, so the queue can go on. Never closes a ticket or merges.
 #
-# Two more jobs run only when the stack-drain input, stack.mode "github-native", and
+# Three more jobs run only when the stack-drain input, stack.mode "github-native", and
 # stack.autoDrain are all on. They let one run hand the queue on to the next run, so
-# that every ticket passes through the five jobs above:
-#   6. Drain Stack Queue: trusted release bundle only; the same write scopes as Publish
-#      (contents, pull-requests, issues; NEVER checks:write or actions:write). Restacks
-#      open pull requests, registers stacks, and decides whether another ticket can run.
-#      It checks nothing out, has no provider credential, and never runs candidate code.
-#   7. Continue Drain: trusted release bundle only; short-lived GitHub App token scoped
+# that every ticket passes through the five jobs above. None of them checks anything
+# out, holds a provider credential, or runs candidate code:
+#   Save Fix Budget: trusted release bundle only; short-lived GitHub App token scoped
+#      EXCLUSIVELY to contents:write. Saves how many fixes the ticket has used in a git
+#      ref, before Settle Ticket releases the ticket.
+#   Drain Stack Queue: trusted release bundle only; the same write scopes as Publish
+#      (contents, pull-requests, issues) plus checks:read and statuses:read; NEVER
+#      checks:write or actions:write. Runs after Settle Ticket. Restacks open pull
+#      requests, registers stacks, and decides whether another ticket can run.
+#   Continue Drain: trusted release bundle only; short-lived GitHub App token scoped
 #      EXCLUSIVELY to actions:write. Starts the calling workflow again on the default
 #      branch. No other job can start a workflow.
 
@@ -2181,6 +2187,79 @@ jobs:
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
 
   # ============================================================================
+  # Stack drain only: Save Fix Budget (trusted release code only; Contents-write-only)
+  # Runs before Settle Ticket: once the ticket is released another run may take it, and
+  # that run must see how many fixes it has used.
+  # ============================================================================
+  stack-record:
+    name: Save Fix Budget
+    needs:
+      - plan-claim
+      - engineer-claude
+      - engineer-codex
+      - engineer-antigravity
+      - engineer-opencode
+      - engineer-implement-claude
+      - engineer-implement-codex
+      - engineer-implement-antigravity
+      - engineer-implement-opencode
+      - engineer-review-claude
+      - engineer-review-codex
+      - engineer-review-antigravity
+      - engineer-review-opencode
+      - engineer-fix-claude
+      - engineer-fix-codex
+      - engineer-fix-antigravity
+      - engineer-fix-opencode
+      - engineer-rereview-claude
+      - engineer-rereview-codex
+      - engineer-rereview-antigravity
+      - engineer-rereview-opencode
+      - engineer-pr-writer-claude
+      - engineer-pr-writer-codex
+      - engineer-pr-writer-antigravity
+      - engineer-pr-writer-opencode
+      - publish
+      - report
+    if: >-
+      always() &&
+      needs.plan-claim.outputs.should_run == 'true' &&
+      needs.plan-claim.outputs.auto_drain == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sandcastle-runner-bundle
+          path: ${{ runner.temp }}/sandcastle-runner
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: delivery-plan
+          path: ${{ runner.temp }}/trusted-plan
+
+      - name: Mint short-lived Save Fix Budget GitHub App token (contents:write ONLY)
+        if: inputs.mode == 'live'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Run Save Fix Budget stage from trusted release bundle (contents-write-only)
+        env:
+          INPUT_STAGE: record-delivery
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_ARTIFACT-DIR: ${{ runner.temp }}/trusted-plan
+          INPUT_JOB-RESULTS: ${{ toJSON(needs) }}
+          GITHUB_PUBLISH_TOKEN: ${{ steps.app-token.outputs.token }}
+        run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
+
+  # ============================================================================
   # Job 5: Settle Ticket (trusted release code only; Issues-write-only App token)
   # Plan & Claim marked the ticket as running. Nothing else in this workflow moves
   # it on, and the queue refuses every other ticket until something does.
@@ -2215,6 +2294,7 @@ jobs:
       - engineer-pr-writer-opencode
       - publish
       - report
+      - stack-record
     # always() makes this run after a failed, cancelled, or skipped job too. It reads
     # only Plan & Claim's job outputs and the job results, so it also works when the
     # delivery-plan artifact was never uploaded.
@@ -2225,8 +2305,6 @@ jobs:
     outputs:
       stage: ${{ steps.settle-live.outputs.stage || steps.settle-sim.outputs.stage }}
       reason: ${{ steps.settle-live.outputs.reason || steps.settle-sim.outputs.reason }}
-      stopped_at: ${{ steps.settle-live.outputs.stopped_at || steps.settle-sim.outputs.stopped_at }}
-      fix_cycles_run: ${{ steps.settle-live.outputs.fix_cycles_run || steps.settle-sim.outputs.fix_cycles_run }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -2272,7 +2350,7 @@ jobs:
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
 
   # ============================================================================
-  # Job 6: Drain Stack Queue (trusted release code only; Publish's write scopes)
+  # Stack drain only: Drain Stack Queue (trusted release code only; Publish's write scopes)
   # Runs after the ticket is settled, so that ticket no longer blocks the queue.
   # It never delivers a ticket itself: it has no provider credential.
   # ============================================================================
@@ -2330,8 +2408,6 @@ jobs:
           INPUT_SETTLE-RESULT: ${{ needs.settle.result }}
           INPUT_SETTLE-STAGE: ${{ needs.settle.outputs.stage }}
           INPUT_SETTLE-REASON: ${{ needs.settle.outputs.reason }}
-          INPUT_SETTLE-STOPPED-AT: ${{ needs.settle.outputs.stopped_at }}
-          INPUT_FIX-CYCLES-RUN: ${{ needs.settle.outputs.fix_cycles_run }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
 
       - name: Run Drain stage from trusted release bundle (live)
@@ -2348,13 +2424,11 @@ jobs:
           INPUT_SETTLE-RESULT: ${{ needs.settle.result }}
           INPUT_SETTLE-STAGE: ${{ needs.settle.outputs.stage }}
           INPUT_SETTLE-REASON: ${{ needs.settle.outputs.reason }}
-          INPUT_SETTLE-STOPPED-AT: ${{ needs.settle.outputs.stopped_at }}
-          INPUT_FIX-CYCLES-RUN: ${{ needs.settle.outputs.fix_cycles_run }}
           GITHUB_PUBLISH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
 
   # ============================================================================
-  # Job 7: Continue Drain (trusted release code only; Actions-write-only App token)
+  # Stack drain only: Continue Drain (trusted release code only; Actions-write-only App token)
   # Kept apart from Drain so that no job can both push code and start a workflow.
   # ============================================================================
   stack-continue:

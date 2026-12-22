@@ -45,10 +45,11 @@ The pass stops early if another run owns a ticket, or if the runner's host fails
 
 ## Draining in GitHub Actions
 
-Each ticket gets its own run of the delivery workflow, so it passes through the same separate jobs as any other ticket. After the ticket is settled, two more jobs run:
+Each ticket gets its own run of the delivery workflow, so it passes through the same separate jobs as any other ticket. Three more jobs run around it:
 
-1. **Drain Stack Queue** saves the ticket's fix budget, restacks, registers stacks, and checks whether another ticket can run. It has the same write access as Publish. It has no model credential and never runs code from your repository.
-2. **Continue Drain** starts your workflow again. Its token can start workflows and nothing else.
+1. **Save Fix Budget** stores how many fixes the ticket has used, before the ticket is released. If it fails, the ticket is blocked instead.
+2. **Drain Stack Queue** runs after the ticket is settled. It restacks, registers stacks, and checks whether another ticket can run. It has the same write access as Publish. It has no model credential and never runs code from your repository.
+3. **Continue Drain** starts your workflow again. Its token can start workflows and nothing else.
 
 ### Setup
 
@@ -74,6 +75,10 @@ on:
 
 permissions: {}
 
+concurrency: # One run at a time, so a scheduled run and a follow-up run never overlap.
+  group: sandcastle-delivery
+  cancel-in-progress: false
+
 jobs:
   deliver:
     uses: jrpeck1989/sandcastle-runner/.github/workflows/delivery.yml@<release commit SHA>
@@ -87,7 +92,7 @@ jobs:
     secrets: # ...
 ```
 
-If step 2 or the `drain-count` input is missing, the first ticket is still delivered. Continue Drain then fails and says what to add.
+If step 2 or the `drain-count` input is missing, the first ticket is still delivered. Continue Drain then fails and says what to add. If `stack.autoDrain` is on but `stack-drain: true` is missing, the run delivers one ticket and shows a warning.
 
 ### What stops a drain
 

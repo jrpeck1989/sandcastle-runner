@@ -83503,6 +83503,134 @@ var parseRepairState = (raw) => {
   };
 };
 
+// src/core/settle-ticket.ts
+var JOB_RESULTS = ["success", "failure", "cancelled", "skipped"];
+var parseSettleJobs = (text3) => {
+  let raw;
+  try {
+    raw = JSON.parse(text3);
+  } catch {
+    return { ok: false, reason: "the job results are not valid JSON" };
+  }
+  if (!isRecord(raw)) return { ok: false, reason: "the job results must be a JSON object" };
+  const jobs = /* @__PURE__ */ new Map();
+  for (const [id3, job] of Object.entries(raw)) {
+    const result2 = isRecord(job) ? JOB_RESULTS.find((known) => known === job.result) : void 0;
+    if (!isRecord(job) || result2 === void 0) return { ok: false, reason: `job "${id3}" has no recognised result` };
+    jobs.set(id3, { result: result2, outputs: isRecord(job.outputs) ? job.outputs : {} });
+  }
+  const planClaim = jobs.get("plan-claim");
+  const publish = jobs.get("publish");
+  const report = jobs.get("report");
+  if (planClaim === void 0 || publish === void 0 || report === void 0) {
+    return { ok: false, reason: "the job results must include plan-claim, publish, and report" };
+  }
+  const engineers = new Map([...jobs].filter(([id3]) => id3.startsWith("engineer-")));
+  const record = jobs.get("stack-record");
+  return { ok: true, jobs: { planClaim, engineers, publish, report, ...record === void 0 ? {} : { record } } };
+};
+var PULL_REQUEST_URL = /^https:\/\/[A-Za-z0-9./_-]+\/pull\/\d+$/;
+var decideSettlement = (jobs) => {
+  const settlement = settleDelivery(jobs);
+  const { record } = jobs;
+  if (record === void 0 || record.result === "success" || record.result === "skipped") return settlement;
+  return settlement.stage === "blocked" ? { ...settlement, budgetUnsaved: true } : {
+    stage: "blocked",
+    stoppedAt: "Save Fix Budget",
+    reason: record.result === "cancelled" ? "cancelled" : "failed",
+    jobs: record.result === "cancelled" ? [] : ["stack-record"],
+    ...settlement.prUrl === void 0 ? {} : { prUrl: settlement.prUrl },
+    budgetUnsaved: true
+  };
+};
+var settleDelivery = (jobs) => {
+  const { planClaim, engineers, publish, report } = jobs;
+  const url3 = publish.outputs.pr_url;
+  const pr = typeof url3 === "string" && PULL_REQUEST_URL.test(url3) ? { prUrl: url3 } : {};
+  const published = publish.result === "success" && publish.outputs.published === "true";
+  if (published && report.result === "success") return { stage: "awaiting-human", ...pr };
+  const stoppedBy = (stoppedAt, job, result2) => ({
+    stage: "blocked",
+    stoppedAt,
+    reason: result2 === "cancelled" ? "cancelled" : "failed",
+    jobs: result2 === "cancelled" ? [] : [job],
+    ...pr
+  });
+  if (published) return stoppedBy("Report", "report", report.result);
+  if (planClaim.result !== "success") return stoppedBy("Plan & Claim", "plan-claim", planClaim.result);
+  const failed2 = [...engineers].filter(([, job]) => job.result === "failure").map(([id3]) => id3);
+  if (failed2.length > 0) return { stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: failed2 };
+  if ([...engineers.values()].some((job) => job.result === "cancelled")) {
+    return { stage: "blocked", stoppedAt: "Engineer", reason: "cancelled", jobs: [] };
+  }
+  if (publish.result === "skipped") return { stage: "blocked", stoppedAt: "Engineer", reason: "not-approved", jobs: [] };
+  return stoppedBy("Publish", "publish", publish.result);
+};
+var fixCyclesStarted = ({ engineers }) => {
+  const ran = [...engineers].filter(([, job]) => job.result !== "skipped");
+  if (ran.length === 0) return 0;
+  if (ran.some(([id3]) => id3.startsWith("engineer-implement-"))) {
+    const fixes = ran.filter(([id3]) => id3.startsWith("engineer-fix-"));
+    const finished = fixes.filter(([, job]) => job.result !== "cancelled").length;
+    const fixWanted = ran.some(([, job]) => job.result === "success" && job.outputs.needs_fix === "true");
+    return finished + (fixWanted && finished === 0 && fixes.length > 0 ? 1 : 0);
+  }
+  const counts = ran.map(([, job]) => job.outputs.fix_cycles_run);
+  return counts.every((count4) => typeof count4 === "string" && /^\d{1,3}$/.test(count4)) ? counts.reduce((sum2, count4) => sum2 + Number(count4), 0) : null;
+};
+var whyItStopped = ({ stoppedAt, reason, jobs, prUrl }) => {
+  if (reason === "not-approved") {
+    return "The **Engineer** stage finished, but the independent review did not approve the change. Nothing was published.";
+  }
+  const how = reason === "cancelled" ? "was cancelled" : "failed";
+  const names = jobs.length === 0 ? "" : ` (${jobs.map((job) => `\`${job}\``).join(", ")})`;
+  const stopped = `The **${stoppedAt}** stage ${how}${names}.`;
+  if (stoppedAt === "Save Fix Budget") {
+    return `${stopped} The pull request${prUrl === void 0 ? "" : ` ${prUrl}`} is published and reviewed, but the runner could not save how many fixes this ticket has used.`;
+  }
+  if (stoppedAt === "Report") {
+    return `${stopped} The pull request${prUrl === void 0 ? "" : ` ${prUrl}`} is published, but it has no independent review check yet.`;
+  }
+  if (prUrl !== void 0) return `${stopped} The pull request ${prUrl} was already open by then.`;
+  if (stoppedAt === "Publish") return `${stopped} The change was approved, but its pull request may not exist yet.`;
+  return `${stopped} Nothing was published.`;
+};
+var whatToDoNext = ({ stoppedAt, reason }, labels, branch) => {
+  const handBack = `remove \`${labels.blocked}\` from this ticket. The next delivery then starts it again`;
+  if (reason === "not-approved" || stoppedAt === "Plan & Claim") {
+    const look = reason === "not-approved" ? "Read the review in the run below and clarify the ticket if it needs it." : "Open the run below and correct the cause.";
+    return [`${look} To hand the ticket back, ${handBack}.`];
+  }
+  const rerun = "Open the run below, correct the cause, and choose **Re-run failed jobs**. Do it within a day, because the run's files are deleted after that.";
+  const onSuccess = `If the re-run succeeds, this ticket moves to \`${labels.awaitingHuman}\` by itself.`;
+  if (stoppedAt === "Report" || stoppedAt === "Save Fix Budget") return [`${rerun} ${onSuccess}`];
+  if (stoppedAt === "Publish") {
+    const pushed = branch === void 0 ? "the ticket's branch" : `\`${branch}\``;
+    return [`${rerun} ${onSuccess}`, "", `To start over instead, delete ${pushed} and its pull request if they exist, then ${handBack}.`];
+  }
+  return [`${rerun} ${onSuccess}`, "", `To start over instead, ${handBack}.`];
+};
+var renderSettleHandover = (settlement, options) => {
+  const { displayId, labels, secrets, branch, runUrl, labelError } = options;
+  const lines = [
+    `## Delivery handover: ${displayId} is blocked`,
+    "",
+    ...renderBlockedNotice(labels, secrets, labelError),
+    "",
+    "### Why it stopped",
+    "",
+    whyItStopped(settlement),
+    "",
+    "### What to do next",
+    "",
+    ...whatToDoNext(settlement, labels, branch),
+    ...settlement.budgetUnsaved === true && settlement.stoppedAt !== "Save Fix Budget" ? ["", "This run's fix budget was not saved either. Choose **Re-run failed jobs** in the run before you hand the ticket back, or the ticket gets its fixes again."] : [],
+    ...runUrl === void 0 ? [] : ["", `Run: ${runUrl}`]
+  ];
+  return `${lines.join("\n")}
+`;
+};
+
 // src/core/change-requests.ts
 var nextChangeRequest = (pull, state) => {
   const standing = changeRequests(pull);
@@ -84364,22 +84492,36 @@ var parseDrainCount = (raw) => {
   if (value2 === "") return { ok: true, count: null };
   return /^(0|[1-9]\d{0,2})$/.test(value2) ? { ok: true, count: Number(value2) } : { ok: false, reason: `Invalid ${DRAIN_COUNT_INPUT} "${value2}". Leave it blank: the runner sets it when it continues a drain.` };
 };
-var parseDrainDelivery = (input) => {
-  const cycles = input.fixCyclesRun ?? "";
-  const fixCyclesRun = /^\d{1,3}$/.test(cycles) ? Number(cycles) : null;
-  const checksPassed = input.stage === "awaiting-human" || input.stoppedAt === "Publish" || input.stoppedAt === "Report";
-  const settled = input.settleResult === "success";
-  if (settled && input.stage === "awaiting-human") return { ended: "awaiting-human", fixCyclesRun, checksPassed };
-  if (settled && input.stage === "blocked" && input.reason === "not-approved") return { ended: "not-approved", fixCyclesRun, checksPassed };
-  return { ended: "failed", fixCyclesRun, checksPassed };
+var followUpProblem = (input) => {
+  const { count: count4, limit, live, drains } = input;
+  if (!live) return "it is not running in live mode. Pass the mode input of the calling workflow on to the delivery workflow.";
+  if (!drains) return "stack.autoDrain or the stack-drain input is off now.";
+  if (count4 >= limit) return `the drain already ran ${count4} ticket(s), and the limit is ${limit}.`;
+  return null;
+};
+var deliveryFrom = (jobs) => {
+  const settlement = decideSettlement(jobs);
+  const fixCyclesRun = fixCyclesStarted(jobs);
+  if (settlement.stage === "awaiting-human") return { ended: "awaiting-human", fixCyclesRun, checksPassed: true };
+  return {
+    ended: settlement.reason === "not-approved" ? "not-approved" : "failed",
+    fixCyclesRun,
+    checksPassed: settlement.stoppedAt === "Publish" || settlement.stoppedAt === "Report"
+  };
+};
+var parseDeliveryEnding = (input) => {
+  if (input.settleResult !== "success") return "failed";
+  if (input.stage === "awaiting-human") return "awaiting-human";
+  return input.stage === "blocked" && input.reason === "not-approved" ? "not-approved" : "failed";
 };
 var recordDelivery = (state, work, delivery) => {
   const { reviewId, headSha: headSha2, maxFixCycles, alreadyRun } = work;
   if (delivery.ended === "awaiting-human") return recordApproved(state, reviewId);
   const left3 = Math.max(0, maxFixCycles - alreadyRun);
   const spent = delivery.ended === "not-approved" ? left3 : Math.min(left3, delivery.fixCyclesRun ?? left3);
+  const recorded = reviewId === null ? state.ordinaryFixCycles : budgetOf(state, reviewId).fixCyclesRun;
   return {
-    ...chargeFixCycles(state, reviewId, spent),
+    ...chargeFixCycles(state, reviewId, Math.max(0, alreadyRun + spent - recorded)),
     parked: {
       reviewId,
       headSha: headSha2,
@@ -84391,7 +84533,7 @@ var recordDelivery = (state, work, delivery) => {
 };
 var stopAfterDelivery = (input) => {
   const { delivery, explicitTicket, followUp } = input;
-  if (delivery?.ended === "failed") {
+  if (delivery === "failed") {
     return { stop: "delivery-failed", detail: "this run's delivery failed or was cancelled, so the drain does not start another ticket" };
   }
   if (explicitTicket) {
@@ -84424,7 +84566,7 @@ var followUpInputs = (original, count4) => {
   return { ...Object.keys(inputs).length === 0 ? { mode: "live" } : inputs, [DRAIN_COUNT_INPUT]: String(count4) };
 };
 var MAX_LINE_CHARS = 600;
-var renderDrainSummary = ({ restacks, parked, next: next4, stop: stop3, secrets }) => {
+var renderDrainSummary = ({ restacks, parked, refused, next: next4, stop: stop3, secrets }) => {
   const clean = (text3) => escapeDetailsTags(defuseMentions(sanitise(text3, secrets, MAX_LINE_CHARS))).replace(/\s+/g, " ").trim();
   const lines = ["## Sandcastle stack drain", ""];
   for (const step4 of restacks) {
@@ -84433,6 +84575,7 @@ var renderDrainSummary = ({ restacks, parked, next: next4, stop: stop3, secrets 
     );
   }
   for (const { ticketId, reason } of parked) lines.push(`- Ticket ${clean(ticketId)} was blocked (${reason.code}): ${clean(reason.detail)}`);
+  for (const [ticketId, reason] of refused) lines.push(`- Ticket ${clean(ticketId)} was passed over: ${clean(reason)}`);
   if (lines.length > 2) lines.push("");
   if (next4 !== null) {
     lines.push(`**Next:** a follow-up run will start ticket ${clean(next4.displayId)}. This drain has run ${next4.count} of ${next4.limit} ticket(s).`);
@@ -84452,6 +84595,7 @@ var ACTION_STAGES = [
   "preflight",
   "simulate",
   "stack",
+  "record-delivery",
   "drain",
   "continue-drain"
 ];
@@ -93367,113 +93511,6 @@ var describeSkippedPlanClaim = ({ preview, secrets }) => {
   };
 };
 
-// src/core/settle-ticket.ts
-var JOB_RESULTS = ["success", "failure", "cancelled", "skipped"];
-var parseSettleJobs = (text3) => {
-  let raw;
-  try {
-    raw = JSON.parse(text3);
-  } catch {
-    return { ok: false, reason: "the job results are not valid JSON" };
-  }
-  if (!isRecord(raw)) return { ok: false, reason: "the job results must be a JSON object" };
-  const jobs = /* @__PURE__ */ new Map();
-  for (const [id3, job] of Object.entries(raw)) {
-    const result2 = isRecord(job) ? JOB_RESULTS.find((known) => known === job.result) : void 0;
-    if (!isRecord(job) || result2 === void 0) return { ok: false, reason: `job "${id3}" has no recognised result` };
-    jobs.set(id3, { result: result2, outputs: isRecord(job.outputs) ? job.outputs : {} });
-  }
-  const planClaim = jobs.get("plan-claim");
-  const publish = jobs.get("publish");
-  const report = jobs.get("report");
-  if (planClaim === void 0 || publish === void 0 || report === void 0) {
-    return { ok: false, reason: "the job results must include plan-claim, publish, and report" };
-  }
-  const engineers = new Map([...jobs].filter(([id3]) => id3.startsWith("engineer-")));
-  return { ok: true, jobs: { planClaim, engineers, publish, report } };
-};
-var PULL_REQUEST_URL = /^https:\/\/[A-Za-z0-9./_-]+\/pull\/\d+$/;
-var decideSettlement = (jobs) => {
-  const { planClaim, engineers, publish, report } = jobs;
-  const url3 = publish.outputs.pr_url;
-  const pr = typeof url3 === "string" && PULL_REQUEST_URL.test(url3) ? { prUrl: url3 } : {};
-  const published = publish.result === "success" && publish.outputs.published === "true";
-  if (published && report.result === "success") return { stage: "awaiting-human", ...pr };
-  const stoppedBy = (stoppedAt, job, result2) => ({
-    stage: "blocked",
-    stoppedAt,
-    reason: result2 === "cancelled" ? "cancelled" : "failed",
-    jobs: result2 === "cancelled" ? [] : [job],
-    ...pr
-  });
-  if (published) return stoppedBy("Report", "report", report.result);
-  if (planClaim.result !== "success") return stoppedBy("Plan & Claim", "plan-claim", planClaim.result);
-  const failed2 = [...engineers].filter(([, job]) => job.result === "failure").map(([id3]) => id3);
-  if (failed2.length > 0) return { stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: failed2 };
-  if ([...engineers.values()].some((job) => job.result === "cancelled")) {
-    return { stage: "blocked", stoppedAt: "Engineer", reason: "cancelled", jobs: [] };
-  }
-  if (publish.result === "skipped") return { stage: "blocked", stoppedAt: "Engineer", reason: "not-approved", jobs: [] };
-  return stoppedBy("Publish", "publish", publish.result);
-};
-var fixCyclesStarted = ({ engineers }) => {
-  const ran = [...engineers].filter(([, job]) => job.result !== "skipped");
-  if (ran.length === 0) return 0;
-  if (ran.some(([id3]) => id3.startsWith("engineer-implement-"))) {
-    return ran.filter(([id3]) => id3.startsWith("engineer-fix-")).length;
-  }
-  const counts = ran.map(([, job]) => job.outputs.fix_cycles_run);
-  return counts.every((count4) => typeof count4 === "string" && /^\d{1,3}$/.test(count4)) ? counts.reduce((sum2, count4) => sum2 + Number(count4), 0) : null;
-};
-var whyItStopped = ({ stoppedAt, reason, jobs, prUrl }) => {
-  if (reason === "not-approved") {
-    return "The **Engineer** stage finished, but the independent review did not approve the change. Nothing was published.";
-  }
-  const how = reason === "cancelled" ? "was cancelled" : "failed";
-  const names = jobs.length === 0 ? "" : ` (${jobs.map((job) => `\`${job}\``).join(", ")})`;
-  const stopped = `The **${stoppedAt}** stage ${how}${names}.`;
-  if (stoppedAt === "Report") {
-    return `${stopped} The pull request${prUrl === void 0 ? "" : ` ${prUrl}`} is published, but it has no independent review check yet.`;
-  }
-  if (prUrl !== void 0) return `${stopped} The pull request ${prUrl} was already open by then.`;
-  if (stoppedAt === "Publish") return `${stopped} The change was approved, but its pull request may not exist yet.`;
-  return `${stopped} Nothing was published.`;
-};
-var whatToDoNext = ({ stoppedAt, reason }, labels, branch) => {
-  const handBack = `remove \`${labels.blocked}\` from this ticket. The next delivery then starts it again`;
-  if (reason === "not-approved" || stoppedAt === "Plan & Claim") {
-    const look = reason === "not-approved" ? "Read the review in the run below and clarify the ticket if it needs it." : "Open the run below and correct the cause.";
-    return [`${look} To hand the ticket back, ${handBack}.`];
-  }
-  const rerun = "Open the run below, correct the cause, and choose **Re-run failed jobs**. Do it within a day, because the run's files are deleted after that.";
-  const onSuccess = `If the re-run succeeds, this ticket moves to \`${labels.awaitingHuman}\` by itself.`;
-  if (stoppedAt === "Report") return [`${rerun} ${onSuccess}`];
-  if (stoppedAt === "Publish") {
-    const pushed = branch === void 0 ? "the ticket's branch" : `\`${branch}\``;
-    return [`${rerun} ${onSuccess}`, "", `To start over instead, delete ${pushed} and its pull request if they exist, then ${handBack}.`];
-  }
-  return [`${rerun} ${onSuccess}`, "", `To start over instead, ${handBack}.`];
-};
-var renderSettleHandover = (settlement, options) => {
-  const { displayId, labels, secrets, branch, runUrl, labelError } = options;
-  const lines = [
-    `## Delivery handover: ${displayId} is blocked`,
-    "",
-    ...renderBlockedNotice(labels, secrets, labelError),
-    "",
-    "### Why it stopped",
-    "",
-    whyItStopped(settlement),
-    "",
-    "### What to do next",
-    "",
-    ...whatToDoNext(settlement, labels, branch),
-    ...runUrl === void 0 ? [] : ["", `Run: ${runUrl}`]
-  ];
-  return `${lines.join("\n")}
-`;
-};
-
 // src/action/drain.ts
 import { mkdtempSync as mkdtempSync6 } from "node:fs";
 import { tmpdir as tmpdir8 } from "node:os";
@@ -93670,8 +93707,13 @@ var remoteHasBranch = async (repoDir, branch, gitEnv) => {
   if (found.code !== 0 && found.code !== 2) throw new Error(`could not read ${branch} from origin: ${found.stderr.trim()}`);
   return found.code === 0;
 };
+var unusableParent = async (tracker, ticket) => {
+  if (ticket.parentId === null) return null;
+  const checked = validateParentSpecification(await tracker.readParentSpec(ticket.parentId));
+  return checked.ok ? null : checked.reason;
+};
 var planStackWork = async (options) => {
-  const { cwd, token, repo, config: config2, policy, policyDigest, runId, snapshot, followUp, fetchFn } = options;
+  const { cwd, token, repo, config: config2, policy, policyDigest, runId, snapshot, tracker, followUp, fetchFn } = options;
   const stopped = queueStop(snapshot);
   if (stopped !== null) return { kind: "none", reason: `Nothing can start: ${stopped.detail}.` };
   const gitEnv = gitHttpAuthEnv(token);
@@ -93714,19 +93756,30 @@ var planStackWork = async (options) => {
     };
   }
   let next4;
+  const refused = /* @__PURE__ */ new Map();
   try {
-    next4 = await selector.choose(snapshot, steps, (ticketId) => requested === null || ticketId === requested);
+    for (; ; ) {
+      next4 = await selector.choose(snapshot, steps, (ticketId) => !refused.has(ticketId) && (requested === null || ticketId === requested));
+      if (next4 === null || "park" in next4 || requested !== null) break;
+      const reason = await unusableParent(tracker, next4.ticket);
+      if (reason === null) break;
+      refused.set(next4.ticket.id, `${next4.ticket.displayId}: ${reason}`);
+    }
   } catch (error3) {
     if (mustMove.length === 0) throw error3;
     return { kind: "none", reason: `Nothing can start yet: ${mustMove.join("; ")}.` };
   }
-  if (next4 === null) return { kind: "none", reason: "No queued ticket can run until a person or CI acts." };
+  if (next4 === null) {
+    const passedOver = refused.size === 0 ? "" : ` Passed over: ${[...refused.values()].join("; ")}`;
+    return { kind: "none", reason: `No queued ticket can run until a person or CI acts.${passedOver}` };
+  }
   if ("park" in next4) {
     return { kind: "none", reason: `${next4.ticket.displayId} needs a person: ${next4.park.reason.detail}` };
   }
   const budget = budgetForWork(next4, await selector.stateOf(next4.ticket.id), config2);
   return {
     kind: "work",
+    refused,
     work: next4,
     planned: {
       reviewId: next4.request?.id ?? null,
@@ -93756,6 +93809,21 @@ var exportStartingBranch = async (options) => {
 };
 
 // src/action/drain.ts
+var saveDelivery = async (options) => {
+  const { plan, delivery, token, remoteUrl } = options;
+  const { ticketId, repositoryId, stackWork } = plan;
+  if (ticketId === void 0 || stackWork === void 0) throw new Error("the delivery plan does not say what this run worked on");
+  const repoDir = mkdtempSync6(join23(tmpdir8(), "sandcastle-record-"));
+  try {
+    await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", "--bare", repoDir], { cwd: repoDir });
+    await git(["remote", "add", "origin", remoteUrl], { cwd: repoDir });
+    const states = createGitRepairStateStore({ repoDir, gitEnv: gitHttpAuthEnv(token, remoteUrl) });
+    const state = await states.load(repositoryId, ticketId) ?? emptyRepairState(repositoryId, ticketId);
+    await states.save(recordDelivery(state, stackWork, delivery));
+  } finally {
+    removeTree(repoDir);
+  }
+};
 var runDrain2 = async (options) => {
   const { env, config: config2, policy, plan, token, repo, tracker, priorCount, secrets, fetchFn, writeOutputs: writeOutputs2 } = options;
   const delivery = plan.shouldRun ? options.delivery : null;
@@ -93767,15 +93835,9 @@ var runDrain2 = async (options) => {
     const repoDir = join23(workDir, "repo");
     await git([...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--no-checkout", options.remoteUrl, repoDir], { cwd: workDir, env: gitEnv });
     const repairStates = createGitRepairStateStore({ repoDir, gitEnv });
-    if (delivery !== null) {
-      if (plan.ticketId === void 0 || plan.stackWork === void 0) {
-        throw new Error("the delivery plan does not say what this run worked on");
-      }
-      const state = await repairStates.load(repo, plan.ticketId) ?? emptyRepairState(repo, plan.ticketId);
-      await repairStates.save(recordDelivery(state, plan.stackWork, delivery));
-    }
+    const refused = /* @__PURE__ */ new Map();
     const finish = (input, result2) => {
-      const markdown = renderDrainSummary({ ...input, secrets });
+      const markdown = renderDrainSummary({ ...input, refused, secrets });
       writeOutputs2({
         continue: input.next === null ? "false" : "true",
         drain_count: String(count4),
@@ -93806,9 +93868,15 @@ var runDrain2 = async (options) => {
     });
     const { restacks, parked } = queue;
     try {
-      const next4 = await queue.advance(
-        count4 >= limit ? { limitReached: `this drain has run ${count4} of ${limit} ticket(s) (stack.maxTicketsPerDrain); start a new run to continue` } : {}
-      );
+      const limitReached = `this drain has run ${count4} of ${limit} ticket(s) (stack.maxTicketsPerDrain); start a new run to continue`;
+      const advance = () => queue.advance({ ...count4 >= limit ? { limitReached } : {}, allowed: (ticketId) => !refused.has(ticketId) });
+      let next4 = await advance();
+      while (next4.kind === "work") {
+        const reason = await unusableParent(tracker, next4.work.ticket);
+        if (reason === null) break;
+        refused.set(next4.work.ticket.id, reason);
+        next4 = await advance();
+      }
       if (next4.kind === "stop") return finish({ restacks, parked, next: null, stop: next4 }, { exitCode: 0 });
       return finish({ restacks, parked, next: { displayId: next4.work.ticket.displayId, count: count4, limit }, stop: null }, { exitCode: 0 });
     } catch (error3) {
@@ -94427,14 +94495,23 @@ var createBaseBundle = async (options) => {
   const bundled = await gitTry(["bundle", "create", bundlePath, ref], { cwd });
   return bundled.code === 0 ? { ok: true } : { ok: false, reason: `Failed to create base git bundle for Engineer: ${bundled.stderr.trim()}` };
 };
+var failStage = (reason) => ({ exitCode: 1, stdout: errorCommand(reason), stderr: "" });
+var deliveryQueuePolicy = (config2, env) => {
+  const checkName = actionInput(env, "check-name");
+  return queuePolicyFromConfig(config2, {
+    approval: {
+      appSlug: actionInput(env, "review-app") ?? null,
+      ...checkName !== void 0 ? { checkName } : {},
+      missingAppHint: "set the review-app input in your delivery workflow"
+    }
+  });
+};
 var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   const mode = parseMode(actionInput(env, "mode"));
   const simulatedReview = parseSimulatedReview(actionInput(env, "simulated-review"), mode);
   const configPath = actionInput(env, "config-path");
   const ticketInput = actionInput(env, "ticket");
   const defaultBranch = actionInput(env, "default-branch") ?? "main";
-  const reviewApp = actionInput(env, "review-app");
-  const checkName = actionInput(env, "check-name");
   const artifactDir = actionInput(env, "artifact-dir");
   const repoOverride = actionInput(env, "repo");
   const loadedConfig = loadRunnerConfig({
@@ -94462,12 +94539,11 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   if (!drainCount.ok) return { exitCode: 1, stdout: errorCommand(drainCount.reason), stderr: "" };
   const wantsDrain = drainsQueue(config2, actionInput(env, "stack-drain") === "true");
   const drains = wantsDrain && config2.tracker.type === "github-issues";
-  const drainWarning = wantsDrain && !drains ? annotationCommand("warning", `stack.autoDrain works in GitHub Actions only with tracker.type "github-issues", so this run delivers one ticket.`) : "";
+  const missesInput = !wantsDrain && drainsQueue(config2, true);
+  const drainWarning = wantsDrain && !drains ? annotationCommand("warning", `stack.autoDrain works in GitHub Actions only with tracker.type "github-issues", so this run delivers one ticket.`) : missesInput ? annotationCommand("warning", "stack.autoDrain is on, but the delivery workflow was not given stack-drain: true, so this run delivers one ticket. See docs/native-stacks.md.") : "";
   if (drainCount.count !== null) {
-    const problem = mode !== "live" ? "it is not running in live mode. Pass the mode input of the calling workflow on to the delivery workflow." : !drains ? "stack.autoDrain or the stack-drain input is off now." : drainCount.count >= ticketLimitOf(config2) ? `the drain already ran ${String(drainCount.count)} ticket(s), and the limit is ${String(ticketLimitOf(config2))}.` : null;
-    if (problem !== null) {
-      return { exitCode: 1, stdout: errorCommand(`Refused Plan & Claim: this run continues a stack drain, but ${problem}`), stderr: "" };
-    }
+    const problem = followUpProblem({ count: drainCount.count, limit: ticketLimitOf(config2), live: mode === "live", drains });
+    if (problem !== null) return failStage(`Refused Plan & Claim: this run continues a stack drain, but ${problem}`);
   }
   const topology = planProviderTopology(config2);
   const skills = loadBundledSkills();
@@ -94531,13 +94607,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       };
     }
   }
-  const policy = queuePolicyFromConfig(config2, {
-    approval: {
-      appSlug: reviewApp ?? null,
-      ...checkName !== void 0 ? { checkName } : {},
-      missingAppHint: "set the review-app input in your delivery workflow"
-    }
-  });
+  const policy = deliveryQueuePolicy(config2, env);
   const tracker = createTrackerFromConfig({
     config: config2,
     cwd,
@@ -94563,13 +94633,15 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     policyDigest,
     runId,
     snapshot,
+    tracker,
     followUp: drainCount.count !== null,
     ...fetchFn !== void 0 ? { fetchFn } : {}
   }) : null;
   const queuePreview = previewQueue(snapshot);
   const preview = stackPlan?.kind === "none" ? { ...queuePreview, next: null, nextReason: stackPlan.reason } : queuePreview;
   const stackWork = stackPlan?.kind === "work" ? stackPlan : null;
-  if (preview.next === null && stackWork === null) {
+  const selected = stackWork === null ? preview.next : { ...stackWork.work.ticket, action: { kind: "start", base: stackWork.work.base } };
+  if (selected === null) {
     const summary = describeSkippedPlanClaim({
       preview,
       secrets: secretValuesFrom(env)
@@ -94599,7 +94671,6 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     return { exitCode: 0, stdout: `${drainWarning}${notice}${JSON.stringify(plan2, null, 2)}
 `, stderr: "" };
   }
-  const selected = stackWork !== null ? { ...stackWork.work.ticket, action: { kind: "start", base: stackWork.work.base } } : preview.next;
   const selectedTicket = stackWork?.work.ticket ?? snapshot.tickets.find((t2) => t2.id === selected.id);
   let loadedParent = null;
   if (selectedTicket !== void 0 && selectedTicket.parentId !== null) {
@@ -94684,7 +94755,8 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   }
   await tracker.setStage(selected.id, "implementing");
   writeOutputs(env, planOutputs(plan, config2, drains, planPath));
-  return { exitCode: 0, stdout: `${drainWarning}${JSON.stringify(plan, null, 2)}
+  const passedOver = [...stackWork?.refused.values() ?? []].map((reason) => annotationCommand("warning", `Passed over ${reason}`)).join("");
+  return { exitCode: 0, stdout: `${drainWarning}${passedOver}${JSON.stringify(plan, null, 2)}
 `, stderr: "" };
 };
 var priorCheckpointStage = (cwd, artifactDir) => {
@@ -95052,12 +95124,9 @@ var runSettleStage = async ({ cwd, env, fetchFn }) => {
   if (!parsedJobs.ok) return refuse(`${parsedJobs.reason}.`);
   const settlement = decideSettlement(parsedJobs.jobs);
   stage = settlement.stage;
-  const fixCycles = fixCyclesStarted(parsedJobs.jobs);
   writeOutputs(env, {
     stage,
-    reason: settlement.stage === "blocked" ? settlement.reason : "",
-    stopped_at: settlement.stage === "blocked" ? settlement.stoppedAt : "",
-    fix_cycles_run: fixCycles === null ? "" : String(fixCycles)
+    reason: settlement.stage === "awaiting-human" ? "" : settlement.budgetUnsaved === true ? "failed" : settlement.reason
   });
   let trackerConfig;
   try {
@@ -95287,38 +95356,60 @@ var readPlan = (path2) => {
   if (!parsed.ok) throw new Error(`Invalid delivery plan: ${parsed.reason}`);
   return parsed.plan;
 };
-var runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
-  const mode = parseMode(actionInput(env, "mode"));
-  const fail9 = (reason) => ({ exitCode: 1, stdout: errorCommand(reason), stderr: "" });
+var openDrainPlan = (stage, cwd, env) => {
+  const refuse = (reason) => ({ ok: false, result: failStage(reason) });
   const artifactDir = actionInput(env, "artifact-dir");
-  if (artifactDir === void 0) return fail9("Drain needs the artifact-dir that holds Plan & Claim's delivery plan.");
+  if (artifactDir === void 0) return refuse(`${stage} needs the artifact-dir that holds Plan & Claim's delivery plan.`);
   const planDir = resolve11(cwd, artifactDir);
   const plan = readPlan(join25(planDir, "delivery-plan.json"));
   const loadedConfig = loadStageConfig(cwd, void 0, planDir);
-  if (!loadedConfig.ok) return loadedConfig.result;
+  if (!loadedConfig.ok) return loadedConfig;
   const { config: config2 } = loadedConfig;
   const problems = validatePublishContext({ env, registry: config2.registry });
-  if (problems.length > 0) return fail9(problems.join(" "));
+  if (problems.length > 0) return refuse(problems.join(" "));
+  if (!drainsQueue(config2, true)) return refuse(`${stage} runs only with stack.mode github-native and stack.autoDrain on.`);
+  return { ok: true, plan, config: config2 };
+};
+var writeAccess = (stage, env, plan, gitRemoteUrl) => {
+  const token = (env.GITHUB_PUBLISH_TOKEN ?? "").trim();
+  const repo = actionInput(env, "repo") ?? env.GITHUB_REPOSITORY;
+  if (token === "" || repo === void 0) return { ok: false, reason: `Live ${stage} requires GITHUB_PUBLISH_TOKEN and a repository slug.` };
+  if (repo.toLowerCase() !== plan.repositoryId.toLowerCase()) return { ok: false, reason: `The delivery plan is for ${plan.repositoryId}, not ${repo}.` };
+  const server = (env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "");
+  return { ok: true, token, repo, remoteUrl: gitRemoteUrl ?? `${server}/${repo}.git` };
+};
+var runRecordDeliveryStage = async ({ cwd, env, gitRemoteUrl }) => {
+  const opened = openDrainPlan("Save Fix Budget", cwd, env);
+  if (!opened.ok) return opened.result;
+  const { plan } = opened;
+  const parsedJobs = parseSettleJobs(actionInput(env, "job-results") ?? "");
+  if (!parsedJobs.ok) return failStage(`${parsedJobs.reason}.`);
+  if (parseMode(actionInput(env, "mode")) === "simulated") {
+    return { exitCode: 0, stdout: "Simulated: a live run would now save how many fixes this ticket has used.\n", stderr: "" };
+  }
+  const access4 = writeAccess("Save Fix Budget", env, plan, gitRemoteUrl);
+  if (!access4.ok) return failStage(access4.reason);
+  const delivery = deliveryFrom(parsedJobs.jobs);
+  await saveDelivery({ plan, delivery, token: access4.token, remoteUrl: access4.remoteUrl });
+  return { exitCode: 0, stdout: `Saved the fix budget of ticket ${plan.displayId ?? ""} (${delivery.ended}).
+`, stderr: "" };
+};
+var runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const opened = openDrainPlan("Drain", cwd, env);
+  if (!opened.ok) return opened.result;
+  const { plan, config: config2 } = opened;
   const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));
-  if (!drainCount.ok) return fail9(drainCount.reason);
-  if (!drainsQueue(config2, true)) return fail9("Drain runs only with stack.mode github-native and stack.autoDrain on.");
+  if (!drainCount.ok) return failStage(drainCount.reason);
+  if (!drainsQueue(config2, true)) return failStage("Drain runs only with stack.mode github-native and stack.autoDrain on.");
   if (mode === "simulated") {
     writeOutputs(env, { continue: "false", drain_count: "0", outcome: "simulated" });
     return { exitCode: 0, stdout: "Simulated: a live run would now restack, register stacks, and start a run for the next ticket.\n", stderr: "" };
   }
-  const token = (env.GITHUB_PUBLISH_TOKEN ?? "").trim();
-  const repo = actionInput(env, "repo") ?? env.GITHUB_REPOSITORY;
-  if (token === "" || repo === void 0) return fail9("Live Drain requires GITHUB_PUBLISH_TOKEN and a repository slug.");
-  if (repo.toLowerCase() !== plan.repositoryId.toLowerCase()) return fail9(`The delivery plan is for ${plan.repositoryId}, not ${repo}.`);
-  const reviewApp = actionInput(env, "review-app");
-  const checkName = actionInput(env, "check-name");
-  const policy = queuePolicyFromConfig(config2, {
-    approval: {
-      appSlug: reviewApp ?? null,
-      ...checkName !== void 0 ? { checkName } : {},
-      missingAppHint: "set the review-app input in your delivery workflow"
-    }
-  });
+  const access4 = writeAccess("Drain", env, plan, gitRemoteUrl);
+  if (!access4.ok) return failStage(access4.reason);
+  const { token, repo, remoteUrl } = access4;
+  const policy = deliveryQueuePolicy(config2, env);
   const runUrl = actionsRunUrl(env, repo);
   return runDrain2({
     env,
@@ -95332,7 +95423,7 @@ var runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
     }),
     token,
     repo: plan.repositoryId,
-    remoteUrl: gitRemoteUrl ?? `${(env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "")}/${repo}.git`,
+    remoteUrl,
     tracker: createTrackerFromConfig({
       config: config2,
       cwd,
@@ -95344,12 +95435,10 @@ var runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
     }),
     priorCount: drainCount.count,
     explicitTicket: actionInput(env, "ticket") !== void 0,
-    delivery: parseDrainDelivery({
+    delivery: parseDeliveryEnding({
       settleResult: actionInput(env, "settle-result"),
       stage: actionInput(env, "settle-stage"),
-      reason: actionInput(env, "settle-reason"),
-      stoppedAt: actionInput(env, "settle-stopped-at"),
-      fixCyclesRun: actionInput(env, "fix-cycles-run")
+      reason: actionInput(env, "settle-reason")
     }),
     secrets: secretValuesFrom(env),
     ...runUrl === void 0 ? {} : { runUrl },
@@ -95360,12 +95449,11 @@ var runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
   });
 };
 var runContinueDrainStage = async ({ env, fetchFn }) => {
-  const fail9 = (reason) => ({ exitCode: 1, stdout: errorCommand(reason), stderr: "" });
-  if (parseMode(actionInput(env, "mode")) !== "live") return fail9("Continue Drain only runs in live mode.");
+  if (parseMode(actionInput(env, "mode")) !== "live") return failStage("Continue Drain only runs in live mode.");
   const problems = validateContinueDrainContext({ env });
-  if (problems.length > 0) return fail9(problems.join(" "));
+  if (problems.length > 0) return failStage(problems.join(" "));
   const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));
-  if (!drainCount.ok || drainCount.count === null) return fail9("Continue Drain needs the number of tickets the drain has run.");
+  if (!drainCount.ok || drainCount.count === null) return failStage("Continue Drain needs the number of tickets the drain has run.");
   const repo = parseRepositorySlug(env.GITHUB_REPOSITORY);
   return continueDrain({
     token: (env.GITHUB_DISPATCH_TOKEN ?? "").trim(),
@@ -95386,6 +95474,7 @@ var STAGES = {
   preflight: runPreflightStage,
   simulate: runSimulateStage,
   stack: runStackStage,
+  "record-delivery": runRecordDeliveryStage,
   drain: runDrainStage,
   "continue-drain": runContinueDrainStage
 };

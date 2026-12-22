@@ -86,7 +86,7 @@ export interface WorkflowRun {
   readonly ticket: string | null;
   /** The Engineer jobs that ran, by job ID. */
   readonly engineers: Readonly<Record<string, JobRecord>>;
-  readonly jobs: Readonly<Record<"plan-claim" | "publish" | "report" | "settle" | "stack-drain" | "stack-continue", JobRecord>>;
+  readonly jobs: Readonly<Record<"plan-claim" | "publish" | "report" | "stack-record" | "settle" | "stack-drain" | "stack-continue", JobRecord>>;
 }
 
 export interface CiDrain {
@@ -114,10 +114,12 @@ export interface CiDrainOptions {
   readonly dispatchStatus?: number;
   /** False when the App has no Actions permission, so no token can be created. */
   readonly dispatchToken?: boolean;
+  /** The delivery workflow's `stack-drain` input. On by default. */
+  readonly stackDrain?: boolean;
   /** Claude writes the code and Codex reviews it, in separate jobs. */
   readonly split?: boolean;
   /** Cancels or breaks a job of a run before it starts, by run index. */
-  readonly failJob?: { readonly run: number; readonly job: "publish" | "report" | "settle" };
+  readonly failJob?: { readonly run: number; readonly job: "publish" | "report" | "stack-record" | "settle" };
 }
 
 const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOptions = {}): Promise<CiDrain> => {
@@ -253,7 +255,7 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
       {
         INPUT_TICKET: inputs?.issue ?? "",
         "INPUT_DEFAULT-BRANCH": "main",
-        "INPUT_STACK-DRAIN": "true",
+        "INPUT_STACK-DRAIN": options.stackDrain === false ? "false" : "true",
         "INPUT_DRAIN-COUNT": drainCount,
         "INPUT_ARTIFACT-DIR": planDir,
         GITHUB_TOKEN: "dummy-plan-token",
@@ -267,6 +269,7 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     const engineers: Record<string, JobRecord> = {};
     let publish = skipped;
     let report = skipped;
+    let record = skipped;
     let settle = skipped;
     if (shouldRun) {
       const output = artifact("engineer-output", planDir);
@@ -305,15 +308,26 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
           ? failure
           : await job("report", { "INPUT_ARTIFACT-DIR": output, INPUT_PR: publish.outputs.pr_number ?? "", GITHUB_REPORT_TOKEN: "dummy-report-token" });
       }
-      const needs = Object.fromEntries(
-        Object.entries({ "plan-claim": plan, ...engineers, publish, report }).map(([id, { result, outputs }]) => [id, { result, outputs }]),
+      const needs = (jobs: Readonly<Record<string, JobRecord>>) => Object.fromEntries(
+        Object.entries({ "plan-claim": plan, ...engineers, publish, report, ...jobs }).map(([id, { result, outputs }]) => [id, { result, outputs }]),
       );
+      if (plan.outputs.auto_drain === "true") {
+        const stillOwned = common.INPUT_MODE !== "live" || github.labels(Number(plan.outputs.ticket_id)).includes("factory:implementing");
+        if (!stillOwned) throw new Error("the ticket was released before its budget was saved");
+        record = broken("stack-record")
+          ? failure
+          : await job("record-delivery", {
+              "INPUT_ARTIFACT-DIR": planDir,
+              "INPUT_JOB-RESULTS": JSON.stringify(needs({})),
+              GITHUB_PUBLISH_TOKEN: "dummy-record-token",
+            });
+      }
       settle = broken("settle")
         ? failure
         : await job("settle", {
             INPUT_TICKET: plan.outputs.ticket_id ?? "",
             "INPUT_TRACKER-CONFIG": plan.outputs.tracker_config ?? "",
-            "INPUT_JOB-RESULTS": JSON.stringify(needs),
+            "INPUT_JOB-RESULTS": JSON.stringify(needs({ "stack-record": record })),
             GITHUB_TOKEN: "dummy-settle-token",
           });
     }
@@ -329,8 +343,6 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
         "INPUT_SETTLE-RESULT": settle.result,
         "INPUT_SETTLE-STAGE": settle.outputs.stage ?? "",
         "INPUT_SETTLE-REASON": settle.outputs.reason ?? "",
-        "INPUT_SETTLE-STOPPED-AT": settle.outputs.stopped_at ?? "",
-        "INPUT_FIX-CYCLES-RUN": settle.outputs.fix_cycles_run ?? "",
         GITHUB_PUBLISH_TOKEN: "dummy-publish-token",
       });
       if (common.INPUT_MODE === "live" && drain.result === "success" && drain.outputs.continue === "true") {
@@ -346,7 +358,7 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
       inputs,
       ticket: shouldRun ? (plan.outputs.ticket_id ?? null) : null,
       engineers,
-      jobs: { "plan-claim": plan, publish, report, settle, "stack-drain": drain, "stack-continue": next },
+      jobs: { "plan-claim": plan, publish, report, "stack-record": record, settle, "stack-drain": drain, "stack-continue": next },
     };
   };
 

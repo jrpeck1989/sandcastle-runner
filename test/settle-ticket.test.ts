@@ -223,8 +223,54 @@ describe("fixCyclesStarted", () => {
     expect(fixCyclesStarted(jobs(split))).toBe(1);
   });
 
+  it("does not charge a cancelled run for fix jobs that were only waiting", () => {
+    const cancelled = {
+      "engineer-claude": SKIPPED,
+      "engineer-implement-claude": ended("cancelled"),
+      "engineer-review-codex": ended("cancelled"),
+      "engineer-fix-claude": ended("cancelled"),
+      "engineer-fix-codex": ended("cancelled"),
+    };
+    expect(fixCyclesStarted(jobs(cancelled))).toBe(0);
+    const reviewed = { "engineer-implement-claude": ended("success"), "engineer-review-codex": ended("success", { needs_fix: "true" }) };
+    expect(fixCyclesStarted(jobs({ ...cancelled, ...reviewed }))).toBe(1);
+  });
+
   it("does not guess when the job could not say, and knows that nothing ran", () => {
     expect(fixCyclesStarted(jobs({ "engineer-claude": ended("cancelled") }))).toBeNull();
     expect(fixCyclesStarted(jobs({ "engineer-claude": SKIPPED }))).toBe(0);
+  });
+});
+
+describe("a stack drain that could not save the fix budget", () => {
+  const failed = { "stack-record": { result: "failure", outputs: {} } };
+  const comment = (overrides: Record<string, unknown>) => {
+    const settlement = decideSettlement(jobs(overrides));
+    if (settlement.stage !== "blocked") throw new Error("the ticket was released");
+    return renderSettleHandover(settlement, { displayId: "#7", labels: resolveLabelVocabulary(), secrets: [] });
+  };
+
+  it("blocks a delivered ticket instead of releasing it", () => {
+    expect(decideSettlement(jobs(failed))).toEqual({
+      stage: "blocked",
+      stoppedAt: "Save Fix Budget",
+      reason: "failed",
+      jobs: ["stack-record"],
+      prUrl: PR_URL,
+      budgetUnsaved: true,
+    });
+    expect(comment(failed)).toContain("Re-run failed jobs");
+  });
+
+  it("keeps the first cause of a blocked ticket and adds the unsaved budget", () => {
+    const text = comment({ ...failed, publish: SKIPPED, report: SKIPPED });
+    expect(text).toContain("did not approve the change");
+    expect(text).toContain("fix budget was not saved either");
+  });
+
+  it("changes nothing when the job was skipped or succeeded", () => {
+    for (const result of ["skipped", "success"]) {
+      expect(decideSettlement(jobs({ "stack-record": { result, outputs: {} } }))).toEqual({ stage: "awaiting-human", prUrl: PR_URL });
+    }
   });
 });
