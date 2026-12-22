@@ -121,25 +121,23 @@ const settleDelivery = (jobs: SettleJobs): TicketSettlement => {
   return stoppedBy("Publish", "publish", publish.result);
 };
 
+/** Jobs that never fix anything: the other roles of a provider-separated delivery. */
+const NEVER_FIXES = /^engineer-(?:implement|review|rereview|pr-writer)-/;
+
 /**
- * Fix cycles this delivery started, or null when no job could say. A
- * single-provider job counts its own. In a provider-separated delivery every
- * fix job runs one cycle. A cancel also marks fix jobs that were only waiting,
- * so a cancelled one counts only when a review had asked for that fix.
+ * Fix cycles this delivery started, or null when a job that succeeded did not
+ * say. Every job that can fix reports its count just before each fix, so one
+ * that failed or was cancelled without a report never started any.
  */
 export const fixCyclesStarted = ({ engineers }: SettleJobs): number | null => {
-  const ran = [...engineers].filter(([, job]) => job.result !== "skipped");
-  if (ran.length === 0) return 0;
-  if (ran.some(([id]) => id.startsWith("engineer-implement-"))) {
-    const fixes = ran.filter(([id]) => id.startsWith("engineer-fix-"));
-    const finished = fixes.filter(([, job]) => job.result !== "cancelled").length;
-    const wanted = ran.filter(([, job]) => job.result === "success" && job.outputs.needs_fix === "true").length;
-    return finished + Math.min(fixes.length - finished, Math.max(0, wanted - finished));
+  let started = 0;
+  for (const [id, { result, outputs }] of engineers) {
+    if (result === "skipped" || NEVER_FIXES.test(id)) continue;
+    const count = outputs.fix_cycles_run;
+    if (typeof count === "string" && /^\d{1,3}$/.test(count)) started += Number(count);
+    else if (result === "success") return null;
   }
-  const counts = ran.map(([, job]) => job.outputs.fix_cycles_run);
-  return counts.every((count) => typeof count === "string" && /^\d{1,3}$/.test(count))
-    ? counts.reduce<number>((sum, count) => sum + Number(count), 0)
-    : null;
+  return started;
 };
 
 export interface SettleHandoverOptions {

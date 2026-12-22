@@ -43,6 +43,7 @@ import {
   DELIVERY_PLAN_SCHEMA_VERSION,
   ENGINEER_ROLE_SCOPES,
   errorCommand,
+  fixCycleLimitWarning,
   formatGitHubOutputs,
   parseDeliveryPlan,
   planProviderTopology,
@@ -372,6 +373,8 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   }
 
   const topology = planProviderTopology(config);
+  const fixCycleLimit = fixCycleLimitWarning(topology, config.maxFixCycles);
+  const fixCycleNotice = fixCycleLimit === undefined ? "" : annotationCommand("warning", fixCycleLimit);
   const skills = loadBundledSkills();
   const policyDigest = computePolicyDigest({
     config,
@@ -410,7 +413,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
     }
     writeOutputs(env, planOutputs(plan, config, drains, planPath));
-    return { exitCode: 0, stdout: `${drainWarning}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+    return { exitCode: 0, stdout: `${fixCycleNotice}${drainWarning}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
 
   // Live Plan & Claim: verify protected default branch, queue eligibility, and claim ticket with read + issues:write token only.
@@ -606,15 +609,16 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   await tracker.setStage(selected.id, "implementing");
   writeOutputs(env, planOutputs(plan, config, drains, planPath));
   const passedOver = [...(stackWork?.refused.values() ?? [])].map((reason) => annotationCommand("warning", `Passed over ${reason}`)).join("");
-  return { exitCode: 0, stdout: `${drainWarning}${passedOver}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+  return { exitCode: 0, stdout: `${fixCycleNotice}${drainWarning}${passedOver}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
 };
 
-const priorCheckpointStage = (cwd: string, artifactDir: string | undefined): CheckpointRecord["stage"] | undefined => {
-  if (artifactDir === undefined) return undefined;
+/** Fix cycles the earlier jobs made, read from the checkpoint they left in the artifact. */
+const readPriorFixCycles = (cwd: string, artifactDir: string | undefined): number => {
+  if (artifactDir === undefined) return 0;
   const path = join(resolve(cwd, artifactDir), "checkpoint.json");
-  if (!existsSync(path)) return undefined;
+  if (!existsSync(path)) return 0;
   const parsed = parseCheckpointRecord(JSON.parse(readFileSync(path, "utf8")) as unknown);
-  return parsed.ok ? parsed.record.stage : undefined;
+  return parsed.ok ? (parsed.record.reviewState?.fixCyclesRun ?? 0) : 0;
 };
 
 /**
@@ -626,22 +630,24 @@ const runRejectedSimulation = async (
   factory: SimulatedFactory,
   ticketId: string,
   roleScope: EngineerRoleScope,
-  isRereview: boolean,
+  priorFixCycles: number,
 ): Promise<RunTicketResult> => {
-  const runScope = (scope: EngineerRoleScope, config: ResolvedRunnerConfig = factory.config): Promise<RunTicketResult> =>
-    factory.run({ ticketId, behaviour: "complete", reviewerBehaviour: "exhaust-fixes", roleScope: scope, config });
+  const runScope = (scope: EngineerRoleScope, priorCycles = 0): Promise<RunTicketResult> =>
+    factory.run({ ticketId, behaviour: "complete", reviewerBehaviour: "exhaust-fixes", roleScope: scope, priorFixCycles: priorCycles });
 
-  // The provider-separated workflow allows one fix, then the re-review decides.
-  if (roleScope === "review" && isRereview) return runScope("all", { ...factory.config, maxFixCycles: 1 });
   if (roleScope === "all" || roleScope === "pr-writer") return runScope("all");
 
   let result = await runScope("implement");
-  const laterRoles = { implement: [], review: ["review"], fix: ["review", "fix"] } as const;
-  for (const role of laterRoles[roleScope]) {
+  if (roleScope === "implement") return result;
+  const replay: { readonly role: "review" | "fix"; readonly after: number }[] = [];
+  for (let after = 0; after < priorFixCycles; after += 1) replay.push({ role: "review", after }, { role: "fix", after });
+  replay.push({ role: "review", after: priorFixCycles });
+  if (roleScope === "fix") replay.push({ role: "fix", after: priorFixCycles });
+  for (const { role, after } of replay) {
     if (result.outcome === "refused" || result.outcome === "blocked") break;
     // The previous role left its stage label on the practice ticket, which would stop the next one selecting it.
     await factory.tracker.setStage(ticketId, null);
-    result = await runScope(role);
+    result = await runScope(role, after);
   }
   return result;
 };
@@ -695,7 +701,7 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
       const ticketId = ticketInput ?? plan?.ticketId ?? SIMULATED_ISSUE_ID;
       const result =
         plan?.simulatedReview === "reject"
-          ? await runRejectedSimulation(factory, ticketId, roleScope, priorCheckpointStage(cwd, artifactDir) === "fixed")
+          ? await runRejectedSimulation(factory, ticketId, roleScope, readPriorFixCycles(cwd, artifactDir))
           : await factory.run({
               ticketId,
               behaviour: "complete",

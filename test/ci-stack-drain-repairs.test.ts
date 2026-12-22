@@ -14,12 +14,12 @@ const last = (runs: readonly WorkflowRun[]): WorkflowRun => {
 // Not concurrent: every test starts many processes, and more at once make timing tests in other files fail.
 describe("GitHub Actions stack drain: repairs", { timeout: 120_000 }, () => {
   ciDrainTest("keeps the ticket out of the queue when its fix budget could not be saved", async ({ create }) => {
-    const ci = await create([ticket(1), ticket(2)], { failJob: { run: 0, job: "stack-record" } });
+    const ci = await create([ticket(1), ticket(2)], { interrupt: { "stack-record": "failure" } });
 
     const runs = await ci.start();
 
     expect(tickets(runs)).toEqual(["1"]);
-    expect(last(runs).jobs["stack-drain"].outputs.outcome).toBe("delivery-failed");
+    expect(last(runs).job("stack-drain").log).toContain("**Stopped** (delivery-failed)");
     expect(ci.github.labels(1)).toContain("factory:blocked");
     expect(ci.github.commentsOn(1).at(-1)).toContain("could not save how many fixes");
   });
@@ -44,7 +44,7 @@ describe("GitHub Actions stack drain: repairs", { timeout: 120_000 }, () => {
     ci.reviewer(1, "reject", "approve");
 
     const first = await ci.start();
-    expect(tickets(first), last(first).jobs["stack-drain"].log).toEqual(["1", "2"]);
+    expect(tickets(first), last(first).job("stack-drain").log).toEqual(["1", "2"]);
     expect(ci.takeCalls()).toEqual(["implement 1", "review 1", "fix 1", "review 1", "implement 2", "review 2"]);
 
     await ci.project.pushAsPerson("main", "other.txt", "new work\n");
@@ -68,9 +68,9 @@ describe("GitHub Actions stack drain: repairs", { timeout: 120_000 }, () => {
 
     const runs = await ci.start();
 
-    expect(tickets(runs), last(runs).jobs["stack-drain"].log).toEqual([null, "1", "2"]);
+    expect(tickets(runs), last(runs).job("stack-drain").log).toEqual([null, "1", "2"]);
     expect(counts(runs)).toEqual(["", "0", "1"]);
-    expect(runs[0]?.jobs["plan-claim"].log).toContain("The Drain job has to restack");
+    expect(runs[0]?.job("plan-claim").log).toContain("The Drain job has to restack");
     expect(ci.takeCalls()).toEqual(["review 1", "review 2"]);
     expect(await ci.project.remoteTip("factory/issue-1")).not.toBe(before);
     expect(ci.github.pull(ci.pullOf(1))).toMatchObject({ baseSha: main });
@@ -91,7 +91,7 @@ describe("GitHub Actions stack drain: repairs", { timeout: 120_000 }, () => {
 
     const runs = await ci.start();
 
-    expect(tickets(runs), last(runs).jobs["stack-drain"].log).toEqual([null, "2"]);
+    expect(tickets(runs), last(runs).job("stack-drain").log).toEqual([null, "2"]);
     expect(ci.github.pull(ci.pullOf(2))).toMatchObject({ baseRef: "main" });
     expect(ci.takeCalls()).toEqual(["review 2"]);
   });
@@ -141,9 +141,73 @@ describe("GitHub Actions stack drain: repairs", { timeout: 120_000 }, () => {
 
     const runs = await ci.start();
 
-    expect(runs[0]?.jobs["plan-claim"].log).toContain("Nothing can start yet");
-    expect(tickets(runs), last(runs).jobs["stack-drain"].log).toEqual([null, "1"]);
+    expect(runs[0]?.job("plan-claim").log).toContain("Nothing can start yet");
+    expect(tickets(runs), last(runs).job("stack-drain").log).toEqual([null, "1"]);
     expect(ci.takeCalls()).toEqual(["review 1"]);
     expect(ci.github.labels(1)).toContain("factory:awaiting-human");
+  });
+
+  ciDrainTest("gives each run only the fixes that are left, and at most three with separate providers", async ({ create }) => {
+    const ci = await create([ticket(1)], { split: true, stack: { maxChangeRequestFixCycles: 5 } });
+    await ci.start();
+    ci.takeCalls();
+    ci.github.addReview(ci.pullOf(1), { id: 501, state: "CHANGES_REQUESTED", body: "Please name the unit." });
+    ci.reviewer(1, ...Array<"reject">(12).fill("reject"));
+
+    const first = await ci.start();
+    expect(ci.takeCalls()).toEqual(["review 1", "fix 1", "review 1", "fix 1", "review 1", "fix 1", "review 1"]);
+    expect(first[0]?.started).toEqual([
+      "plan-claim", "engineer-implement-claude", "engineer-review-codex", "engineer-fix-claude", "engineer-rereview-codex",
+      "engineer-fix-2-claude", "engineer-rereview-2-codex", "engineer-fix-3-claude", "engineer-rereview-3-codex",
+      "stack-record", "settle", "stack-drain",
+    ]);
+    expect(first[0]?.artifacts).not.toContain("engineer-approved");
+    expect(first[0]?.artifacts).not.toContain("engineer-output");
+
+    ci.github.removeLabel(1, "factory:blocked");
+    await ci.start();
+    expect(ci.takeCalls()).toEqual(["review 1", "fix 1", "review 1", "fix 1", "review 1"]);
+
+    ci.github.removeLabel(1, "factory:blocked");
+    await ci.start();
+    expect(ci.takeCalls()).toEqual([]);
+    expect(ci.github.commentsOn(1).at(-1)).toContain("already used its 5 fix cycle(s)");
+  });
+
+  ciDrainTest.for(["failure", "cancelled"] as const)("charges a fix that ends with %s in round 2, but not the round that never began", async (result, { create }) => {
+    const ci = await create([ticket(1)], { split: true, config: { maxFixCycles: 3 }, interrupt: { "engineer-fix-2-claude": result } });
+    ci.reviewer(1, ...Array<"reject">(12).fill("reject"));
+
+    const runs = await ci.start();
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.job("publish").result).toBe("skipped");
+    ci.takeCalls();
+
+    ci.github.removeLabel(1, "factory:blocked");
+    await ci.start();
+    expect(ci.takeCalls().filter((call) => call === "fix 1")).toHaveLength(1);
+  });
+
+  ciDrainTest("writes PR copy for continued work only from the approved artifact", async ({ create }) => {
+    const ci = await create([ticket(1)], { split: true, prWriter: true });
+    const first = await ci.start();
+    expect(ci.takeCalls(), last(first).job("settle").log).toEqual(["implement 1", "review 1", "pr-writer 1"]);
+
+    // A restacked pull request that is approved as it is.
+    await ci.project.pushAsPerson("main", "other.txt", "new work\n");
+    const restacked = last(await ci.start());
+    expect(ci.takeCalls()).toEqual(["review 1", "pr-writer 1"]);
+    expect(restacked.artifacts).toEqual(expect.arrayContaining(["engineer-approved", "engineer-output"]));
+    expect(restacked.job("publish").result, restacked.job("publish").log).toBe("success");
+
+    // A change request that is never answered well enough.
+    const published = await ci.project.remoteTip("factory/issue-1");
+    ci.github.addReview(ci.pullOf(1), { id: 501, state: "CHANGES_REQUESTED", body: "Please name the unit." });
+    ci.reviewer(1, ...Array<"reject">(12).fill("reject"));
+    const rejected = last(await ci.start());
+    expect(ci.takeCalls()).not.toContain("pr-writer 1");
+    expect(rejected.artifacts).not.toContain("engineer-approved");
+    expect(rejected.job("publish").result).toBe("skipped");
+    expect(await ci.project.remoteTip("factory/issue-1")).toBe(published);
   });
 });

@@ -1,19 +1,26 @@
 /**
  * Plays whole runs of `.github/workflows/delivery.yml` against a real temporary
- * git remote and a stateful GitHub double. Each job runs the real stage code
- * with only the files and variables the workflow gives it, in the workflow's
- * order. A `workflow_dispatch` that a run sends starts the next run.
+ * git remote and a stateful GitHub double. The workflow file itself decides which
+ * jobs run and what each gets; every stage runs its real code. A `workflow_dispatch` that a run sends starts the next run.
  */
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { test } from "vitest";
+import { parse as parseYaml } from "yaml";
 import { runActionStage } from "../../src/action/stages.ts";
 import { git } from "../../src/adapters/git.ts";
 import { createTempProject, ISOLATED_GIT_ENV, type TempProject } from "../../src/adapters/temp-project.ts";
+import { runWorkflow, type WorkflowJob } from "./workflow-runner.ts";
 import { createFakeContainerRuntime } from "./fake-container-runtime.ts";
 import { createFakeGitHub, TEST_REPO, type FakeGitHub, type FixtureCheck, type FixtureIssue } from "./fake-github.ts";
 
 const REVIEW_APP = "sandcastle-review-app";
+
+const workflow = parseYaml(readFileSync(fileURLToPath(new URL("../../.github/workflows/delivery.yml", import.meta.url)), "utf8")) as {
+  readonly on: { readonly workflow_call: { readonly inputs: Readonly<Record<string, { readonly default?: unknown }>> } };
+  readonly jobs: Readonly<Record<string, WorkflowJob>>;
+};
 
 /** A `claude` and `codex` that builds `part-<issue>.txt`, and reviews as `script.json` says. It approves by default. */
 const SCRIPTED_AGENT = String.raw`
@@ -48,7 +55,18 @@ const scriptFile = join(root, "script.json");
 const script = JSON.parse(readFileSync(scriptFile, "utf8"));
 if (script.crash.includes(mode + " " + issue)) process.exit(1);
 const file = "part-" + issue + ".txt";
-if (mode === "review") {
+if (mode === "pr-writer") finish(JSON.stringify({
+  title: "Deliver part " + issue + " (#" + issue + ")",
+  body: [
+    "## Why", "", "Part " + issue + " was missing. Ref: #" + issue + ".",
+    "", "## What shipped", "", "- Part " + issue + " is now available.",
+    "", "## Checks", "", "- Not checked: manual verification steps.",
+    "", "## Test it yourself", "", "Covered by automated checks on branch \`factory/issue-" + issue + "\`.",
+    "", "## Decisions needed", "", "None. This can merge once reviewed.",
+    "", "## Risk", "", "**Door:** two-way. **Blast radius:** part-" + issue + ".txt only.",
+  ].join("\n"),
+}));
+else if (mode === "review") {
   const decision = (script.reviews[issue] ?? []).shift() ?? "approve";
   writeFileSync(scriptFile, JSON.stringify(script));
   const prior = [...prompt.matchAll(/^- ID: (\S+) \|/gm)].map((match) => match[1]);
@@ -75,7 +93,7 @@ export const readOutputs = (file: string): Record<string, string> =>
   );
 
 export interface JobRecord {
-  readonly result: "success" | "failure" | "skipped";
+  readonly result: "success" | "failure" | "cancelled" | "skipped";
   readonly outputs: Readonly<Record<string, string>>;
   /** Standard output and the run summary. */
   readonly log: string;
@@ -84,9 +102,11 @@ export interface JobRecord {
 export interface WorkflowRun {
   readonly inputs: Readonly<Record<string, string>> | null;
   readonly ticket: string | null;
-  /** The Engineer jobs that ran, by job ID. */
-  readonly engineers: Readonly<Record<string, JobRecord>>;
-  readonly jobs: Readonly<Record<"plan-claim" | "publish" | "report" | "stack-record" | "settle" | "stack-drain" | "stack-continue", JobRecord>>;
+  /** Every job of the workflow, by job ID. */
+  readonly job: (id: string) => JobRecord;
+  /** Jobs that started, in order. */
+  readonly started: readonly string[];
+  readonly artifacts: readonly string[];
 }
 
 export interface CiDrain {
@@ -114,12 +134,14 @@ export interface CiDrainOptions {
   readonly dispatchStatus?: number;
   /** False when the App has no Actions permission, so no token can be created. */
   readonly dispatchToken?: boolean;
+  /** A separate provider writes the PR copy, from the approved artifact alone. Needs `split`. */
+  readonly prWriter?: boolean;
   /** The delivery workflow's `stack-drain` input. On by default. */
   readonly stackDrain?: boolean;
   /** Claude writes the code and Codex reviews it, in separate jobs. */
   readonly split?: boolean;
-  /** Cancels or breaks a job of a run before it starts, by run index. */
-  readonly failJob?: { readonly run: number; readonly job: "publish" | "report" | "stack-record" | "settle" };
+  /** Ends these jobs of the first run this way, although they ran. */
+  readonly interrupt?: Readonly<Record<string, "failure" | "cancelled">>;
 }
 
 const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOptions = {}): Promise<CiDrain> => {
@@ -144,12 +166,12 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     "sandcastle-runner.config.json",
     JSON.stringify({
       schemaVersion: 1,
-      prCopyMode: "deterministic",
+      prCopyMode: options.prWriter === true ? "llm" : "deterministic",
       checks: { command: "sh check.sh", timeoutMs: 20_000 },
       verifiedCapabilities: { requireVerifiedModels: false },
       container: { image: "sandbox:test", egress: { profile: "unrestricted" } },
       ...(options.split === true
-        ? { roles: { implement: { preset: "claude-opus" }, fix: { preset: "claude-opus" }, review: { preset: "codex-astra" } } }
+        ? { roles: { implement: { preset: "claude-opus" }, fix: { preset: "claude-opus" }, review: { preset: "codex-astra" }, ...(options.prWriter === true ? { "pr-writer": { preset: "codex-luna" } } : {}) } }
         : {}),
       ...options.config,
       stack: { mode: "github-native", autoDrain: true, ...options.stack },
@@ -166,6 +188,8 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     },
   });
   const declared = options.declaredInputs ?? ["issue", "mode", "drain-count"];
+  /** The permissions every token of the last run was created with. */
+  const tokens = new Map<string, Readonly<Record<string, string>>>();
   const sent: Readonly<Record<string, string>>[] = [];
   const fetchFn: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
@@ -186,7 +210,8 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     if (path === "/actions/workflows/sandcastle.yml/dispatches") {
       if (options.dispatchStatus !== undefined) return json(options.dispatchStatus, { message: "Resource not accessible by integration" });
       const { ref, inputs } = JSON.parse(init?.body as string) as { ref: string; inputs: Record<string, string> };
-      if (new Headers(init?.headers).get("authorization")?.includes("dispatch-token") !== true || ref !== "main") return json(403, { message: "Forbidden" });
+      const scopes = tokens.get(/(\S+)$/.exec(new Headers(init?.headers).get("authorization") ?? "")?.[1] ?? "");
+      if (scopes?.["permission-actions"] !== "write" || ref !== "main") return json(403, { message: "Forbidden" });
       const unknown = Object.keys(inputs).filter((name) => !declared.includes(name));
       if (unknown.length > 0) return json(422, { message: `Unexpected inputs provided: ${JSON.stringify(unknown)}` });
       sent.push(inputs);
@@ -200,11 +225,11 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     const index = runs++;
     const root = mkdtempSync(join(project.root, `run-${String(index)}-`));
     const runId = String(1000 + index);
+    const mode = inputs?.mode ?? "live";
     const common = {
       HOME: root,
       PATH: process.env.PATH ?? "",
       ...ISOLATED_GIT_ENV,
-      INPUT_MODE: inputs?.mode ?? "live",
       GITHUB_ACTIONS: "true",
       GITHUB_EVENT_NAME: inputs === null ? "schedule" : "workflow_dispatch",
       GITHUB_REPOSITORY: TEST_REPO,
@@ -215,150 +240,68 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
       GITHUB_RUN_ATTEMPT: "1",
       GITHUB_WORKFLOW_REF: `${TEST_REPO}/.github/workflows/sandcastle.yml@refs/heads/main`,
     };
-    const skipped: JobRecord = { result: "skipped", outputs: {}, log: "" };
-    const job = async (stage: string, env: Readonly<Record<string, string>>, cwd?: string): Promise<JobRecord> => {
-      const dir = mkdtempSync(join(root, `${stage}-`));
-      const outFile = join(dir, "out.txt");
-      const summaryFile = join(dir, "summary.md");
-      writeFileSync(outFile, "");
-      writeFileSync(summaryFile, "");
-      const empty = join(dir, "workspace");
-      mkdirSync(empty);
-      const done = await runActionStage({
-        cwd: cwd ?? empty,
-        fetchFn,
-        gitRemoteUrl: project.remoteDir,
-        env: { ...common, INPUT_STAGE: stage, GITHUB_OUTPUT: outFile, GITHUB_STEP_SUMMARY: summaryFile, ...env },
-      });
-      return {
-        result: done.exitCode === 0 ? "success" : "failure",
-        outputs: readOutputs(outFile),
-        log: `${done.stdout}${done.stderr}${readFileSync(summaryFile, "utf8")}`,
-      };
-    };
-    const artifact = (name: string, from?: string): string => {
-      const dir = join(root, name);
-      if (from === undefined) mkdirSync(dir);
-      else cpSync(from, dir, { recursive: true });
-      return dir;
-    };
-    const broken = (name: string): boolean => options.failJob?.run === index && options.failJob.job === name;
-    const failure: JobRecord = { result: "failure", outputs: {}, log: "broken by the test" };
-
     const workspace = join(root, "consumer");
     await git(["clone", "--quiet", project.remoteDir, workspace], { cwd: root, env: ISOLATED_GIT_ENV });
-    const planDir = artifact("delivery-plan");
-    const drainCount = inputs?.["drain-count"] ?? "";
-    const review = { "INPUT_REVIEW-APP": REVIEW_APP, "INPUT_CHECK-NAME": "" };
-    const plan = await job(
-      "plan-claim",
-      {
-        INPUT_TICKET: inputs?.issue ?? "",
-        "INPUT_DEFAULT-BRANCH": "main",
-        "INPUT_STACK-DRAIN": options.stackDrain === false ? "false" : "true",
-        "INPUT_DRAIN-COUNT": drainCount,
-        "INPUT_ARTIFACT-DIR": planDir,
-        GITHUB_TOKEN: "dummy-plan-token",
-        ...review,
+
+    const logs: Record<string, string> = {};
+    const run = await runWorkflow({
+      jobs: workflow.jobs,
+      inputs: {
+        ...Object.fromEntries(Object.entries(workflow.on.workflow_call.inputs).map(([name, input]) => [name, input.default])),
+        // What the calling workflow in docs/native-stacks.md passes on.
+        issue: inputs?.issue ?? "",
+        mode,
+        "stack-drain": options.stackDrain !== false,
+        "review-app": REVIEW_APP,
       },
-      workspace,
-    );
-    const shouldRun = plan.result === "success" && plan.outputs.should_run === "true";
-    const planPath = { "INPUT_PLAN-PATH": join(planDir, "delivery-plan.json") };
-
-    const engineers: Record<string, JobRecord> = {};
-    let publish = skipped;
-    let report = skipped;
-    let record = skipped;
-    let settle = skipped;
-    if (shouldRun) {
-      const output = artifact("engineer-output", planDir);
-      const engineer = async (id: string, scope: string, provider: "claude" | "codex"): Promise<JobRecord> =>
-        (engineers[id] = await job("engineer", {
-          PATH: runtime.path,
-          "INPUT_ROLE-SCOPE": scope,
-          INPUT_PROVIDER: provider === "claude" ? "claude-code" : "codex",
-          "INPUT_PLAN-PATH": join(output, "delivery-plan.json"),
-          "INPUT_ARTIFACT-DIR": output,
-          SANDCASTLE_PROVIDER_MODE: "live",
-          ...(provider === "claude" ? { SANDCASTLE_CLAUDE_API_KEY: "dummy-live-claude-key" } : { SANDCASTLE_CODEX_API_KEY: "dummy-live-codex-key" }),
-        }));
-      let decided: JobRecord;
-      if (plan.outputs.provider_mode === "single-provider") {
-        decided = await engineer("engineer-claude", "all", "claude");
-      } else {
-        decided = await engineer("engineer-implement-claude", "implement", "claude");
-        if (decided.result === "success") decided = await engineer("engineer-review-codex", "review", "codex");
-        if (decided.result === "success" && decided.outputs.needs_fix === "true") {
-          decided = await engineer("engineer-fix-claude", "fix", "claude");
-          if (decided.result === "success") decided = await engineer("engineer-rereview-codex", "review", "codex");
+      github: { token: "dummy-default-token", event: inputs === null ? {} : { inputs } },
+      secrets: { SANDCASTLE_CLAUDE_API_KEY: "dummy-live-claude-key", SANDCASTLE_CODEX_API_KEY: "dummy-live-codex-key" },
+      scratch: root,
+      ...(index === 0 && options.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
+      onToken: (jobId, settings) => {
+        if (jobId === "stack-continue" && options.dispatchToken === false) return "";
+        const token = `dummy-${jobId}-app-token`;
+        tokens.set(token, settings);
+        return token;
+      },
+      onAction: async ({ jobId, env }) => {
+        if (jobId === "stack-record" && mode === "live" && !issues.some((issue) => github.labels(issue.number).includes("factory:implementing"))) {
+          throw new Error("the ticket was released before its budget was saved");
         }
-      }
-      if (decided.result === "success" && decided.outputs.approved === "true") {
-        publish = broken("publish")
-          ? failure
-          : await job("publish", { ...planPath, "INPUT_ARTIFACT-DIR": output, GITHUB_PUBLISH_TOKEN: "dummy-publish-token" });
-        if (publish.result === "success" && plan.outputs.stack_mode === "github-native") {
-          const synced = await job("stack", { "INPUT_ARTIFACT-DIR": output, GITHUB_PUBLISH_TOKEN: "dummy-publish-token" });
-          publish = { ...publish, result: synced.result, log: `${publish.log}${synced.log}` };
-        }
-      }
-      if (publish.result === "success" && publish.outputs.published === "true") {
-        report = broken("report")
-          ? failure
-          : await job("report", { "INPUT_ARTIFACT-DIR": output, INPUT_PR: publish.outputs.pr_number ?? "", GITHUB_REPORT_TOKEN: "dummy-report-token" });
-      }
-      const needs = (jobs: Readonly<Record<string, JobRecord>>) => Object.fromEntries(
-        Object.entries({ "plan-claim": plan, ...engineers, publish, report, ...jobs }).map(([id, { result, outputs }]) => [id, { result, outputs }]),
-      );
-      if (plan.outputs.auto_drain === "true") {
-        const stillOwned = common.INPUT_MODE !== "live" || github.labels(Number(plan.outputs.ticket_id)).includes("factory:implementing");
-        if (!stillOwned) throw new Error("the ticket was released before its budget was saved");
-        record = broken("stack-record")
-          ? failure
-          : await job("record-delivery", {
-              "INPUT_ARTIFACT-DIR": planDir,
-              "INPUT_JOB-RESULTS": JSON.stringify(needs({})),
-              GITHUB_PUBLISH_TOKEN: "dummy-record-token",
-            });
-      }
-      settle = broken("settle")
-        ? failure
-        : await job("settle", {
-            INPUT_TICKET: plan.outputs.ticket_id ?? "",
-            "INPUT_TRACKER-CONFIG": plan.outputs.tracker_config ?? "",
-            "INPUT_JOB-RESULTS": JSON.stringify(needs({ "stack-record": record })),
-            GITHUB_TOKEN: "dummy-settle-token",
-          });
-    }
-
-    let drain = skipped;
-    let next = skipped;
-    if (plan.result === "success" && plan.outputs.auto_drain === "true") {
-      drain = await job("drain", {
-        "INPUT_ARTIFACT-DIR": planDir,
-        ...review,
-        INPUT_TICKET: inputs?.issue ?? "",
-        "INPUT_DRAIN-COUNT": drainCount,
-        "INPUT_SETTLE-RESULT": settle.result,
-        "INPUT_SETTLE-STAGE": settle.outputs.stage ?? "",
-        "INPUT_SETTLE-REASON": settle.outputs.reason ?? "",
-        GITHUB_PUBLISH_TOKEN: "dummy-publish-token",
-      });
-      if (common.INPUT_MODE === "live" && drain.result === "success" && drain.outputs.continue === "true") {
-        next = await job("continue-drain", {
-          "INPUT_DEFAULT-BRANCH": "main",
-          "INPUT_DRAIN-COUNT": drain.outputs.drain_count ?? "",
-          "INPUT_EVENT-INPUTS": JSON.stringify(inputs),
-          GITHUB_DISPATCH_TOKEN: options.dispatchToken === false ? "" : "dummy-dispatch-token",
+        const dir = mkdtempSync(join(root, `${jobId}-action-`));
+        const outFile = join(dir, "out.txt");
+        const summaryFile = join(dir, "summary.md");
+        writeFileSync(outFile, "");
+        writeFileSync(summaryFile, "");
+        const empty = join(dir, "workspace");
+        mkdirSync(empty);
+        const done = await runActionStage({
+          cwd: jobId === "plan-claim" ? workspace : empty,
+          fetchFn,
+          gitRemoteUrl: project.remoteDir,
+          env: {
+            ...common,
+            ...(jobId.startsWith("engineer-") ? { PATH: runtime.path } : {}),
+            GITHUB_OUTPUT: outFile,
+            GITHUB_STEP_SUMMARY: summaryFile,
+            ...env,
+          },
         });
-      }
-    }
+        logs[jobId] = `${logs[jobId] ?? ""}${done.stdout}${done.stderr}${readFileSync(summaryFile, "utf8")}`;
+        return { ok: done.exitCode === 0, outputs: readOutputs(outFile) };
+      },
+    });
+    const planned = run.results["plan-claim"]?.outputs ?? {};
     return {
       inputs,
-      ticket: shouldRun ? (plan.outputs.ticket_id ?? null) : null,
-      engineers,
-      jobs: { "plan-claim": plan, publish, report, "stack-record": record, settle, "stack-drain": drain, "stack-continue": next },
+      ticket: planned.should_run === "true" ? (planned.ticket_id ?? null) : null,
+      started: run.started,
+      artifacts: run.artifacts,
+      job: (id) => {
+        const job = run.results[id];
+        if (job === undefined) throw new Error(`the workflow has no job ${id}`);
+        return { ...job, log: `${logs[id] ?? ""}${run.errors.filter((error) => error.startsWith(`${id}:`)).join("\n")}` };
+      },
     };
   };
 

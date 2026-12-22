@@ -60,6 +60,7 @@ interface JobDef {
   readonly environment?: string | { readonly name?: string };
   readonly "timeout-minutes"?: number;
   readonly permissions?: Record<string, string>;
+  readonly env?: Record<string, string>;
   readonly outputs?: Record<string, string>;
   readonly uses?: string;
   readonly secrets?: unknown;
@@ -207,7 +208,8 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
 
   it("enforces zero GitHub credentials and at-most-one provider secret across EVERY Engineer job (single-provider and provider-separated)", () => {
     const engineerJobIds = Object.keys(parsed.jobs).filter((id) => id.startsWith("engineer-"));
-    // 4 single-provider fast-path jobs + 5 * 4 provider-separated role jobs (implement, review, fix, rereview, pr-writer)
+    // 4 single-provider fast-path jobs + 4 of each provider-separated role job (implement, review, pr-writer, and 3 rounds of fix + rereview)
+    expect(engineerJobIds).toHaveLength(4 + 4 * (3 + 3 * 2));
     expect(engineerJobIds).toEqual(
       expect.arrayContaining([
         "engineer-claude",
@@ -536,12 +538,9 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
   });
 
   it("enforces fail-closed provider-separated DAG needs, approval gates, and config snapshot propagation (STD-2, SPEC-3, SPEC-6, STD-7)", () => {
-    const fixJobs = [
-      "engineer-fix-claude",
-      "engineer-fix-codex",
-      "engineer-fix-antigravity",
-      "engineer-fix-opencode",
-    ];
+    const suffixes = ["claude", "codex", "antigravity", "opencode"];
+    const fixJobs = ["fix", "fix-2", "fix-3"].flatMap((stage) => suffixes.map((suffix) => `engineer-${stage}-${suffix}`));
+    const rereviewJobs = fixJobs.map((id) => id.replace("-fix-", "-rereview-"));
     const implementJobs = [
       "engineer-implement-claude",
       "engineer-implement-codex",
@@ -549,23 +548,26 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
       "engineer-implement-opencode",
     ];
 
-    for (const suffix of ["claude", "codex", "antigravity", "opencode"]) {
+    for (const id of rereviewJobs) {
+      expect(parsed.jobs[id]?.outputs, id).toEqual({
+        needs_fix: "${{ steps.rereview.outputs.needs_fix }}",
+        approved: "${{ steps.rereview.outputs.approved }}",
+      });
+    }
+    for (const suffix of suffixes) {
       const reviewJob = parsed.jobs[`engineer-review-${suffix}`];
       expect(reviewJob?.outputs?.needs_fix).toBeDefined();
       expect(reviewJob?.outputs?.approved).toBeDefined();
 
-      const rereviewJob = parsed.jobs[`engineer-rereview-${suffix}`];
-      expect(rereviewJob?.outputs?.approved).toBeDefined();
-
       const prWriterJob = parsed.jobs[`engineer-pr-writer-${suffix}`];
       const prNeeds = Array.isArray(prWriterJob?.needs) ? prWriterJob.needs : [];
-      expect(prNeeds).toEqual(expect.arrayContaining(fixJobs));
+      expect(prNeeds).toEqual(expect.arrayContaining([...fixJobs, ...rereviewJobs]));
       expect(prWriterJob?.if).toContain(".outputs.approved == 'true'");
     }
 
     const publishJob = parsed.jobs.publish;
     const pubNeeds = Array.isArray(publishJob?.needs) ? publishJob.needs : [];
-    expect(pubNeeds).toEqual(expect.arrayContaining([...implementJobs, ...fixJobs]));
+    expect(pubNeeds).toEqual(expect.arrayContaining([...implementJobs, ...fixJobs, ...rereviewJobs]));
     expect(publishJob?.if).toContain("result == 'success'");
     expect(publishJob?.if).toContain("engineer-pr-writer-claude");
 
@@ -582,6 +584,52 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
         expect(step.env?.["INPUT_CONFIG-PATH"], `${jobId} step "${step.name ?? ""}" must not override the snapshot`).toBeUndefined();
       }
     }
+  });
+});
+
+describe("fix rounds in the delivery workflow (#20)", () => {
+  const { raw, parsed } = readWorkflow("delivery.yml");
+  const artifactSteps = (job: JobDef | undefined, action: "upload" | "download"): StepDef[] =>
+    (job?.steps ?? []).filter((step) => step.uses?.startsWith(`actions/${action}-artifact@`));
+
+  it("chains each round to the one before it through artifacts no other round writes", () => {
+    for (const suffix of ["claude", "codex", "antigravity", "opencode"]) {
+      for (const round of [1, 2, 3]) {
+        const infix = round === 1 ? "" : `${String(round)}-`;
+        const review = round === 1 ? "engineer-review" : `engineer-rereview-${String(round - 1)}`;
+        const fix = `engineer-fix-${String(round)}`;
+        const fixJob = parsed.jobs[`engineer-fix-${infix}${suffix}`];
+        const rereviewJob = parsed.jobs[`engineer-rereview-${infix}${suffix}`];
+        expect(fixJob?.env).toEqual({ REVIEW_ARTIFACT: review, FIX_ARTIFACT: fix });
+        expect(rereviewJob?.env).toEqual({ FIX_ARTIFACT: fix, REREVIEW_ARTIFACT: `engineer-rereview-${String(round)}` });
+        expect(artifactSteps(fixJob, "download").map((step) => step.with?.name)).toEqual(["sandcastle-runner-bundle", "${{ env.REVIEW_ARTIFACT }}"]);
+        expect(artifactSteps(fixJob, "upload").map((step) => step.with?.name)).toEqual(["${{ env.FIX_ARTIFACT }}"]);
+        expect(artifactSteps(rereviewJob, "download").map((step) => step.with?.name)).toEqual(["sandcastle-runner-bundle", "${{ env.FIX_ARTIFACT }}"]);
+      }
+    }
+  });
+
+  it("uploads what PR copy and Publish read only after an approval", () => {
+    const uploads = Object.entries(parsed.jobs).flatMap(([jobId, job]) =>
+      artifactSteps(job, "upload")
+        .filter((step) => ["engineer-approved", "engineer-output"].includes(String(step.with?.name)))
+        .map((step) => ({ jobId, step })),
+    );
+    expect(uploads.length).toBeGreaterThan(0);
+    for (const { jobId, step } of uploads) {
+      // PR copy starts only from an approval (its job condition), so its own upload has no condition.
+      if (jobId.startsWith("engineer-pr-writer-")) continue;
+      expect(step.if, jobId).toMatch(/^steps\.\w+\.outputs\.approved == 'true'/);
+    }
+    for (const suffix of ["claude", "codex", "antigravity", "opencode"]) {
+      const downloads = artifactSteps(parsed.jobs[`engineer-pr-writer-${suffix}`], "download").map((step) => step.with?.name);
+      expect(downloads).toEqual(["sandcastle-runner-bundle", "engineer-approved"]);
+    }
+  });
+
+  it("stays inside GitHub's limits for workflow file size and expression length", () => {
+    expect(Buffer.byteLength(raw)).toBeLessThan(500_000);
+    for (const [jobId, job] of Object.entries(parsed.jobs)) expect((job.if ?? "").length, jobId).toBeLessThan(21_000);
   });
 });
 

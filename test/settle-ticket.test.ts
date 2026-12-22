@@ -212,40 +212,41 @@ describe("fixCyclesStarted", () => {
     expect(fixCyclesStarted(jobs({ "engineer-claude": ended("failure", { fix_cycles_run: "2" }) }))).toBe(2);
   });
 
-  it("counts the fix jobs of a provider-separated delivery", () => {
-    const split = {
+  /** Fix rounds of a provider-separated delivery. A job that ended before its fix began reports "0", or nothing at all. */
+  const rounds = (...fixes: readonly ReturnType<typeof ended>[]) =>
+    jobs({
       "engineer-claude": SKIPPED,
       "engineer-implement-claude": ended("success"),
-      "engineer-review-codex": ended("success"),
-      "engineer-fix-claude": ended("failure"),
+      "engineer-review-codex": ended("success", { needs_fix: "true" }),
       "engineer-fix-codex": SKIPPED,
-    };
-    expect(fixCyclesStarted(jobs(split))).toBe(1);
+      ...Object.fromEntries(fixes.map((job, index) => [`engineer-fix-${index === 0 ? "" : `${String(index + 1)}-`}claude`, job])),
+      ...Object.fromEntries(fixes.map((_job, index) => [`engineer-rereview-${index === 0 ? "" : `${String(index + 1)}-`}codex`, ended("success", { needs_fix: "true" })])),
+    });
+  const fixed = ended("success", { fix_cycles_run: "1" });
+
+  it.each([
+    ["no round", [], 0],
+    ["one round", [fixed], 1],
+    ["two rounds", [fixed, fixed], 2],
+    ["three rounds", [fixed, fixed, fixed], 3],
+    ["a fix that failed in round 2", [fixed, ended("failure", { fix_cycles_run: "1" })], 2],
+    ["a fix that was cancelled in round 3", [fixed, fixed, ended("cancelled", { fix_cycles_run: "1" })], 3],
+    ["round 2 failing before its fix began", [fixed, ended("failure", { fix_cycles_run: "0" })], 1],
+    ["round 2 failing before the runner began", [fixed, ended("failure")], 1],
+    ["round 3 cancelled while it waited", [fixed, fixed, ended("cancelled")], 2],
+    ["a cancel before any fix", [ended("cancelled"), ended("cancelled"), ended("cancelled")], 0],
+  ] as const)("charges only the fixes that started: %s", (_name, fixes, count) => {
+    expect(fixCyclesStarted(rounds(...fixes))).toBe(count);
   });
 
-  it("does not charge a cancelled run for fix jobs that were only waiting", () => {
-    const cancelled = {
-      "engineer-claude": SKIPPED,
-      "engineer-implement-claude": ended("cancelled"),
-      "engineer-review-codex": ended("cancelled"),
-      "engineer-fix-claude": ended("cancelled"),
-      "engineer-fix-codex": ended("cancelled"),
-    };
-    expect(fixCyclesStarted(jobs(cancelled))).toBe(0);
-    const reviewed = { "engineer-implement-claude": ended("success"), "engineer-review-codex": ended("success", { needs_fix: "true" }) };
-    expect(fixCyclesStarted(jobs({ ...cancelled, ...reviewed }))).toBe(1);
-    const secondRound = {
-      ...reviewed,
-      "engineer-fix-claude": ended("success"),
-      "engineer-rereview-codex": ended("success", { needs_fix: "true" }),
-      "engineer-fix-2-claude": ended("cancelled"),
-    };
-    expect(fixCyclesStarted(jobs({ ...cancelled, ...secondRound }))).toBe(2);
-  });
-
-  it("does not guess when the job could not say, and knows that nothing ran", () => {
-    expect(fixCyclesStarted(jobs({ "engineer-claude": ended("cancelled") }))).toBeNull();
+  it("charges nothing when a single-provider job never got as far as the runner", () => {
+    expect(fixCyclesStarted(jobs({ "engineer-claude": ended("cancelled") }))).toBe(0);
     expect(fixCyclesStarted(jobs({ "engineer-claude": SKIPPED }))).toBe(0);
+  });
+
+  it("does not guess when a job that succeeded did not report its fixes", () => {
+    expect(fixCyclesStarted(jobs())).toBeNull();
+    expect(fixCyclesStarted(rounds(fixed, ended("success")))).toBeNull();
   });
 });
 

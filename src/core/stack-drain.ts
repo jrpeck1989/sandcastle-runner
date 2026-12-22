@@ -111,8 +111,8 @@ export const recordDelivery = (state: RepairState, work: PlannedStackWork, deliv
   const { reviewId, headSha, maxFixCycles, alreadyRun } = work;
   if (delivery.ended === "awaiting-human") return recordApproved(state, reviewId);
   const left = Math.max(0, maxFixCycles - alreadyRun);
-  // A rejected change leaves nothing on the remote to continue from, so its budget is spent. An unknown count is too.
-  const spent = delivery.ended === "not-approved" ? left : Math.min(left, delivery.fixCyclesRun ?? left);
+  // When no job could say how many fixes it made, none are left, so an unknown count never adds fixes.
+  const spent = Math.min(left, delivery.fixCyclesRun ?? left);
   const recorded = reviewId === null ? state.ordinaryFixCycles : budgetOf(state, reviewId).fixCyclesRun;
   return {
     ...chargeFixCycles(state, reviewId, Math.max(0, alreadyRun + spent - recorded)),

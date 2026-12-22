@@ -68,8 +68,10 @@ describe("recordDelivery", () => {
     expect(recordDelivery(start, work, ended({ ended: "awaiting-human" }))).toMatchObject({ ordinaryFixCycles: 0, needsReview: false, parked: null });
   });
 
-  it("spends the whole budget after a rejection", () => {
-    expect(recordDelivery(start, work, ended({ ended: "not-approved" }))).toMatchObject({
+  it("charges a rejected change only the fixes it started, so a run with fewer rounds than the budget leaves the rest", () => {
+    const wide = { ...work, maxFixCycles: 5, alreadyRun: 1 };
+    expect(recordDelivery(start, wide, ended({ ended: "not-approved", fixCyclesRun: 3 })).ordinaryFixCycles).toBe(4);
+    expect(recordDelivery(start, work, ended({ ended: "not-approved", fixCyclesRun: 2 }))).toMatchObject({
       ordinaryFixCycles: 3,
       parked: { headSha: HEAD, codes: ["review-exhausted"] },
     });
@@ -87,7 +89,7 @@ describe("recordDelivery", () => {
   });
 
   it("keeps a change request's budget apart from the ticket's own", () => {
-    const state = recordDelivery(start, { ...work, reviewId: 501, alreadyRun: 0, maxFixCycles: 2 }, ended({ ended: "not-approved" }));
+    const state = recordDelivery(start, { ...work, reviewId: 501, alreadyRun: 0, maxFixCycles: 2 }, ended({ ended: "not-approved", fixCyclesRun: 2 }));
     expect(state.ordinaryFixCycles).toBe(1);
     expect(state.parked).toMatchObject({ reviewId: 501, codes: ["change-request-exhausted"] });
   });

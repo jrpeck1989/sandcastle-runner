@@ -341,7 +341,7 @@ const settleTicket = (
   });
 
 /** Installs a scripted `codex` CLI and fix-aware `claude` CLI for provider-separated live tests. */
-const installFakeSplitHarnesses = (runtimeRoot: string, rereview: "approves" | "rejects"): void => {
+const installFakeSplitHarnesses = (runtimeRoot: string, approveAfterFixes: number | "never"): void => {
   const claudeFixScript = String.raw`
 const { readFileSync, mkdirSync, writeFileSync, existsSync } = require("node:fs");
 const { execFileSync } = require("node:child_process");
@@ -359,7 +359,7 @@ const finish = (result) => {
 say({ type: "system", subtype: "init", model });
 if (prompt.includes("SANDCASTLE-PREFLIGHT-OK")) finish("SANDCASTLE-PREFLIGHT-OK");
 else if (existsSync("greeting.sh")) {
-  writeFileSync("greeting.sh", "#!/bin/sh\n# Prints hello\necho hello\n");
+  writeFileSync("greeting.sh", readFileSync("greeting.sh", "utf8").replace("echo hello", "# Prints hello\necho hello"));
   execFileSync("git", ["add", "--all"]);
   execFileSync("git", ["commit", "--quiet", "-m", "Add header comment for F-1"]);
   finish("Addressed F-1 by adding a header comment to greeting.sh.\n<promise>COMPLETE</promise>");
@@ -426,7 +426,7 @@ if (prompt.includes("SANDCASTLE-PREFLIGHT-OK")) {
       }],
       priorFindings: [],
     }));
-  } else if (${JSON.stringify(rereview)} === "rejects") {
+  } else if (${JSON.stringify(approveAfterFixes)} === "never" || count <= ${JSON.stringify(approveAfterFixes)}) {
     emit(JSON.stringify({
       verdict: "request-changes",
       summary: "The comment does not say what the script prints.",
@@ -663,18 +663,26 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     expect(next.outputs).toMatchObject({ should_run: "true", ticket_id: "8" });
   }, 60_000);
 
-  it.each(["approves", "rejects"] as const)("chains provider-separated live Engineer jobs (implement -> review -> fix -> rereview) when the re-review %s", async (rereview) => {
+  it.each([
+    { rounds: 1, ending: "approves" },
+    { rounds: 2, ending: "approves" },
+    { rounds: 3, ending: "approves" },
+    { rounds: 1, ending: "rejects" },
+    { rounds: 3, ending: "rejects" },
+  ] as const)("chains provider-separated live Engineer jobs through $rounds fix round(s) when the last re-review $ending", async ({ rounds, ending }) => {
     const project = await createTempProject();
     cleanups.push(project.cleanup);
     const scratch = makeTempDir("sandcastle-live-split-");
     const runtimeRoot = join(scratch, "runtime");
     const runtime = createFakeContainerRuntime(runtimeRoot, { images: ["sandbox:test"] });
-    installFakeSplitHarnesses(runtimeRoot, rereview);
+    installFakeSplitHarnesses(runtimeRoot, ending === "approves" ? rounds : "never");
 
     writeFileSync(
       join(project.repoDir, "sandcastle-runner.config.json"),
       JSON.stringify({
         schemaVersion: 1,
+        // An approval needs no spare cycles; a rejection only ends the run once they are used up.
+        maxFixCycles: ending === "approves" ? 3 : rounds,
         prCopyMode: "llm",
         checks: { command: "sh check.sh", timeoutMs: 20_000 },
         verifiedCapabilities: { requireVerifiedModels: false },
@@ -755,23 +763,31 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     expect(rev1.outputs.needs_fix).toBe("true");
     expect(existsSync(join(artifactDir, "review-record.json"))).toBe(true);
 
-    // 2C. Fix (Claude-only) -> commits fix + secret-free verify
-    const fix = await runEng("fix", "claude-code", { SANDCASTLE_CLAUDE_API_KEY: CLAUDE_KEY });
-    expect(fix.res.exitCode, fix.res.stdout + fix.res.stderr).toBe(0);
-    expect(fix.outputs.outcome).toBe("ready-for-review");
+    let last = rev1;
+    for (let round = 1; round <= rounds; round += 1) {
+      // 2C. Fix (Claude-only) -> commits fix + secret-free verify
+      const fix = await runEng("fix", "claude-code", { SANDCASTLE_CLAUDE_API_KEY: CLAUDE_KEY });
+      expect(fix.res.exitCode, fix.res.stdout + fix.res.stderr).toBe(0);
+      expect(fix.outputs.outcome).toBe("ready-for-review");
 
-    // 2D. Re-review (Codex-only) -> approves without overwriting check-evidence.json!
-    const rev2 = await runEng("review", "codex", { SANDCASTLE_CODEX_API_KEY: CODEX_KEY });
-    expect(rev2.res.exitCode, rev2.res.stdout + rev2.res.stderr).toBe(0);
-    if (rereview === "rejects") {
+      // 2D. Re-review (Codex-only) -> decides without overwriting check-evidence.json!
+      last = await runEng("review", "codex", { SANDCASTLE_CODEX_API_KEY: CODEX_KEY });
+      expect(last.res.exitCode, last.res.stdout + last.res.stderr).toBe(0);
+      if (round < rounds) expect(last.outputs).toMatchObject({ outcome: "needs-fix", approved: "false", needs_fix: "true" });
+    }
+    const record = JSON.parse(readFileSync(join(artifactDir, "review-record.json"), "utf8")) as { rounds: { headSha: string }[]; fixCyclesRun: number };
+    expect(record.fixCyclesRun).toBe(rounds);
+    // Every review judged a new commit.
+    expect(new Set(record.rounds.map((entry) => entry.headSha)).size).toBe(rounds + 1);
+    if (ending === "rejects") {
       // The job passes unapproved, so GitHub does not offer to review the same commit again.
-      expect(rev2.outputs).toMatchObject({ outcome: "blocked", approved: "false", needs_fix: "false" });
-      expect(rev2.res.stdout).toContain("::warning::The independent review did not approve this change");
-      expect(rev2.res.stdout).toContain("Suggested fix: Add a short comment line");
+      expect(last.outputs).toMatchObject({ outcome: "blocked", approved: "false", needs_fix: "false" });
+      expect(last.res.stdout).toContain("::warning::The independent review did not approve this change");
+      expect(last.res.stdout).toContain("Suggested fix: Add a short comment line");
       return;
     }
-    expect(rev2.outputs.approved).toBe("true");
-    expect(rev2.outputs.needs_fix).toBe("false");
+    expect(last.outputs.approved).toBe("true");
+    expect(last.outputs.needs_fix).toBe("false");
 
     // 2E. PR-writer (Codex-only) -> writes PR copy while preserving fix's check-evidence.json!
     const prWriter = await runEng("pr-writer", "codex", { SANDCASTLE_CODEX_API_KEY: CODEX_KEY });

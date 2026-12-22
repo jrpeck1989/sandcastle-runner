@@ -18,14 +18,15 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
 
     const runs = await ci.start();
 
-    expect(tickets(runs), last(runs).jobs["stack-drain"].log).toEqual(["1", "2", "3"]);
+    expect(tickets(runs), last(runs).job("stack-drain").log).toEqual(["1", "2", "3"]);
     expect(counts(runs)).toEqual(["", "1", "2"]);
     for (const run of runs) {
       for (const job of ["plan-claim", "publish", "report", "stack-record", "settle", "stack-drain"] as const) {
-        expect(run.jobs[job].result, run.jobs[job].log).toBe("success");
+        expect(run.job(job).result, run.job(job).log).toBe("success");
       }
     }
-    expect(last(runs).jobs["stack-drain"].outputs).toMatchObject({ continue: "false", drain_count: "3", outcome: "idle" });
+    expect(last(runs).job("stack-drain").outputs).toMatchObject({ continue: "false", drain_count: "3" });
+    expect(last(runs).job("stack-drain").log).toContain("**Stopped** (idle)");
     expect(ci.github.pull(ci.pullOf(2))).toMatchObject({ state: "open", merged: false, baseRef: "factory/issue-1" });
     expect(ci.github.stackMembers()).toEqual([{ number: 1, pulls: [ci.pullOf(1), ci.pullOf(2)] }]);
     expect(ci.github.labels(3)).toContain("factory:awaiting-human");
@@ -36,7 +37,8 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
 
     const first = await ci.start();
     expect(tickets(first)).toEqual(["1", "2"]);
-    expect(last(first).jobs["stack-drain"].outputs).toMatchObject({ continue: "false", outcome: "limit-reached" });
+    expect(last(first).job("stack-drain").outputs).toMatchObject({ continue: "false" });
+    expect(last(first).job("stack-drain").log).toContain("**Stopped** (limit-reached)");
 
     expect(tickets(await ci.start())).toEqual(["3"]);
   });
@@ -47,7 +49,8 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
     const runs = await ci.start();
 
     expect(tickets(runs)).toEqual([null]);
-    expect(last(runs).jobs["stack-drain"].outputs).toMatchObject({ continue: "false", outcome: "idle" });
+    expect(last(runs).job("stack-drain").outputs).toMatchObject({ continue: "false" });
+    expect(last(runs).job("stack-drain").log).toContain("**Stopped** (idle)");
   });
 
   ciDrainTest("stops when a delivery fails", async ({ create }) => {
@@ -57,17 +60,19 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
     const runs = await ci.start();
 
     expect(tickets(runs)).toEqual(["1"]);
-    expect(last(runs).jobs["stack-drain"].outputs).toMatchObject({ continue: "false", outcome: "delivery-failed" });
+    expect(last(runs).job("stack-drain").outputs).toMatchObject({ continue: "false" });
+    expect(last(runs).job("stack-drain").log).toContain("**Stopped** (delivery-failed)");
     expect(ci.github.labels(1)).toContain("factory:blocked");
   });
 
   ciDrainTest.for(["publish", "report", "settle"] as const)("stops when the %s job fails", async (job, { create }) => {
-    const ci = await create([ticket(1), ticket(2)], { failJob: { run: 0, job } });
+    const ci = await create([ticket(1), ticket(2)], { interrupt: { [job]: "failure" } });
 
     const runs = await ci.start();
 
     expect(tickets(runs)).toEqual(["1"]);
-    expect(last(runs).jobs["stack-drain"].outputs).toMatchObject({ continue: "false", outcome: "delivery-failed" });
+    expect(last(runs).job("stack-drain").outputs).toMatchObject({ continue: "false" });
+    expect(last(runs).job("stack-drain").log).toContain("**Stopped** (delivery-failed)");
   });
 
   ciDrainTest("passes over a ticket whose parent issue is empty", async ({ create }) => {
@@ -75,9 +80,9 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
 
     const runs = await ci.start();
 
-    expect(tickets(runs), last(runs).jobs["plan-claim"].log).toEqual(["2"]);
-    expect(runs[0]?.jobs["plan-claim"].log).toContain("Passed over #1");
-    expect(last(runs).jobs["stack-drain"].log).toContain("Ticket 1 was passed over");
+    expect(tickets(runs), last(runs).job("plan-claim").log).toEqual(["2"]);
+    expect(runs[0]?.job("plan-claim").log).toContain("Passed over #1");
+    expect(last(runs).job("stack-drain").log).toContain("Ticket 1 was passed over");
   });
 
   ciDrainTest("delivers only the ticket a person names", async ({ create }) => {
@@ -86,7 +91,7 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
     const runs = await ci.start({ issue: "2", mode: "live", "drain-count": "" });
 
     expect(tickets(runs)).toEqual(["2"]);
-    expect(last(runs).jobs["stack-drain"].outputs.outcome).toBe("explicit-ticket");
+    expect(last(runs).job("stack-drain").log).toContain("**Stopped** (explicit-ticket)");
   });
 
   ciDrainTest("leaves runs without autoDrain as they are", async ({ create }) => {
@@ -95,8 +100,8 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
     const runs = await ci.start();
 
     expect(tickets(runs)).toEqual(["1"]);
-    expect(last(runs).jobs["plan-claim"].outputs.auto_drain).toBe("false");
-    expect(last(runs).jobs["stack-drain"].result).toBe("skipped");
+    expect(last(runs).job("plan-claim").outputs.auto_drain).toBe("false");
+    expect(last(runs).job("stack-drain").result).toBe("skipped");
   });
 
   ciDrainTest("warns when autoDrain is on but the workflow input is not", async ({ create }) => {
@@ -105,8 +110,8 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
     const runs = await ci.start();
 
     expect(tickets(runs)).toEqual(["1"]);
-    expect(last(runs).jobs["plan-claim"].log).toContain("was not given stack-drain: true");
-    expect(last(runs).jobs["stack-drain"].result).toBe("skipped");
+    expect(last(runs).job("plan-claim").log).toContain("was not given stack-drain: true");
+    expect(last(runs).job("stack-drain").result).toBe("skipped");
   });
 
   ciDrainTest("continues a drain that a schedule started in live mode", async ({ create }) => {
@@ -124,7 +129,7 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
     const runs = await ci.start({ issue: "", mode: "simulated", "drain-count": "" });
 
     expect(runs).toHaveLength(1);
-    expect(last(runs).jobs["stack-drain"].log).toContain("Simulated:");
+    expect(last(runs).job("stack-drain").log).toContain("Simulated:");
     expect(ci.github.mutations).toEqual([]);
   });
 
@@ -138,8 +143,8 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
     const runs = await ci.start();
 
     expect(tickets(runs)).toEqual(["1"]);
-    expect(last(runs).jobs["stack-continue"].result).toBe("failure");
-    expect(last(runs).jobs["stack-continue"].log).toContain(message);
+    expect(last(runs).job("stack-continue").result).toBe("failure");
+    expect(last(runs).job("stack-continue").log).toContain(message);
     expect(ci.github.labels(1)).toContain("factory:awaiting-human");
   });
 
@@ -153,8 +158,8 @@ describe("GitHub Actions stack drain", { timeout: 120_000 }, () => {
     const runs = await ci.start({ issue: "", mode: "live", "drain-count": count });
 
     expect(runs).toHaveLength(1);
-    expect(last(runs).jobs["plan-claim"].result).toBe("failure");
-    expect(last(runs).jobs["plan-claim"].log).toContain(message);
+    expect(last(runs).job("plan-claim").result).toBe("failure");
+    expect(last(runs).job("plan-claim").log).toContain(message);
     expect(ci.github.mutations).toEqual([]);
   });
 });

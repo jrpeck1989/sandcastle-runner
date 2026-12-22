@@ -56,7 +56,7 @@ Each ticket gets its own run of the delivery workflow, so it passes through the 
 Draining is off until you do all of this:
 
 1. Set `stack.mode` to `"github-native"` and `stack.autoDrain` to `true` in the runner config. The tracker must be `github-issues`.
-2. Give the delivery GitHub App (`SANDCASTLE_APP_CLIENT_ID`) the repository permission **Actions: Read and write**, then accept the change on the installation.
+2. Give the delivery GitHub App (`SANDCASTLE_APP_CLIENT_ID`) the repository permission **Actions: Read and write**, then accept the change on the installation. You do this once per installation, not for every drain.
 3. Pass `stack-drain: true` and your `review-app` to the delivery workflow.
 4. Declare a `drain-count` input in your own workflow. New workflows from `sandcastle-runner init` already have it. You do not need to pass it on, because the delivery workflow reads it from the event.
 
@@ -107,9 +107,10 @@ A dependent ticket has to wait until the checks of its parent PR pass. If they a
 
 - A local drain goes on after a ticket fails its checks or needs a person. In GitHub Actions, every failed delivery stops the drain.
 - A run without `drain-count` that finds a PR to restack delivers nothing itself. Its Drain job restacks, and the next run delivers.
-- A rejected change is not pushed, so its commits and findings exist only in that run. Its fix budget counts as spent. If you hand the ticket back, the work starts over and gets one review, but no fixes until a review approves it.
+- A rejected change is not pushed, so its commits and findings exist only in that run. The fixes it made still count. If you hand the ticket back, the work starts over with only the fixes that are left, which can be none.
 - If a run fails after the review approved the change, the next run reviews the change again.
-- When different providers write and review, a change request starts with a new review instead of a fix. Such a run makes one fix at most.
+- When different providers write and review, a change request starts with a new review instead of a fix. Such a run makes at most 3 fixes. If the budget is larger, the rest is available after you hand the ticket back.
+- A fix job that fails or is cancelled is charged only if its fix had started.
 - Budgets are stored in git refs under `refs/sandcastle/repair-state/`, one per ticket. They are not branches. Do not delete them.
 
 ## Restacking rewrites the branch
