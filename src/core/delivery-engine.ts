@@ -338,7 +338,7 @@ export type RunTicketResult = RefusedResult | BlockedResult | ReadyResult | Need
 export const isReviewRejection = (result: RunTicketResult): boolean =>
   result.outcome === "blocked" &&
   result.reasons.length > 0 &&
-  result.reasons.every((reason) => reason.code === "review-exhausted");
+  result.reasons.every((reason) => reason.code === "review-exhausted" || reason.code === "change-request-exhausted");
 
 export type TicketSelection =
   | { readonly ok: true; readonly ticket: TrackedTicket; readonly base: BaseRef }

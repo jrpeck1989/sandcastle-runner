@@ -79,6 +79,21 @@ export const withBudget = (state: RepairState, budget: ChangeRequestBudget): Rep
   changeRequests: [...state.changeRequests.filter((entry) => entry.reviewId !== budget.reviewId), budget],
 });
 
+/** Spends fix cycles from the budget of one change request, or from the ordinary one when `reviewId` is null. */
+export const chargeFixCycles = (state: RepairState, reviewId: number | null, cycles: number): RepairState => {
+  if (reviewId === null) return { ...state, ordinaryFixCycles: state.ordinaryFixCycles + cycles };
+  const budget = budgetOf(state, reviewId);
+  return withBudget(state, { ...budget, fixCyclesRun: budget.fixCyclesRun + cycles });
+};
+
+/** The independent reviewer approved the work and it was published. */
+export const recordApproved = (state: RepairState, reviewId: number | null): RepairState => {
+  const done: RepairState = { ...state, parked: null, needsReview: false };
+  return reviewId === null
+    ? { ...done, ordinaryFixCycles: 0 }
+    : withBudget(done, { ...budgetOf(done, reviewId), addressed: true });
+};
+
 const SHA_40 = /^[0-9a-f]{40}$/;
 const isSha = (value: unknown): value is string => typeof value === "string" && SHA_40.test(value);
 

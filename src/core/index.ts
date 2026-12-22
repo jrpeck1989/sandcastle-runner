@@ -61,6 +61,7 @@ export * from "./native-stacks.ts";
 export * from "./restack.ts";
 export * from "./repair-state.ts";
 export * from "./change-requests.ts";
+export * from "./stack-queue.ts";
 export * from "./stack-automation.ts";
 export * from "./implement-scenarios.ts";
 export * from "./init-scaffold.ts";
