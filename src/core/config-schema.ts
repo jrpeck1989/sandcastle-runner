@@ -161,6 +161,7 @@ export interface ResolvedVerifiedCapabilities {
 export interface ResolvedRunnerConfig {
   readonly schemaVersion: typeof CONFIG_SCHEMA_VERSION;
   readonly requireDistinctReviewer: boolean;
+  /** Fix-and-re-review cycles before a ticket is blocked. Provider-separated workflow runs stop at 3. */
   readonly maxFixCycles: number;
   readonly maxReviewParseRetries: number;
   readonly prCopyMode: PrCopyMode;

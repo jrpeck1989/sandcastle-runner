@@ -8,7 +8,7 @@
  * (`IssueTracker`, `GitWorkspace`, `GitHost`, `CheckpointStore`, `Notifier`,
  * `Clock`, and `ProbeFn`). Zero I/O and zero `@ai-hero/sandcastle` imports.
  */
-import { rolesForEngineerScope, type EngineerRoleScope } from "./action-stages.ts";
+import { PROVIDER_SEPARATED_MAX_FIX_CYCLES, rolesForEngineerScope, type EngineerRoleScope } from "./action-stages.ts";
 import { errorMessage } from "./bounded-sandbox.ts";
 import type { CheckOutcome } from "./check-outcome.ts";
 import {
@@ -1665,7 +1665,10 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     // 11. Independent Review & Bounded Fix Loop.
     const activeSession = session;
 
-    const maxFixCycles = deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles;
+    const configuredFixCycles = deps.fixBudget?.maxFixCycles ?? deps.config.maxFixCycles;
+    // A role scope other than `all` is one job of the provider-separated workflow, which has a fixed number of rounds.
+    const maxFixCycles =
+      roleScope === "all" ? configuredFixCycles : Math.min(configuredFixCycles, PROVIDER_SEPARATED_MAX_FIX_CYCLES);
     const maxReviewParseRetries = deps.config.maxReviewParseRetries;
     const reviewStructuredMode = deps.config.registry.harnesses[reviewAssignment.harness].structuredOutput;
     const reviewOutputSchema =
@@ -2406,11 +2409,11 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           reviewState: currentReviewState(),
         });
 
-        // In provider-separated `review` scope, stop after a single review round:
-        // round 1 with actionable findings hands off to `engineer-fix-*`; final re-review
-        // or zero actionable findings fails closed so unapproved code never reaches Publish.
+        // In provider-separated `review` scope, stop after a single review: actionable
+        // findings hand off to the next round's fix job while fix cycles remain. The final
+        // re-review, or zero actionable findings, fails closed so unapproved code never reaches Publish.
         if (roleScope === "review") {
-          if (fixCyclesRun === 0 && fixCyclesRun < maxFixCycles && outstandingFindings.length > 0) {
+          if (fixCyclesRun < maxFixCycles && outstandingFindings.length > 0) {
             const needsFixReview = buildReviewRecord("changes-requested");
             return {
               outcome: "needs-fix",
@@ -2449,7 +2452,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           return await parkReviewBlock([
             {
               code: deps.fixBudget?.exhaustedCode ?? "review-exhausted",
-              detail: `review did not approve after ${String(fixCyclesRun)} fix cycle(s); remaining findings: ${remainingIds}`,
+              detail: `review did not approve after ${String(fixCyclesRun)} / ${String(maxFixCycles)} fix cycle(s); remaining findings: ${remainingIds}`,
             },
           ]);
         }

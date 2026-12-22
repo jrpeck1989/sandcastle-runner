@@ -252,6 +252,18 @@ export const planProviderTopology = (
   };
 };
 
+/** Fix-and-re-review rounds spelled out as jobs in `.github/workflows/delivery.yml` for provider-separated runs. */
+export const PROVIDER_SEPARATED_MAX_FIX_CYCLES = 3;
+
+/** Says that a provider-separated delivery runs fewer fix cycles than the config allows, or `undefined` when it does not. */
+export const describeFixCycleLimit = (
+  topology: Pick<ProviderTopology, "mode">,
+  maxFixCycles: number,
+): string | undefined =>
+  topology.mode === "provider-separated" && maxFixCycles > PROVIDER_SEPARATED_MAX_FIX_CYCLES
+    ? `maxFixCycles is ${String(maxFixCycles)}, but a delivery whose roles use different providers runs at most ${String(PROVIDER_SEPARATED_MAX_FIX_CYCLES)} fix cycles.`
+    : undefined;
+
 export interface PlanClaimGuardInput {
   readonly mode: RunMode;
   readonly env: HostEnv;
