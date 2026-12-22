@@ -83572,8 +83572,8 @@ var fixCyclesStarted = ({ engineers }) => {
   if (ran.some(([id3]) => id3.startsWith("engineer-implement-"))) {
     const fixes = ran.filter(([id3]) => id3.startsWith("engineer-fix-"));
     const finished = fixes.filter(([, job]) => job.result !== "cancelled").length;
-    const fixWanted = ran.some(([, job]) => job.result === "success" && job.outputs.needs_fix === "true");
-    return finished + (fixWanted && finished === 0 && fixes.length > 0 ? 1 : 0);
+    const wanted = ran.filter(([, job]) => job.result === "success" && job.outputs.needs_fix === "true").length;
+    return finished + Math.min(fixes.length - finished, Math.max(0, wanted - finished));
   }
   const counts = ran.map(([, job]) => job.outputs.fix_cycles_run);
   return counts.every((count4) => typeof count4 === "string" && /^\d{1,3}$/.test(count4)) ? counts.reduce((sum2, count4) => sum2 + Number(count4), 0) : null;

@@ -234,6 +234,13 @@ describe("fixCyclesStarted", () => {
     expect(fixCyclesStarted(jobs(cancelled))).toBe(0);
     const reviewed = { "engineer-implement-claude": ended("success"), "engineer-review-codex": ended("success", { needs_fix: "true" }) };
     expect(fixCyclesStarted(jobs({ ...cancelled, ...reviewed }))).toBe(1);
+    const secondRound = {
+      ...reviewed,
+      "engineer-fix-claude": ended("success"),
+      "engineer-rereview-codex": ended("success", { needs_fix: "true" }),
+      "engineer-fix-2-claude": ended("cancelled"),
+    };
+    expect(fixCyclesStarted(jobs({ ...cancelled, ...secondRound }))).toBe(2);
   });
 
   it("does not guess when the job could not say, and knows that nothing ran", () => {

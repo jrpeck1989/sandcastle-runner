@@ -125,7 +125,7 @@ const settleDelivery = (jobs: SettleJobs): TicketSettlement => {
  * Fix cycles this delivery started, or null when no job could say. A
  * single-provider job counts its own. In a provider-separated delivery every
  * fix job runs one cycle. A cancel also marks fix jobs that were only waiting,
- * so a cancelled one counts, once, only after a review had asked for a fix.
+ * so a cancelled one counts only when a review had asked for that fix.
  */
 export const fixCyclesStarted = ({ engineers }: SettleJobs): number | null => {
   const ran = [...engineers].filter(([, job]) => job.result !== "skipped");
@@ -133,8 +133,8 @@ export const fixCyclesStarted = ({ engineers }: SettleJobs): number | null => {
   if (ran.some(([id]) => id.startsWith("engineer-implement-"))) {
     const fixes = ran.filter(([id]) => id.startsWith("engineer-fix-"));
     const finished = fixes.filter(([, job]) => job.result !== "cancelled").length;
-    const fixWanted = ran.some(([, job]) => job.result === "success" && job.outputs.needs_fix === "true");
-    return finished + (fixWanted && finished === 0 && fixes.length > 0 ? 1 : 0);
+    const wanted = ran.filter(([, job]) => job.result === "success" && job.outputs.needs_fix === "true").length;
+    return finished + Math.min(fixes.length - finished, Math.max(0, wanted - finished));
   }
   const counts = ran.map(([, job]) => job.outputs.fix_cycles_run);
   return counts.every((count) => typeof count === "string" && /^\d{1,3}$/.test(count))
