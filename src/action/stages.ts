@@ -14,7 +14,10 @@
  *   `blocked` with a comment; never runs candidate code or reads its artifacts.
  * - `preflight`: simulated or single-provider protected live preflight.
  * - `simulate`: full zero-secret simulation suite or single scenario.
- * - `stack`: opt-in `github-native` stack automation / queue drain entrypoint.
+ * - `stack`: opt-in `github-native` stack registration.
+ * - `drain`: opt-in; Publish's token class. Records budgets, restacks, and decides
+ *   whether another ticket can run. Never runs candidate code or a model.
+ * - `continue-drain`: Actions-write-only token; starts the next workflow run.
  */
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -42,6 +45,7 @@ import {
   parseDeliveryPlan,
   planProviderTopology,
   SIMULATED_REVIEWS,
+  validateContinueDrainContext,
   validateEngineerContext,
   validatePlanClaimContext,
   validatePublishContext,
@@ -69,7 +73,7 @@ import { parseNumericIssueId, type RunTicketResult } from "../core/delivery-engi
 import { evaluateBranchProtection } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
-import { factoryBranch } from "../core/issue-branch.ts";
+import { factoryBranch, type BaseRef } from "../core/issue-branch.ts";
 import {
   queuePolicyFromConfig,
   resolveLabelVocabulary,
@@ -80,13 +84,17 @@ import {
 } from "../core/issue-tracker.ts";
 import { syncNativeStacks, type GitHubStackRegistrar } from "../core/native-stacks.ts";
 import { describeSkippedPlanClaim } from "../core/plan-claim-summary.ts";
-import { parseRepositorySlug, previewQueue } from "../core/queue-preview.ts";
+import { parseRepositorySlug, previewQueue, type NextCandidate, type QueueAction } from "../core/queue-preview.ts";
 import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts";
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
 import { validateReviewApproval } from "../core/review-verdict.ts";
-import { decideSettlement, parseSettleJobs, renderSettleHandover } from "../core/settle-ticket.ts";
+import { decideSettlement, fixCyclesStarted, parseSettleJobs, renderSettleHandover } from "../core/settle-ticket.ts";
+import { DRAIN_COUNT_INPUT, drainsQueue, parseDrainCount, parseDrainDelivery } from "../core/stack-drain.ts";
+import { ticketLimitOf } from "../core/stack-queue.ts";
+import { continueDrain, runDrain } from "./drain.ts";
 import { finishEngineerJob } from "./engineer-result.ts";
 import { runLiveEngineer } from "./live-engineer.ts";
+import { exportStartingBranch, planStackWork, type StackPlan } from "./stack-plan.ts";
 
 type HostEnv = Readonly<Record<string, string | undefined>>;
 
@@ -210,6 +218,7 @@ const parseSimulatedReview = (raw: string | undefined, mode: RunMode): Simulated
 const planOutputs = (
   plan: DeliveryPlanRecord,
   config: ResolvedRunnerConfig,
+  drains: boolean,
   planPath?: string,
 ): Record<string, string> => ({
   should_run: plan.shouldRun ? "true" : "false",
@@ -224,6 +233,7 @@ const planOutputs = (
   fix_provider: plan.providerTopology.roleProviders.fix,
   pr_writer_provider: plan.providerTopology.roleProviders.prWriter ?? "",
   stack_mode: plan.stackMode,
+  auto_drain: drains ? "true" : "false",
   // Settle Ticket reads this instead of the plan artifact, so it still works if that upload failed.
   tracker_config: JSON.stringify(config.tracker),
   ...(planPath === undefined ? {} : { plan_path: planPath }),
@@ -293,6 +303,11 @@ export const createBaseBundle = async (options: {
     : { ok: false, reason: `Failed to create base git bundle for Engineer: ${bundled.stderr.trim()}` };
 };
 
+/** The chosen ticket, from the queue preview or from the stack rules. */
+type PlannedTicket = Pick<NextCandidate, "id" | "displayId"> & {
+  readonly action: { readonly kind: "start"; readonly base: BaseRef } | Extract<QueueAction, { readonly kind: "repair" }>;
+};
+
 const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {
   const mode = parseMode(actionInput(env, "mode"));
   const simulatedReview = parseSimulatedReview(actionInput(env, "simulated-review"), mode);
@@ -322,6 +337,29 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   });
   if (problems.length > 0) {
     return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}\n` };
+  }
+
+  const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));
+  if (!drainCount.ok) return { exitCode: 1, stdout: errorCommand(drainCount.reason), stderr: "" };
+  const wantsDrain = drainsQueue(config, actionInput(env, "stack-drain") === "true");
+  const drains = wantsDrain && config.tracker.type === "github-issues";
+  const drainWarning =
+    wantsDrain && !drains
+      ? annotationCommand("warning", `stack.autoDrain works in GitHub Actions only with tracker.type "github-issues", so this run delivers one ticket.`)
+      : "";
+  if (drainCount.count !== null) {
+    // Refused before anything is claimed, so a miswired follow-up run can never start another one.
+    const problem =
+      mode !== "live"
+        ? "it is not running in live mode. Pass the mode input of the calling workflow on to the delivery workflow."
+        : !drains
+          ? "stack.autoDrain or the stack-drain input is off now."
+          : drainCount.count >= ticketLimitOf(config)
+            ? `the drain already ran ${String(drainCount.count)} ticket(s), and the limit is ${String(ticketLimitOf(config))}.`
+            : null;
+    if (problem !== null) {
+      return { exitCode: 1, stdout: errorCommand(`Refused Plan & Claim: this run continues a stack drain, but ${problem}`), stderr: "" };
+    }
   }
 
   const topology = planProviderTopology(config);
@@ -362,8 +400,8 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       writeJsonFile(planPath, plan);
       writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
     }
-    writeOutputs(env, planOutputs(plan, config, planPath));
-    return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+    writeOutputs(env, planOutputs(plan, config, drains, planPath));
+    return { exitCode: 0, stdout: `${drainWarning}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
 
   // Live Plan & Claim: verify protected default branch, queue eligibility, and claim ticket with read + issues:write token only.
@@ -414,8 +452,26 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     explicitTicketId: ticketInput ?? null,
     policy,
   });
-  const preview = previewQueue(snapshot);
-  if (preview.next === null) {
+  const stackPlan: StackPlan | null = drains
+    ? await planStackWork({
+        cwd,
+        token,
+        repo: repositoryId,
+        config,
+        policy,
+        policyDigest,
+        runId,
+        snapshot,
+        followUp: drainCount.count !== null,
+        ...(fetchFn !== undefined ? { fetchFn } : {}),
+      })
+    : null;
+  const queuePreview = previewQueue(snapshot);
+  // A drain picks by the stack rules, which can choose or leave out a ticket that this preview would not.
+  const preview =
+    stackPlan?.kind === "none" ? { ...queuePreview, next: null, nextReason: stackPlan.reason } : queuePreview;
+  const stackWork = stackPlan?.kind === "work" ? stackPlan : null;
+  if (preview.next === null && stackWork === null) {
     const summary = describeSkippedPlanClaim({
       preview,
       secrets: secretValuesFrom(env),
@@ -439,14 +495,17 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       writeJsonFile(planPath, plan);
       writeConfigSnapshot(resolve(planPath, ".."), loadedConfig.sourcePath);
     }
-    writeOutputs(env, planOutputs(plan, config, planPath));
+    writeOutputs(env, planOutputs(plan, config, drains, planPath));
     writeRunSummary(summary.markdown, { env });
     const notice = summary.warning === undefined ? "" : annotationCommand("warning", summary.warning);
-    return { exitCode: 0, stdout: `${notice}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+    return { exitCode: 0, stdout: `${drainWarning}${notice}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
 
-  const selected = preview.next;
-  const selectedTicket = snapshot.tickets.find((t) => t.id === selected.id);
+  const selected: PlannedTicket =
+    stackWork !== null
+      ? { ...stackWork.work.ticket, action: { kind: "start", base: stackWork.work.base } }
+      : (preview.next as NextCandidate);
+  const selectedTicket = stackWork?.work.ticket ?? snapshot.tickets.find((t) => t.id === selected.id);
   let loadedParent: ParentSpec | null = null;
   if (selectedTicket !== undefined && selectedTicket.parentId !== null) {
     const parent = await tracker.readParentSpec(selectedTicket.parentId);
@@ -499,6 +558,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     providerTopology: topology,
     stackMode: config.stack.mode,
     autoDrain: config.stack.autoDrain,
+    ...(stackWork === null ? {} : { stackWork: stackWork.planned }),
   };
 
   let planPath: string | undefined;
@@ -532,12 +592,18 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     if (!bundled.ok) {
       return { exitCode: 1, stdout: errorCommand(bundled.reason), stderr: "" };
     }
+    // Work on an existing branch starts from its commits, at the stage the stack rules chose.
+    if (stackWork?.planned.headSha != null) {
+      const started = await exportStartingBranch({ cwd, branch, headSha: stackWork.planned.headSha, outDir });
+      if (!started.ok) return { exitCode: 1, stdout: errorCommand(started.reason), stderr: "" };
+      if (stackWork.seed !== null) writeJsonFile(join(outDir, "checkpoint.json"), stackWork.seed);
+    }
   }
 
   // Claim last: if anything above fails, the ticket stays unclaimed and the queue stays free.
   await tracker.setStage(selected.id, "implementing");
-  writeOutputs(env, planOutputs(plan, config, planPath));
-  return { exitCode: 0, stdout: `${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+  writeOutputs(env, planOutputs(plan, config, drains, planPath));
+  return { exitCode: 0, stdout: `${drainWarning}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
 };
 
 const priorCheckpointStage = (cwd: string, artifactDir: string | undefined): CheckpointRecord["stage"] | undefined => {
@@ -980,6 +1046,14 @@ const runSettleStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<Cli
   if (!parsedJobs.ok) return refuse(`${parsedJobs.reason}.`);
   const settlement = decideSettlement(parsedJobs.jobs);
   stage = settlement.stage;
+  const fixCycles = fixCyclesStarted(parsedJobs.jobs);
+  // The Drain job reads these. It decides only from this job's result and outputs.
+  writeOutputs(env, {
+    stage,
+    reason: settlement.stage === "blocked" ? settlement.reason : "",
+    stopped_at: settlement.stage === "blocked" ? settlement.stoppedAt : "",
+    fix_cycles_run: fixCycles === null ? "" : String(fixCycles),
+  });
 
   let trackerConfig: unknown;
   try {
@@ -1222,6 +1296,106 @@ const runStackStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliR
   return { exitCode: 0, stdout: `${JSON.stringify({ status: "synced", stacks: synced }, null, 2)}\n`, stderr: "" };
 };
 
+const readPlan = (path: string): DeliveryPlanRecord => {
+  if (!existsSync(path)) throw new Error(`Delivery plan not found at "${path}".`);
+  const parsed = parseDeliveryPlan(JSON.parse(readFileSync(path, "utf8")) as unknown);
+  if (!parsed.ok) throw new Error(`Invalid delivery plan: ${parsed.reason}`);
+  return parsed.plan;
+};
+
+const runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContext): Promise<CliResult> => {
+  const mode = parseMode(actionInput(env, "mode"));
+  const fail = (reason: string): CliResult => ({ exitCode: 1, stdout: errorCommand(reason), stderr: "" });
+  const planPath = actionInput(env, "plan-path");
+  if (planPath === undefined) return fail("Drain needs the plan-path of the delivery plan from Plan & Claim.");
+  const plan = readPlan(resolve(cwd, planPath));
+  const loadedConfig = loadStageConfig(cwd, undefined, dirname(resolve(cwd, planPath)));
+  if (!loadedConfig.ok) return loadedConfig.result;
+  const { config } = loadedConfig;
+  const problems = validatePublishContext({ env, registry: config.registry });
+  if (problems.length > 0) return fail(problems.join(" "));
+  const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));
+  if (!drainCount.ok) return fail(drainCount.reason);
+  if (!drainsQueue(config, true)) return fail("Drain runs only with stack.mode github-native and stack.autoDrain on.");
+
+  if (mode === "simulated") {
+    writeOutputs(env, { continue: "false", drain_count: "0", outcome: "simulated" });
+    return { exitCode: 0, stdout: "Simulated: a live run would now restack, register stacks, and start a run for the next ticket.\n", stderr: "" };
+  }
+
+  const token = (env.GITHUB_PUBLISH_TOKEN ?? "").trim();
+  const repo = actionInput(env, "repo") ?? env.GITHUB_REPOSITORY;
+  if (token === "" || repo === undefined) return fail("Live Drain requires GITHUB_PUBLISH_TOKEN and a repository slug.");
+  if (repo.toLowerCase() !== plan.repositoryId.toLowerCase()) return fail(`The delivery plan is for ${plan.repositoryId}, not ${repo}.`);
+  const reviewApp = actionInput(env, "review-app");
+  const checkName = actionInput(env, "check-name");
+  const policy = queuePolicyFromConfig(config, {
+    approval: {
+      appSlug: reviewApp ?? null,
+      ...(checkName !== undefined ? { checkName } : {}),
+      missingAppHint: "set the review-app input in your delivery workflow",
+    },
+  });
+  const runUrl = actionsRunUrl(env, repo);
+  return runDrain({
+    env,
+    config,
+    policy,
+    plan,
+    policyDigest: computePolicyDigest({
+      config,
+      checkCommand: config.checks.command ?? "true",
+      skillsCommit: loadBundledSkills().commit,
+    }),
+    token,
+    repo: plan.repositoryId,
+    remoteUrl: gitRemoteUrl ?? `${(env.GITHUB_SERVER_URL ?? "https://github.com").replace(/\/+$/, "")}/${repo}.git`,
+    tracker: createTrackerFromConfig({
+      config,
+      cwd,
+      env: { ...env, GITHUB_TOKEN: token },
+      policy,
+      repo,
+      defaultBranch: () => Promise.resolve(missing("not used for github-issues")),
+      ...(fetchFn !== undefined ? { fetchFn } : {}),
+    }),
+    priorCount: drainCount.count,
+    explicitTicket: actionInput(env, "ticket") !== undefined,
+    delivery: parseDrainDelivery({
+      settleResult: actionInput(env, "settle-result"),
+      stage: actionInput(env, "settle-stage"),
+      reason: actionInput(env, "settle-reason"),
+      stoppedAt: actionInput(env, "settle-stopped-at"),
+      fixCyclesRun: actionInput(env, "fix-cycles-run"),
+    }),
+    secrets: secretValuesFrom(env),
+    ...(runUrl === undefined ? {} : { runUrl }),
+    ...(fetchFn !== undefined ? { fetchFn } : {}),
+    writeOutputs: (outputs) => {
+      writeOutputs(env, outputs);
+    },
+  });
+};
+
+const runContinueDrainStage = async ({ env, fetchFn }: ActionContext): Promise<CliResult> => {
+  const fail = (reason: string): CliResult => ({ exitCode: 1, stdout: errorCommand(reason), stderr: "" });
+  if (parseMode(actionInput(env, "mode")) !== "live") return fail("Continue Drain only runs in live mode.");
+  const problems = validateContinueDrainContext({ env });
+  if (problems.length > 0) return fail(problems.join(" "));
+  const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));
+  if (!drainCount.ok || drainCount.count === null) return fail("Continue Drain needs the number of tickets the drain has run.");
+  const repo = parseRepositorySlug(env.GITHUB_REPOSITORY);
+  return continueDrain({
+    token: (env.GITHUB_DISPATCH_TOKEN ?? "").trim(),
+    repo,
+    defaultBranch: actionInput(env, "default-branch") ?? "main",
+    workflowRef: env.GITHUB_WORKFLOW_REF,
+    count: drainCount.count,
+    originalInputs: JSON.parse(actionInput(env, "event-inputs") ?? "null"),
+    ...(fetchFn !== undefined ? { fetchFn } : {}),
+  });
+};
+
 type StageHandler = (context: ActionContext) => Promise<CliResult>;
 
 const STAGES: Readonly<Record<string, StageHandler>> = {
@@ -1233,6 +1407,8 @@ const STAGES: Readonly<Record<string, StageHandler>> = {
   preflight: runPreflightStage,
   simulate: runSimulateStage,
   stack: runStackStage,
+  drain: runDrainStage,
+  "continue-drain": runContinueDrainStage,
 };
 
 export const runActionStage = async (context: ActionContext): Promise<CliResult> => {

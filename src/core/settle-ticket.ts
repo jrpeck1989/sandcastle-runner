@@ -99,6 +99,23 @@ export const decideSettlement = (jobs: SettleJobs): TicketSettlement => {
   return stoppedBy("Publish", "publish", publish.result);
 };
 
+/**
+ * Fix cycles this delivery started, or null when no job could say. A
+ * single-provider job counts its own. In a provider-separated delivery every
+ * fix job runs one cycle.
+ */
+export const fixCyclesStarted = ({ engineers }: SettleJobs): number | null => {
+  const ran = [...engineers].filter(([, job]) => job.result !== "skipped");
+  if (ran.length === 0) return 0;
+  if (ran.some(([id]) => id.startsWith("engineer-implement-"))) {
+    return ran.filter(([id]) => id.startsWith("engineer-fix-")).length;
+  }
+  const counts = ran.map(([, job]) => job.outputs.fix_cycles_run);
+  return counts.every((count) => typeof count === "string" && /^\d{1,3}$/.test(count))
+    ? counts.reduce<number>((sum, count) => sum + Number(count), 0)
+    : null;
+};
+
 export interface SettleHandoverOptions {
   readonly displayId: string;
   readonly labels: LabelVocabulary;

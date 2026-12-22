@@ -63,6 +63,7 @@ export * from "./repair-state.ts";
 export * from "./change-requests.ts";
 export * from "./stack-queue.ts";
 export * from "./stack-automation.ts";
+export * from "./stack-drain.ts";
 export * from "./implement-scenarios.ts";
 export * from "./init-scaffold.ts";
 export * from "./workflow-audit.ts";

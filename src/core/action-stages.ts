@@ -20,6 +20,7 @@ import {
 import type { TicketState } from "./dependency-graph.ts";
 import type { ParentSpec, TicketComment } from "./issue-tracker.ts";
 import { isRecord } from "./primitives.ts";
+import { parsePlannedStackWork, type PlannedStackWork } from "./stack-drain.ts";
 
 export const ACTION_STAGES = [
   "plan-claim",
@@ -30,6 +31,8 @@ export const ACTION_STAGES = [
   "preflight",
   "simulate",
   "stack",
+  "drain",
+  "continue-drain",
 ] as const;
 export type ActionStageName = (typeof ACTION_STAGES)[number];
 
@@ -79,6 +82,8 @@ export interface DeliveryPlanRecord {
   readonly autoDrain: boolean;
   /** Simulated plans only. Absent means the scripted reviewer approves. */
   readonly simulatedReview?: SimulatedReview;
+  /** What this run works on when it drains a stack queue. Absent on every other plan. */
+  readonly stackWork?: PlannedStackWork;
 }
 
 export interface TicketContextTicket {
@@ -453,6 +458,26 @@ export const validateSettleContext = (input: SettleGuardInput): string[] => {
   return problems;
 };
 
+/**
+ * Verifies the Continue Drain job's isolation: it starts one workflow run and
+ * nothing else, so it holds no provider, tracker, App-key, publish, or report
+ * credential.
+ */
+export const validateContinueDrainContext = (input: SettleGuardInput): string[] => {
+  const forbidden = [
+    ...allProviderCredentialNames(input.registry ?? getDefaultRegistry()),
+    ...PUBLISH_APP_KEYS,
+    ...REVIEW_APP_KEYS,
+    "GITHUB_TOKEN",
+    "GITHUB_PUBLISH_TOKEN",
+    "GITHUB_REPORT_TOKEN",
+    "LINEAR_API_KEY",
+  ];
+  return forbidden
+    .filter((name) => name in input.env)
+    .map((name) => `${name} is set. Continue Drain must hold only an actions-write token.`);
+};
+
 export type DeliveryPlanParseResult =
   | { readonly ok: true; readonly plan: DeliveryPlanRecord }
   | { readonly ok: false; readonly reason: string };
@@ -488,6 +513,9 @@ export const parseDeliveryPlan = (raw: unknown): DeliveryPlanParseResult => {
   if (raw.simulatedReview !== undefined && (simulatedReview === undefined || raw.mode !== "simulated")) {
     return { ok: false, reason: "delivery plan simulatedReview must be approve or reject, on a simulated plan only" };
   }
+
+  const stackWork = raw.stackWork === undefined ? undefined : parsePlannedStackWork(raw.stackWork);
+  if (stackWork === null) return { ok: false, reason: "delivery plan stackWork is invalid" };
 
   if (!isRecord(raw.providerTopology)) {
     return { ok: false, reason: "delivery plan providerTopology must be an object" };
@@ -551,6 +579,7 @@ export const parseDeliveryPlan = (raw: unknown): DeliveryPlanParseResult => {
     stackMode: raw.stackMode as StackMode,
     autoDrain: raw.autoDrain,
     ...(simulatedReview === undefined ? {} : { simulatedReview }),
+    ...(stackWork === undefined ? {} : { stackWork }),
   };
   return { ok: true, plan };
 };

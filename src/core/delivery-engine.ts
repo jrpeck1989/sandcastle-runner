@@ -1427,6 +1427,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         round: resumeDecision.checkpoint.round,
         checkStatus: "passed",
         newCommits: resumeDecision.checkpoint.newCommits ?? 0,
+        ...(resumeDecision.checkpoint.reviewState === undefined ? {} : { reviewState: resumeDecision.checkpoint.reviewState }),
       });
       await safeNotify(notifier, {
         type: "ready-for-review",
@@ -1631,6 +1632,10 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         headSha: currentHead,
         checkStatus: "passed",
         newCommits: totalNewCommits,
+        // A later provider-separated review job still has to answer the findings this run started with.
+        ...(resumedFromCheckpoint && resumeDecision.status === "resume" && resumeDecision.checkpoint.reviewState !== undefined
+          ? { reviewState: resumeDecision.checkpoint.reviewState }
+          : {}),
       });
 
       await safeNotify(notifier, {
