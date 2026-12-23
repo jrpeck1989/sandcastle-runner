@@ -6,6 +6,7 @@ import { createFakeGitHub, TEST_MAIN_SHA, TEST_REPO, type FixtureIssue, type Fix
 runIssueTrackerContractTests("github-issues", {
   supportsDirectionMismatch: true,
   supportsPullStacks: true,
+  supportsPullRequestLinks: false,
   setup: (seed) => {
     const policy = {
       ...DEFAULT_QUEUE_POLICY,

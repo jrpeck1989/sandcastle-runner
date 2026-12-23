@@ -1123,6 +1123,19 @@ const runSettleStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<Cli
   }
 
   let stdout = labelError === undefined ? `Labelled ticket ${displayId} "${label}".\n` : unsettled(labelError);
+  if (labelError === undefined && settlement.stage === "awaiting-human" && settlement.prUrl !== undefined) {
+    try {
+      const linked = await tracker.linkPullRequest(ticketId, { url: settlement.prUrl });
+      if (linked.linked) {
+        stdout += `Attached pull request ${settlement.prUrl} to ticket ${displayId}.\n`;
+      }
+    } catch (error) {
+      stdout += annotationCommand(
+        "warning",
+        `Ticket ${displayId} moved to "${label}", but attaching pull request ${settlement.prUrl} failed: ${errorMessage(error)}`,
+      );
+    }
+  }
   const comment = handover(labelError);
   if (comment !== undefined) {
     try {

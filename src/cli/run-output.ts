@@ -116,6 +116,7 @@ export const formatRunTicketJson = (result: RunTicketResult) => {
     },
     checkReport: result.checkReport,
     stageUpdated: result.stageUpdated,
+    ...(result.pullLinkWarning === undefined ? {} : { pullLinkWarning: result.pullLinkWarning }),
     next: result.next,
   };
 };

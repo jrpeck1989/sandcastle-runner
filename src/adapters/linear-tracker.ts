@@ -18,6 +18,8 @@ import {
   type HandoverPostResult,
   type IssueTracker,
   type ParentSpec,
+  type PullRequestLinkInput,
+  type PullRequestLinkResult,
   type QueuePolicy,
   type QueueSnapshot,
   type ReadOnlyIssueTracker,
@@ -29,6 +31,7 @@ import {
 } from "../core/issue-tracker.ts";
 import {
   DEFAULT_LINEAR_LABEL_COLOR,
+  formatLinearAttachmentTitle,
   inferTeamKeyFromTicketId,
   MAX_PARENT_DESCRIPTION_CHARS,
   normalizeLinearTeamKey,
@@ -44,6 +47,7 @@ import {
 } from "../core/pull-evidence.ts";
 import {
   addLinearComment,
+  createLinearAttachment,
   ensureLinearLabel,
   fetchLinearComments,
   fetchLinearIssue,
@@ -454,6 +458,24 @@ export const createLinearIssueTracker = (options: LinearTrackerOptions): IssueTr
         ticketId: issue.id,
         ...(result.commentId !== undefined ? { commentId: result.commentId } : {}),
         ...(result.url !== undefined ? { url: result.url } : {}),
+      };
+    },
+
+    async linkPullRequest(ticketId: TicketId, pull: PullRequestLinkInput): Promise<PullRequestLinkResult> {
+      const issue = await fetchLinearIssue(request, ticketId.trim());
+      if (issue === null) {
+        throw new Error(`Linear issue not found: ${ticketId}`);
+      }
+      const trimmedUrl = pull.url.trim();
+      const result = await createLinearAttachment(request, { id: issue.id, uuid: issue.uuid }, {
+        url: trimmedUrl,
+        title: formatLinearAttachmentTitle(pull),
+      });
+      return {
+        ticketId: issue.id,
+        linked: true,
+        ...(result.attachmentId !== undefined ? { attachmentId: result.attachmentId } : {}),
+        ...(result.url !== undefined ? { url: result.url } : { url: trimmedUrl }),
       };
     },
   };

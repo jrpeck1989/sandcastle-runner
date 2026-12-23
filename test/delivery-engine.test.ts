@@ -390,6 +390,7 @@ describe("delivery-engine runTicket", () => {
       const liveWriter: LiveRepositoryWriter<IssueTrackerWriter> = brandLiveWriter({
         setStage: (id, stage) => tracker.setStage(id, stage),
         postHandover: (id, body) => tracker.postHandover(id, body),
+        linkPullRequest: (id, pull) => tracker.linkPullRequest(id, pull),
       });
       const stub = makeStubWorkspace();
 
@@ -458,6 +459,7 @@ describe("delivery-engine runTicket", () => {
       const liveWriter = brandLiveWriter<IssueTrackerWriter>({
         setStage: (id, stage) => tracker.setStage(id, stage),
         postHandover: (id, body) => tracker.postHandover(id, body),
+        linkPullRequest: (id, pull) => tracker.linkPullRequest(id, pull),
       });
       const stub = makeStubWorkspace();
 

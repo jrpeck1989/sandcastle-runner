@@ -14,6 +14,8 @@ import {
   type IssueTracker,
   type IssueTrackerWriter,
   type ParentSpec,
+  type PullRequestLinkInput,
+  type PullRequestLinkResult,
   type QueuePolicy,
   type QueueSnapshot,
   type ReadQueueSnapshotOptions,
@@ -44,7 +46,9 @@ export interface SimulatedTracker extends IssueTracker {
   readonly labels: (id: TicketId) => readonly string[];
   /** Comment bodies posted by the runner on a ticket, oldest first. */
   readonly posted: (id: TicketId) => readonly string[];
-  /** Ordered log of every tracker mutation (stage updates and comments). */
+  /** Pull requests idempotently linked onto a ticket. */
+  readonly linkedPulls: (id: TicketId) => readonly { readonly id: string; readonly url: string; readonly title?: string }[];
+  /** Ordered log of every tracker mutation (stage updates, links, and comments). */
   readonly writeLog: readonly string[];
   readonly update: (id: TicketId, change: (ticket: TrackedTicket) => TrackedTicket) => void;
   readonly setPulls: (pulls: readonly PullRequestRecord[], stacks?: readonly NativeStack[]) => void;
@@ -56,10 +60,12 @@ export const createSimulatedTracker = (options: SimulatedTrackerOptions): Simula
   const comments = new Map<TicketId, TicketComment[]>(
     Object.entries(options.comments ?? {}).map(([id, list]) => [id, [...list]]),
   );
+  const links = new Map<TicketId, { id: string; url: string; title?: string }[]>();
   let pulls = [...(options.pulls ?? [])];
   let stacks = [...(options.stacks ?? [])];
   const writeLog: string[] = [];
   let clockTick = 0;
+  let linkSeq = 0;
 
   const mustFind = (id: TicketId): TrackedTicket => {
     const found = tickets.get(id);
@@ -105,7 +111,25 @@ export const createSimulatedTracker = (options: SimulatedTrackerOptions): Simula
     return Promise.resolve({ ticketId, commentId });
   };
 
-  const rawWriter: IssueTrackerWriter = { setStage, postHandover };
+  const linkPullRequest = (ticketId: TicketId, pull: PullRequestLinkInput): Promise<PullRequestLinkResult> => {
+    const current = mustFind(ticketId);
+    const url = pull.url.trim();
+    const list = links.get(ticketId) ?? [];
+    const existing = list.find((item) => item.url === url);
+    if (existing !== undefined) {
+      if (pull.title !== undefined) existing.title = pull.title;
+      writeLog.push(`link ${current.displayId} ${url}`);
+      return Promise.resolve({ ticketId, linked: true, attachmentId: existing.id, url });
+    }
+    linkSeq += 1;
+    const attachmentId = `sim-attachment-${String(linkSeq)}`;
+    list.push({ id: attachmentId, url, ...(pull.title === undefined ? {} : { title: pull.title }) });
+    links.set(ticketId, list);
+    writeLog.push(`link ${current.displayId} ${url}`);
+    return Promise.resolve({ ticketId, linked: true, attachmentId, url });
+  };
+
+  const rawWriter: IssueTrackerWriter = { setStage, postHandover, linkPullRequest };
   const writer = brandSimulatedWriter(rawWriter);
 
   const readQueueSnapshot = async (readOptions: ReadQueueSnapshotOptions = {}): Promise<QueueSnapshot> => {
@@ -153,9 +177,11 @@ export const createSimulatedTracker = (options: SimulatedTrackerOptions): Simula
     readParentSpec,
     setStage,
     postHandover,
+    linkPullRequest,
     ticket: (id) => tickets.get(id),
     labels: (id) => tickets.get(id)?.labels ?? [],
     posted: (id) => (comments.get(id) ?? []).filter((c) => c.author === SIMULATED_BOT_AUTHOR).map((c) => c.body),
+    linkedPulls: (id) => [...(links.get(id) ?? [])],
     writeLog,
     update: (id, change) => {
       tickets.set(id, change(mustFind(id)));

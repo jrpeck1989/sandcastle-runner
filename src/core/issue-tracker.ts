@@ -327,6 +327,18 @@ export interface HandoverPostResult {
   readonly url?: string;
 }
 
+export interface PullRequestLinkInput {
+  readonly url: string;
+  readonly title?: string;
+}
+
+export interface PullRequestLinkResult {
+  readonly ticketId: TicketId;
+  readonly linked: boolean;
+  readonly attachmentId?: string;
+  readonly url?: string;
+}
+
 /**
  * Strictly read-only `IssueTracker` surface used by `preview` and pre-claim inspection.
  * Structurally incapable of mutating remote tracker state.
@@ -338,10 +350,16 @@ export interface ReadOnlyIssueTracker {
   readParentSpec(parentId: TicketId): Promise<ParentSpec | null>;
 }
 
-/** Mutation surface of an `IssueTracker` (claim/stage transitions and handover comments). */
+/** Mutation surface of an `IssueTracker` (claim/stage transitions, PR links, and handoff comments). */
 export interface IssueTrackerWriter {
   setStage(ticketId: TicketId, stage: TicketStage | null): Promise<StageTransitionResult>;
   postHandover(ticketId: TicketId, body: string): Promise<HandoverPostResult>;
+  /**
+   * Idempotently links an open pull request URL onto the ticket when the tracker
+   * needs explicit linking (for example Linear attachments). Trackers that do
+   * not require explicit linking implement this as a zero-mutation no-op.
+   */
+  linkPullRequest(ticketId: TicketId, pull: PullRequestLinkInput): Promise<PullRequestLinkResult>;
 }
 
 /** Full pluggable issue tracker port combining read and write operations. */

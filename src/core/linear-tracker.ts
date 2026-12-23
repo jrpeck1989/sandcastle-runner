@@ -9,6 +9,7 @@ import type { TicketId, TicketState } from "./dependency-graph.ts";
 import {
   planStageLabelTransition,
   type LabelVocabulary,
+  type PullRequestLinkInput,
   type StageLabelTransitionPlan,
   type TicketStage,
 } from "./issue-tracker.ts";
@@ -19,6 +20,9 @@ import {
  * descriptions are never truncated.
  */
 export const MAX_PARENT_DESCRIPTION_CHARS = 20_000;
+
+/** Linear's AttachmentCreateInput title maximum length. */
+export const MAX_LINEAR_ATTACHMENT_TITLE_CHARS = 2_048;
 
 export const DEFAULT_LINEAR_LABEL_COLOR = "#5e6ad2";
 
@@ -47,6 +51,18 @@ export const truncateParentDescription = (
 ): string => {
   if (description.length <= maxChars) return description;
   return `${description.slice(0, maxChars)}\n\n[Parent description truncated at ${maxChars} characters.]`;
+};
+
+/** Formats a non-empty Linear attachment title for a pull request URL. */
+export const formatLinearAttachmentTitle = (pull: PullRequestLinkInput): string => {
+  const explicit = pull.title?.trim() ?? "";
+  if (explicit !== "") {
+    return explicit.length <= MAX_LINEAR_ATTACHMENT_TITLE_CHARS
+      ? explicit
+      : explicit.slice(0, MAX_LINEAR_ATTACHMENT_TITLE_CHARS);
+  }
+  const prNumber = /\/pull\/(\d+)(?:[/?#]|$)/.exec(pull.url.trim())?.[1];
+  return prNumber !== undefined ? `Pull Request #${prNumber}` : "Pull Request";
 };
 
 /**

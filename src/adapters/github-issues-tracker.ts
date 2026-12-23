@@ -17,6 +17,7 @@ import {
   type HandoverPostResult,
   type IssueTracker,
   type ParentSpec,
+  type PullRequestLinkResult,
   type QueuePolicy,
   type QueueSnapshot,
   type ReadOnlyIssueTracker,
@@ -631,6 +632,10 @@ export const createGitHubIssueTracker = (options: GitHubTrackerOptions): IssueTr
         ...(id !== null ? { commentId: String(id) } : {}),
         ...(url !== null ? { url } : {}),
       };
+    },
+
+    linkPullRequest(ticketId: TicketId): Promise<PullRequestLinkResult> {
+      return Promise.resolve({ ticketId: String(parseGitHubIssueNumber(ticketId)), linked: false });
     },
   };
 };

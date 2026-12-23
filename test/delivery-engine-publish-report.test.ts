@@ -2,12 +2,13 @@ import { describe, expect, it } from "vitest";
 import { createSimulatedFactory } from "../src/adapters/simulated-factory.ts";
 import { loadBundledSkills } from "../src/adapters/skills-loader.ts";
 import { createInMemoryCheckpointStore } from "../src/core/checkpoint.ts";
+import { brandSimulatedWriter } from "../src/core/claim-gate.ts";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
 import { runTicket } from "../src/core/delivery-engine.ts";
 import { createRecordingNotifier, fixedClock } from "../src/core/engine-ports.ts";
 import type { AgentRunRequest, GitWorkspace, ReviewRunOutcome, WorkSession } from "../src/core/git-workspace-port.ts";
 import { COMPLETE_SIGNAL } from "../src/core/implement-outcome.ts";
-import { DEFAULT_APPROVAL_CHECK_NAME, type TrackedTicket } from "../src/core/issue-tracker.ts";
+import { DEFAULT_APPROVAL_CHECK_NAME, type IssueTrackerWriter, type TrackedTicket } from "../src/core/issue-tracker.ts";
 import {
   CHANGED_FILES_DETAILS_SUMMARY,
   findClosingKeywords,
@@ -779,5 +780,88 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
     expect(run2.prCopy.mode).toBe("llm");
     expect(run2.prCopy.body).toBe(savedBody);
     expect(stub.counts().prWriterCalls).toBe(1);
+  });
+
+  it("links the published PR URL on awaiting-human with zero comments and warns without blocking on transient link failure", async () => {
+    // 1. Happy path (withoutIndependentCheck, as in local runs): links PR URL and posts zero comments.
+    {
+      const tracker = createSimulatedTracker({
+        scope: REPO,
+        tickets: [makeSpec(), makeTicket("7")],
+        defaultBranch: () => Promise.resolve({ name: "main", sha: BASE_SHA }),
+      });
+      const host = createSimulatedGitHost({
+        repo: REPO,
+        branches: { main: BASE_SHA, "factory/issue-7": HEAD_SHA },
+      });
+      const stub = makeStubWorkspace();
+
+      const res = await runTicket({
+        repositoryId: REPO,
+        ticketId: "7",
+        mode: "simulated",
+        writer: tracker.writer,
+        tracker,
+        workspace: stub.workspace,
+        publisher: host.publisher,
+        withoutIndependentCheck: true,
+        config: deterministicConfig,
+        preflight: { kind: "run", hostEnv: SIM_HOST_ENV, probe: simulatedProbeOk },
+        prompt: { skills, checkCommand: "npm run check" },
+      });
+
+      expect(res.outcome).toBe("published");
+      if (res.outcome !== "published") return;
+      expect(res.stageUpdated).toBe(true);
+      expect(res.pullLinkWarning).toBeUndefined();
+      expect(tracker.labels("7")).toContain("factory:awaiting-human");
+      expect(tracker.linkedPulls("7")).toHaveLength(1);
+      expect(tracker.linkedPulls("7")[0]?.url).toBe(res.pull.url);
+      expect(tracker.posted("7")).toEqual([]);
+    }
+
+    // 2. Transient linkPullRequest failure: preserves awaiting-human, emits redacted warning, posts zero comments.
+    {
+      const tracker = createSimulatedTracker({
+        scope: REPO,
+        tickets: [makeSpec(), makeTicket("7")],
+        defaultBranch: () => Promise.resolve({ name: "main", sha: BASE_SHA }),
+      });
+      const failingWriter = brandSimulatedWriter<IssueTrackerWriter>({
+        setStage: (id, stage) => tracker.setStage(id, stage),
+        postHandover: (id, body) => tracker.postHandover(id, body),
+        linkPullRequest: () =>
+          Promise.reject(new Error(`Linear HTTP 503 for token ${SIM_HOST_ENV.SANDCASTLE_CLAUDE_API_KEY}`)),
+      });
+      const host = createSimulatedGitHost({
+        repo: REPO,
+        branches: { main: BASE_SHA, "factory/issue-7": HEAD_SHA },
+      });
+      const stub = makeStubWorkspace();
+
+      const res = await runTicket({
+        repositoryId: REPO,
+        ticketId: "7",
+        mode: "simulated",
+        writer: failingWriter,
+        tracker,
+        workspace: stub.workspace,
+        publisher: host.publisher,
+        withoutIndependentCheck: true,
+        config: deterministicConfig,
+        preflight: { kind: "run", hostEnv: SIM_HOST_ENV, probe: simulatedProbeOk },
+        prompt: { skills, checkCommand: "npm run check" },
+      });
+
+      expect(res.outcome).toBe("published");
+      if (res.outcome !== "published") return;
+      expect(res.stageUpdated).toBe(true);
+      expect(res.next).toBe("human-review");
+      expect(res.pullLinkWarning).toContain("HTTP 503");
+      expect(res.pullLinkWarning).not.toContain(SIM_HOST_ENV.SANDCASTLE_CLAUDE_API_KEY);
+      expect(tracker.labels("7")).toContain("factory:awaiting-human");
+      expect(tracker.labels("7")).not.toContain("factory:blocked");
+      expect(tracker.posted("7")).toEqual([]);
+    }
   });
 });

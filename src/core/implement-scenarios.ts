@@ -493,6 +493,7 @@ export const describeResult = (
       `- Base: \`${result.base.branch}\` at \`${shortSha(result.base.sha)}\`.`,
       `- PR copy: \`${result.prCopy.mode}\` (auto-merge: disabled).`,
       `- Review check: ${checkSummary}.`,
+      ...(result.pullLinkWarning === undefined ? [] : [`- Warning: ${fenceSafe(result.pullLinkWarning, secrets)}`]),
       `- Next: ${result.next}.`,
     ];
   }

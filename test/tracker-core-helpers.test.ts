@@ -8,7 +8,9 @@ import {
   type TrackedTicket,
 } from "../src/core/issue-tracker.ts";
 import {
+  formatLinearAttachmentTitle,
   inferTeamKeyFromTicketId,
+  MAX_LINEAR_ATTACHMENT_TITLE_CHARS,
   MAX_PARENT_DESCRIPTION_CHARS,
   normalizeLinearTeamKey,
   planLinearStageLabelTransition,
@@ -96,6 +98,33 @@ describe("pure Linear tracker domain helpers", () => {
     expect(inferTeamKeyFromTicketId("ENG-42")).toBe("ENG");
     expect(inferTeamKeyFromTicketId("CORE_2-7")).toBe("CORE_2");
     expect(inferTeamKeyFromTicketId("42")).toBeNull();
+  });
+
+  it("formats Linear pull request attachment titles from explicit title or PR URL fallback", () => {
+    expect(
+      formatLinearAttachmentTitle({
+        url: "https://github.com/example-org/example-repo/pull/41",
+        title: "  Add attachment support  ",
+      }),
+    ).toBe("Add attachment support");
+    expect(
+      formatLinearAttachmentTitle({
+        url: "https://github.com/example-org/example-repo/pull/41",
+      }),
+    ).toBe("Pull Request #41");
+    expect(
+      formatLinearAttachmentTitle({
+        url: "https://github.com/example-org/example-repo/pull/41",
+        title: "   ",
+      }),
+    ).toBe("Pull Request #41");
+    expect(formatLinearAttachmentTitle({ url: "https://example.com/changes/abc" })).toBe("Pull Request");
+    expect(
+      formatLinearAttachmentTitle({
+        url: "https://github.com/example-org/example-repo/pull/41",
+        title: "a".repeat(MAX_LINEAR_ATTACHMENT_TITLE_CHARS + 25),
+      }).length,
+    ).toBe(MAX_LINEAR_ATTACHMENT_TITLE_CHARS);
   });
 });
 

@@ -20,6 +20,12 @@ export interface FakeLinearComment {
   readonly createdAt: string;
 }
 
+export interface FakeLinearAttachment {
+  readonly id: string;
+  readonly url: string;
+  readonly title: string;
+}
+
 export interface FakeLinearIssue {
   readonly uuid: string;
   readonly id: string;
@@ -36,6 +42,7 @@ export interface FakeLinearIssue {
   readonly blockingOverride?: readonly string[];
   readonly branchName: string | null;
   readonly comments: FakeLinearComment[];
+  readonly attachments: FakeLinearAttachment[];
 }
 
 export interface FakeLinearRequestLog {
@@ -53,6 +60,7 @@ export interface FakeLinearOptions {
   readonly failParentFor?: readonly string[];
   readonly labelCreateRaceMode?: "throw-then-exists" | "null-then-exists" | "always-fail";
   readonly failMutationFor?: readonly string[];
+  readonly failAttachmentFor?: readonly string[];
 }
 
 export interface FakeLinearServer {
@@ -97,6 +105,7 @@ export const createFakeLinearServer = (
   const pageSize = options.pageSize ?? 50;
   const failParentSet = new Set(options.failParentFor ?? []);
   const failMutationSet = new Set(options.failMutationFor ?? []);
+  const failAttachmentSet = new Set(options.failAttachmentFor ?? []);
 
   const labelsByName = new Map<string, { id: string; name: string }>();
   const labelsById = new Map<string, { id: string; name: string }>();
@@ -113,6 +122,7 @@ export const createFakeLinearServer = (
   const issuesById = new Map<string, FakeLinearIssue>();
   const issuesByUuid = new Map<string, FakeLinearIssue>();
   let nextCommentSeq = 1;
+  let nextAttachmentSeq = 1;
 
   seedIssues.forEach((seed, idx) => {
     const uuid = seed.uuid ?? `issue-uuid-${String(idx + 1).padStart(4, "0")}`;
@@ -144,6 +154,7 @@ export const createFakeLinearServer = (
       ...(seed.blockingOverride !== undefined ? { blockingOverride: [...seed.blockingOverride] } : {}),
       branchName: seed.branchName ?? null,
       comments,
+      attachments: [],
     };
     issuesById.set(record.id, record);
     issuesByUuid.set(record.uuid, record);
@@ -422,6 +433,47 @@ export const createFakeLinearServer = (
             commentCreate: {
               success: true,
               comment: { id: commentId, url: commentUrl },
+            },
+          },
+        }),
+      );
+    }
+
+    if (operation === "CreateAttachment") {
+      const uuid = varStr("issueId");
+      const url = varStr("url");
+      const title = varStr("title");
+      const found = issuesByUuid.get(uuid);
+      if (found === undefined) {
+        return Promise.resolve(
+          jsonResponse({ errors: [{ message: `Entity not found for UUID "${uuid}" (identifiers are rejected by mutations)` }] }),
+        );
+      }
+      if (url.trim() === "" || title.trim() === "") {
+        return Promise.resolve(jsonResponse({ errors: [{ message: "attachmentCreate requires non-empty url and title" }] }));
+      }
+      if (failMutationSet.has(found.id) || failAttachmentSet.has(found.id)) {
+        return Promise.resolve(jsonResponse({ data: { attachmentCreate: { success: false, attachment: null } } }));
+      }
+      // Linear's attachmentCreate is natively idempotent on (issueId, url): updating an existing attachment in place.
+      const existingIdx = found.attachments.findIndex((item) => item.url === url);
+      const existing = existingIdx >= 0 ? found.attachments[existingIdx] : undefined;
+      const saved: FakeLinearAttachment = {
+        id: existing?.id ?? `attachment-uuid-${String(nextAttachmentSeq++).padStart(4, "0")}`,
+        url,
+        title,
+      };
+      if (existing !== undefined) {
+        found.attachments[existingIdx] = saved;
+      } else {
+        found.attachments.push(saved);
+      }
+      return Promise.resolve(
+        jsonResponse({
+          data: {
+            attachmentCreate: {
+              success: true,
+              attachment: { id: saved.id, url: saved.url },
             },
           },
         }),

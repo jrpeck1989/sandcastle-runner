@@ -464,6 +464,9 @@ export const runLocalProfile = async (options: LocalProfileOptions): Promise<Loc
       },
       deliver,
     );
+    if (result.outcome === "published" && result.pullLinkWarning !== undefined) {
+      progress(`Warning: ${result.pullLinkWarning}`);
+    }
     if (result.outcome === "approved" || result.outcome === "ready-for-review") {
       // Unlike CI, no later job takes over here. Left claimed, the ticket would hold up the whole queue.
       try {

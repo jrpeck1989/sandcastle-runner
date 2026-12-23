@@ -16,6 +16,7 @@ import {
   type FakeContainerRuntime,
   type FakeRuntimeOptions,
 } from "./helpers/fake-container-runtime.ts";
+import { createFakeLinearServer } from "./helpers/fake-linear.ts";
 
 const REPO = "example-org/example-repo";
 const CLAUDE_KEY = "dummy-claude-key-for-local-runs";
@@ -379,6 +380,98 @@ describe.concurrent("run --profile local", () => {
     const lines: string[] = [];
     await world.run([], {}, { onProgress: (line) => lines.push(line) });
     expect(lines.join("\n")).toContain('the "provider-only" network limit for implement is not enforced locally');
+  }, 60_000);
+
+  const makeLinearWorld = async (options: {
+    readonly apiKey: string;
+    readonly uuid: string;
+    readonly failAttachment?: boolean;
+  }) => {
+    const world = await makeWorld({ tracker: { type: "linear", teamKey: "ENG" } });
+    const linear = createFakeLinearServer(
+      [
+        {
+          id: "ENG-7",
+          uuid: options.uuid,
+          title: "Add a greeting script",
+          description: "Add `greeting.sh`. It prints `hello`.",
+          labels: ["ready-for-agent", "factory:run"],
+        },
+      ],
+      {
+        apiKey: options.apiKey,
+        teamKey: "ENG",
+        ...(options.failAttachment === true ? { failAttachmentFor: ["ENG-7"] } : {}),
+      },
+    );
+    const routedFetch: typeof fetch = (input, init) => {
+      const url = input instanceof Request ? input.url : input.toString();
+      return url.includes("api.linear.app") ? linear.fetchFn(input, init) : world.github.fetchFn(input, init);
+    };
+    const runLinear = (runOptions: RunCliOptions = {}) =>
+      runDeliveryCommand(
+        ["--profile", "local", "--ticket", "ENG-7", "--repo", REPO, "--state-dir", world.stateDir, "--json"],
+        { cwd: world.project.repoDir, env: { ...world.env, LINEAR_API_KEY: options.apiKey }, fetchFn: routedFetch, ...runOptions },
+      );
+    return { linear, runLinear };
+  };
+
+  it("idempotently attaches the published Runner PR URL to Linear on awaiting-human with zero comments", async () => {
+    const { linear, runLinear } = await makeLinearWorld({
+      apiKey: "dummy-linear-local-key",
+      uuid: "uuid-local-eng-7",
+    });
+
+    const first = await runLinear();
+    expect(first.exitCode, first.stdout + first.stderr).toBe(0);
+    expect(JSON.parse(first.stdout)).toMatchObject({
+      outcome: "published",
+      ticketId: "ENG-7",
+      stageUpdated: true,
+      pull: { number: 41, url: `https://github.com/${REPO}/pull/41` },
+      next: "human-review",
+    });
+
+    expect(linear.issuesById.get("ENG-7")?.labels.map((l) => l.name)).toContain("factory:awaiting-human");
+    expect(linear.issuesById.get("ENG-7")?.attachments).toHaveLength(1);
+    expect(linear.issuesById.get("ENG-7")?.attachments[0]?.url).toBe(`https://github.com/${REPO}/pull/41`);
+    expect(linear.issuesById.get("ENG-7")?.comments).toEqual([]);
+    const firstAttachmentId = linear.issuesById.get("ENG-7")?.attachments[0]?.id;
+    const createCall = linear.mutations.find((m) => m.operation === "CreateAttachment");
+    expect(createCall?.variables.issueId).toBe("uuid-local-eng-7");
+
+    // Re-running from the published checkpoint re-links idempotently with zero duplicate attachments or comments.
+    const second = await runLinear();
+    expect(second.exitCode, second.stdout + second.stderr).toBe(0);
+    expect(linear.issuesById.get("ENG-7")?.attachments).toHaveLength(1);
+    expect(linear.issuesById.get("ENG-7")?.attachments[0]?.id).toBe(firstAttachmentId);
+    expect(linear.issuesById.get("ENG-7")?.comments).toEqual([]);
+  }, 60_000);
+
+  it("emits a warning and preserves awaiting-human when Linear PR attachment fails transiently in a local run", async () => {
+    const { linear, runLinear } = await makeLinearWorld({
+      apiKey: "dummy-linear-local-warn-key",
+      uuid: "uuid-local-warn-eng-7",
+      failAttachment: true,
+    });
+
+    const progressLines: string[] = [];
+    const result = await runLinear({ onProgress: (line) => progressLines.push(line) });
+
+    expect(result.exitCode, result.stdout + result.stderr).toBe(0);
+    const parsed = JSON.parse(result.stdout) as Record<string, unknown>;
+    expect(parsed).toMatchObject({
+      outcome: "published",
+      ticketId: "ENG-7",
+      stageUpdated: true,
+      next: "human-review",
+    });
+    expect(String(parsed.pullLinkWarning)).toMatch(/attachmentCreate failed/i);
+    expect(progressLines.some((line) => /Warning:.*attach pull request.*attachmentCreate failed/i.test(line))).toBe(true);
+    expect(linear.issuesById.get("ENG-7")?.labels.map((l) => l.name)).toContain("factory:awaiting-human");
+    expect(linear.issuesById.get("ENG-7")?.labels.map((l) => l.name)).not.toContain("factory:blocked");
+    expect(linear.issuesById.get("ENG-7")?.attachments).toEqual([]);
+    expect(linear.issuesById.get("ENG-7")?.comments).toEqual([]);
   }, 60_000);
 
   it.each([
