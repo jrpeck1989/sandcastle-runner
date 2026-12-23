@@ -92,6 +92,22 @@ jobs:
     secrets: # ...
 ```
 
+In a new project, `sandcastle-runner init --drain-after-merge --review-app <slug>` does steps 1, 3 and 4 for you and adds the workflow described next.
+
+### Start a drain when a pull request merges
+
+A merge does not start a drain by itself. Until one runs, the PRs above the merged one wait, and GitHub does not always rebase them. If something else is merged after GitHub did rebase one, that branch is refused.
+
+`init --drain-after-merge` adds `.github/workflows/drain-after-merge.yml`. It is off unless you ask for it, because **every merge of a runner PR can then use your model providers**: PRs that moved are reviewed again, and the next queued ticket can start.
+
+- It runs when a runner PR (`factory/issue-…`) from the same repository merges into the default branch. Any other PR starts nothing.
+- It waits a minute for GitHub's own rebase, then starts your delivery workflow with `mode: live`. If several PRs merge at once, only the last one starts a drain.
+- Its job can start workflows (`actions: write`) and nothing else. It checks out no code and gets no secrets.
+
+To switch it off, disable **Drain After Merge** on the Actions page or delete the file.
+
+To add it to an existing project, first set up draining as above. Then run `init --drain-after-merge` in an empty folder and copy `drain-after-merge.yml` from there. Change `DELIVERY_WORKFLOW` if your delivery workflow has another file name. If that workflow asks which config file to use, add the one that has draining on to the `gh workflow run` line, for example `-f config=my-drain.config.json`.
+
 If step 2 or the `drain-count` input is missing, the first ticket is still delivered. Continue Drain then fails and says what to add. If `stack.autoDrain` is on but `stack-drain: true` is missing, the run delivers one ticket and shows a warning.
 
 ### What stops a drain

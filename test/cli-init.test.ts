@@ -161,4 +161,24 @@ describe("CLI init subcommand", () => {
     expect(floatingRef.stderr).toContain("40-character");
     expect(existsSync(join(dir, "sandcastle-runner.config.json"))).toBe(false);
   });
+
+  it("writes the drain trigger only when --drain-after-merge is passed, and never over an existing one", async () => {
+    const dir = makeTempDir();
+    const trigger = join(dir, ".github/workflows/drain-after-merge.yml");
+    expect((await runCli(["init", "--check-command", "npm test"], dir)).exitCode).toBe(0);
+    expect(existsSync(trigger)).toBe(false);
+
+    const added = await runCli(["init", "--check-command", "npm test", "--drain-after-merge", "--review-app", "my-review-app", "--force"], dir);
+    expect(added.exitCode).toBe(0);
+    expect(existsSync(trigger)).toBe(true);
+    expect((await runCli(["validate"], dir)).exitCode).toBe(0);
+
+    writeFileSync(trigger, "mine\n");
+    rmSync(join(dir, "sandcastle-runner.config.json"));
+    rmSync(join(dir, ".github/workflows/sandcastle-delivery.yml"));
+    const refused = await runCli(["init", "--drain-after-merge"], dir);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr).toContain("drain-after-merge.yml");
+    expect(readFileSync(trigger, "utf8")).toBe("mine\n");
+  });
 });
