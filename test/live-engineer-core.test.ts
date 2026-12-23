@@ -148,9 +148,9 @@ describe("role-scoped delivery engine (provider-separated workflow)", () => {
     const executedAgents: { readonly mode: string; readonly envKeys: readonly string[] }[] = [];
 
     const workspace: GitWorkspace = {
-      inspect: (issue, base) =>
+      inspect: (ticketId, base) =>
         Promise.resolve({
-          issue,
+          ticketId,
           base,
           baseTip: BASE_SHA,
           existing:
@@ -160,7 +160,7 @@ describe("role-scoped delivery engine (provider-separated workflow)", () => {
                   tip: remoteTip,
                   assessment: {
                     status: "valid",
-                    record: { issue, branch: base.branch, sha: base.sha },
+                    record: { ticketId, branch: base.branch, sha: base.sha },
                   },
                   containsBase: true,
                 },
@@ -402,15 +402,15 @@ describe("role-scoped delivery engine (provider-separated workflow)", () => {
     const skills = loadBundledSkills();
     let remoteTip: string | null = null;
     const workspace: GitWorkspace = {
-      inspect: (issue, base) =>
+      inspect: (ticketId, base) =>
         Promise.resolve({
-          issue,
+          ticketId,
           base,
           baseTip: BASE_SHA,
           existing:
             remoteTip === null
               ? null
-              : { tip: remoteTip, assessment: { status: "valid", record: { issue, branch: base.branch, sha: base.sha } }, containsBase: true },
+              : { tip: remoteTip, assessment: { status: "valid", record: { ticketId, branch: base.branch, sha: base.sha } }, containsBase: true },
         }),
       open: (plan): Promise<WorkSession> => {
         let head = plan.kind === "resume" ? plan.tip : BASE_SHA;
@@ -519,7 +519,7 @@ describe("role-scoped delivery engine (provider-separated workflow)", () => {
     });
     const skills = loadBundledSkills();
     const workspace: GitWorkspace = {
-      inspect: (issue, base) => Promise.resolve({ issue, base, baseTip: BASE_SHA, existing: null }),
+      inspect: (ticketId, base) => Promise.resolve({ ticketId, base, baseTip: BASE_SHA, existing: null }),
       open: () => Promise.reject(new Error("should not open workspace without verified checkpoint")),
     };
 
@@ -568,15 +568,15 @@ describe("role-scoped delivery engine (provider-separated workflow)", () => {
     const skills = loadBundledSkills();
     let remoteTip: string | null = null;
     const workspace: GitWorkspace = {
-      inspect: (issue, base) =>
+      inspect: (ticketId, base) =>
         Promise.resolve({
-          issue,
+          ticketId,
           base,
           baseTip: BASE_SHA,
           existing:
             remoteTip === null
               ? null
-              : { tip: remoteTip, assessment: { status: "valid", record: { issue, branch: base.branch, sha: base.sha } }, containsBase: true },
+              : { tip: remoteTip, assessment: { status: "valid", record: { ticketId, branch: base.branch, sha: base.sha } }, containsBase: true },
         }),
       open: (plan): Promise<WorkSession> => {
         let head = plan.kind === "resume" ? plan.tip : BASE_SHA;

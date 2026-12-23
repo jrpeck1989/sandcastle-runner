@@ -37,6 +37,21 @@ describe("createGitRepairStateStore", { timeout: 60_000 }, () => {
     expect(await inRemote(["for-each-ref", "--format=%(refname)"])).toBe("refs/heads/main\nrefs/sandcastle/repair-state/7");
   });
 
+  it("keeps tickets that share a number in different teams apart", async () => {
+    const prefixed = (ticketId: string, cycles: number) => ({ ...emptyRepairState(REPO, ticketId), ordinaryFixCycles: cycles });
+    const first = await newRun();
+    await first.save(prefixed("ENG-250", 2));
+    await first.save(prefixed("OPS-250", 1));
+
+    const next = await newRun();
+    expect(await next.load(REPO, "ENG-250")).toEqual(prefixed("ENG-250", 2));
+    expect(await next.load(REPO, "OPS-250")).toEqual(prefixed("OPS-250", 1));
+    expect(await next.load(REPO, "250")).toBeNull();
+    expect(await inRemote(["for-each-ref", "--format=%(refname)", "refs/sandcastle"])).toBe(
+      "refs/sandcastle/repair-state/ENG-250\nrefs/sandcastle/repair-state/OPS-250",
+    );
+  });
+
   it("never overwrites what another run saved in the meantime", async () => {
     const [mine, theirs] = [await newRun(), await newRun()];
     await mine.load(REPO, "7");

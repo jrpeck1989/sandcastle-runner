@@ -6,6 +6,7 @@
  * container, and process adapters live under `src/adapters/`.
  */
 import type { CheckOutcome, ProcessResult } from "./check-outcome.ts";
+import type { TicketId } from "./dependency-graph.ts";
 import type { ExecutionLimits, ResolvedRoleAssignment, StructuredOutputMode } from "./harness-registry.ts";
 import type { HarnessInvocationMode } from "./harness-runner.ts";
 import type { BaseRef, BranchFacts, BranchPlan } from "./issue-branch.ts";
@@ -89,6 +90,6 @@ export interface WorkSession {
 export type OpenableBranchPlan = Extract<BranchPlan, { readonly kind: "create" | "resume" }>;
 
 export interface GitWorkspace {
-  readonly inspect: (issue: number, base: BaseRef) => Promise<BranchFacts>;
+  readonly inspect: (ticketId: TicketId, base: BaseRef) => Promise<BranchFacts>;
   readonly open: (plan: OpenableBranchPlan) => Promise<WorkSession>;
 }

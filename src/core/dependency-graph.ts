@@ -6,6 +6,17 @@
  */
 
 export type TicketId = string;
+
+const TICKET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+/** Names git refuses for a branch, although every character in them is allowed. */
+const REFUSED_BY_GIT = /\.\.|\.$|\.lock$/;
+
+/** True for a full ticket ID, such as `"250"` or `"ENG-250"`, that is safe in a branch name and a commit trailer. */
+export const isValidTicketId = (value: string): boolean => TICKET_ID_PATTERN.test(value) && !REFUSED_BY_GIT.test(value);
+
+/** How people write a ticket ID: a plain issue number gets a `#`, and a prefixed ID stays as it is. */
+export const formatTicketId = (ticketId: TicketId): string => (/^[0-9]+$/.test(ticketId) ? `#${ticketId}` : ticketId);
+
 export type TicketState = "open" | "closed";
 
 /** One end of a ticket dependency. `externalScope` is null for the same repo/workspace. */

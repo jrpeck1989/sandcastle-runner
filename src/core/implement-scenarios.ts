@@ -324,7 +324,6 @@ export const evaluateImplementScenario = (
 };
 
 export const SIMULATED_REPO = "example-org/greeting-tools";
-export const SIMULATED_ISSUE_NUMBER = 7;
 export const SIMULATED_ISSUE_ID = "7";
 const SIMULATED_SPEC_ID = "2";
 
@@ -426,7 +425,7 @@ export const playImplementScenario = async (
   const last = steps.at(-1);
   if (last === undefined) throw new Error(`Scenario "${scenario}" has no steps.`);
 
-  const remote = await world.remoteBranch(factoryBranch(SIMULATED_ISSUE_NUMBER), initialBase);
+  const remote = await world.remoteBranch(factoryBranch(SIMULATED_ISSUE_ID), initialBase);
   const output = world.lastAgentOutput();
   const observed: ScenarioObservation = {
     labels: world.labels(SIMULATED_ISSUE_ID),

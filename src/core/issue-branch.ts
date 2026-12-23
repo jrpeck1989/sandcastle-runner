@@ -7,10 +7,17 @@
  * from git and reject any branch whose base record was forged via a merge
  * commit, detached from its recorded parent, rewritten, or drifted.
  */
+import { formatTicketId, isValidTicketId, type TicketId } from "./dependency-graph.ts";
 import { shortSha } from "./primitives.ts";
-import { DEFAULT_BRANCH_PREFIX } from "./pull-evidence.ts";
+import { branchForTicket } from "./pull-evidence.ts";
 
-export const factoryBranch = (issue: number, prefix: string = DEFAULT_BRANCH_PREFIX): string => `${prefix}${String(issue)}`;
+const requireTicketId = (ticketId: TicketId): TicketId => {
+  if (!isValidTicketId(ticketId)) throw new Error(`${JSON.stringify(ticketId)} is not a valid ticket ID`);
+  return ticketId;
+};
+
+/** The branch the runner creates for a ticket. Throws on an ID that is not safe in a branch name. */
+export const factoryBranch = (ticketId: TicketId, prefix?: string): string => branchForTicket(requireTicketId(ticketId), prefix);
 
 export interface BaseRef {
   readonly branch: string;
@@ -19,7 +26,7 @@ export interface BaseRef {
 }
 
 export interface BaseRecord extends BaseRef {
-  readonly issue: number;
+  readonly ticketId: TicketId;
 }
 
 /** One commit inspected along a branch range, including its parent commit SHAs. */
@@ -29,19 +36,19 @@ export interface BranchCommit {
   readonly message: string;
 }
 
-const TRAILER = { issue: "Factory-Issue", branch: "Factory-Base-Branch", sha: "Factory-Base-Commit" } as const;
+const TRAILER = { ticketId: "Factory-Issue", branch: "Factory-Base-Branch", sha: "Factory-Base-Commit" } as const;
 
-const subjectFor = (issue: number | string): string => `Start factory work on #${String(issue)}`;
+const subjectFor = (ticketId: TicketId): string => `Start factory work on ${formatTicketId(ticketId)}`;
 
 /** The commit message of the empty base-record commit that starts an issue branch. */
 export const baseRecordMessage = (record: BaseRecord): string =>
   [
-    subjectFor(record.issue),
+    subjectFor(requireTicketId(record.ticketId)),
     "",
     "The factory branched from the base below. It stops, and overwrites",
     "nothing, if a later run would choose a different base.",
     "",
-    `${TRAILER.issue}: ${String(record.issue)}`,
+    `${TRAILER.ticketId}: ${record.ticketId}`,
     `${TRAILER.branch}: ${record.branch}`,
     `${TRAILER.sha}: ${record.sha}`,
     "",
@@ -69,18 +76,18 @@ export const parseBaseRecord = (message: string): BaseRecord | null => {
       .map((line) => line.slice(name.length + 2).trim());
     return values.length === 1 ? (values[0] ?? null) : null;
   };
-  const issue = field(TRAILER.issue);
+  const ticketId = field(TRAILER.ticketId);
   const branch = field(TRAILER.branch);
   const sha = field(TRAILER.sha);
-  if (issue === null || branch === null || sha === null) return null;
-  if (!/^[1-9]\d{0,8}$/.test(issue) || !/^[0-9a-f]{40}$/.test(sha) || /\s/.test(branch)) return null;
-  if (lines[0] !== subjectFor(issue)) return null;
-  return { issue: Number(issue), branch, sha };
+  if (ticketId === null || branch === null || sha === null) return null;
+  if (!isValidTicketId(ticketId) || !/^[0-9a-f]{40}$/.test(sha) || /\s/.test(branch)) return null;
+  if (lines[0] !== subjectFor(ticketId)) return null;
+  return { ticketId, branch, sha };
 };
 
 /** Single source of truth for comparing two base records. */
 export const sameBaseRecord = (a: BaseRecord | null, b: BaseRecord): boolean =>
-  a !== null && a.issue === b.issue && a.branch === b.branch && a.sha === b.sha;
+  a !== null && a.ticketId === b.ticketId && a.branch === b.branch && a.sha === b.sha;
 
 export type BaseRecordAssessment =
   | { readonly status: "valid"; readonly record: BaseRecord }
@@ -182,7 +189,7 @@ export const selectBaseRecord = (commits: readonly BranchCommit[]): BaseRecord |
 
 /** What git shows about the base and the issue branch after a fresh fetch. */
 export interface BranchFacts {
-  readonly issue: number;
+  readonly ticketId: TicketId;
   /** Optional custom branch prefix; defaults to `factory/issue-`. */
   readonly branchPrefix?: string;
   /** The base the queue or caller selected. */
@@ -206,8 +213,8 @@ export type BranchBlockCode =
   | "history-rewritten";
 
 export type BranchPlan =
-  | { readonly kind: "create"; readonly issue: number; readonly branch: string; readonly base: BaseRef }
-  | { readonly kind: "resume"; readonly issue: number; readonly branch: string; readonly base: BaseRef; readonly tip: string }
+  | { readonly kind: "create"; readonly ticketId: TicketId; readonly branch: string; readonly base: BaseRef }
+  | { readonly kind: "resume"; readonly ticketId: TicketId; readonly branch: string; readonly base: BaseRef; readonly tip: string }
   /** Nothing is claimed or changed. A later run can try again. */
   | { readonly kind: "refuse"; readonly reason: string }
   /** The existing branch needs human inspection and is left untouched. */
@@ -215,7 +222,7 @@ export type BranchPlan =
 
 export const planBranch = (facts: BranchFacts): BranchPlan => {
   const { base, baseTip, existing } = facts;
-  const branch = factoryBranch(facts.issue, facts.branchPrefix);
+  const branch = factoryBranch(facts.ticketId, facts.branchPrefix);
   if (baseTip === null) {
     return { kind: "refuse", reason: `the base branch ${base.branch} no longer exists on the remote` };
   }
@@ -225,7 +232,7 @@ export const planBranch = (facts: BranchFacts): BranchPlan => {
       reason: `the base branch ${base.branch} moved from ${shortSha(base.sha)} to ${shortSha(baseTip)} after it was selected; run again to pick up the new base`,
     };
   }
-  if (existing === null) return { kind: "create", issue: facts.issue, branch, base };
+  if (existing === null) return { kind: "create", ticketId: facts.ticketId, branch, base };
 
   const block = (code: BranchBlockCode, reason: string): BranchPlan => ({ kind: "block", branch, code, reason });
 
@@ -243,10 +250,10 @@ export const planBranch = (facts: BranchFacts): BranchPlan => {
   }
 
   const { record } = existing.assessment;
-  if (record.issue !== facts.issue) {
+  if (record.ticketId !== facts.ticketId) {
     return block(
       "wrong-issue-record",
-      `${branch} carries a base record for #${String(record.issue)}, not #${String(facts.issue)}`,
+      `${branch} carries a base record for ${formatTicketId(record.ticketId)}, not ${formatTicketId(facts.ticketId)}`,
     );
   }
   if (record.branch !== base.branch || record.sha !== base.sha) {
@@ -261,7 +268,7 @@ export const planBranch = (facts: BranchFacts): BranchPlan => {
       `${branch} does not contain its recorded base commit ${shortSha(record.sha)}; its history was rewritten`,
     );
   }
-  return { kind: "resume", issue: facts.issue, branch, base, tip: existing.tip };
+  return { kind: "resume", ticketId: facts.ticketId, branch, base, tip: existing.tip };
 };
 
 export interface AgentBranchFacts {

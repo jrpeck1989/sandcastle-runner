@@ -89,7 +89,7 @@ const HOST_FAULTS: ReadonlySet<BlockCode> = new Set(["sandbox-failure", "push-re
 
 /** Charges the budget before each fix agent starts, so a crash never gives a cycle back. */
 export const chargingFixes = (workspace: GitWorkspace, charge: () => Promise<void>): GitWorkspace => ({
-  inspect: (issue, base) => workspace.inspect(issue, base),
+  inspect: (ticketId, base) => workspace.inspect(ticketId, base),
   open: async (plan) => {
     const session = await workspace.open(plan);
     return {
@@ -125,7 +125,7 @@ export const runStackAutomation = async (deps: StackAutomationDeps): Promise<Sta
     repairStates,
     changeRequests: deps.changeRequests,
     restacker: deps.restacker,
-    branchExists: async (issue, base) => (await engine.workspace.inspect(issue, base)).existing !== null,
+    branchExists: async (ticketId, base) => (await engine.workspace.inspect(ticketId, base)).existing !== null,
     tracker,
     target: engine.writer.target,
     registrar: deps.registrar,

@@ -135,7 +135,7 @@ export const runDrain = async (options: DrainOptions): Promise<CliResult> => {
       repairStates,
       changeRequests: createGitHubChangeRequestReader(api),
       restacker: createGitRestacker({ repoDir, gitEnv }),
-      branchExists: (issue) => remoteHasBranch(repoDir, branchForTicket(String(issue), policy.branchPrefix), gitEnv),
+      branchExists: (ticketId) => remoteHasBranch(repoDir, branchForTicket(ticketId, policy.branchPrefix), gitEnv),
       tracker,
       target: tracker,
       registrar: createGitHubStackRegistrar(api),

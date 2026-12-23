@@ -17,6 +17,7 @@ import {
   compareTicketIds,
   findDependencyCycles,
   findDirectionMismatches,
+  isValidTicketId,
   topologicalSortTickets,
   type TicketDependencyRef,
   type TicketId,
@@ -1043,6 +1044,6 @@ export const parseTicketIdInput = (raw: string | undefined): TicketId | null => 
   if (value === "") return null;
   const numeric = /^#?([1-9]\d{0,8})$/.exec(value);
   if (numeric?.[1] !== undefined) return numeric[1];
-  if (/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value)) return value;
+  if (isValidTicketId(value)) return value;
   throw new Error(`Invalid ticket identifier "${value}"`);
 };

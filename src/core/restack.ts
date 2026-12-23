@@ -8,7 +8,6 @@
  * Pure core module: git runs behind the `BranchRestacker` port.
  */
 import { errorMessage } from "./bounded-sandbox.ts";
-import { parseNumericIssueId } from "./delivery-engine.ts";
 import type { TicketId } from "./dependency-graph.ts";
 import type { BaseRef } from "./issue-branch.ts";
 import { stagesOfLabels, type LabelVocabulary, type QueueSnapshot, type TrackedTicket } from "./issue-tracker.ts";
@@ -23,7 +22,7 @@ export interface RestackMove {
 }
 
 export interface RestackRequest {
-  readonly issue: number;
+  readonly ticketId: TicketId;
   readonly branch: string;
   /** The branch this one should sit on now. */
   readonly baseBranch: string;
@@ -171,19 +170,17 @@ export const cascadeRestack = async (options: CascadeRestackOptions): Promise<re
   for (const { pull, ticketId, parent, base } of plan) {
     const target: StepTarget = { ticketId, pull: pull.number, branch: pull.headRef };
     const ticket = tickets.get(ticketId);
-    const issue = parseNumericIssueId(ticketId);
     const problem =
       ("problem" in base ? base.problem : null) ??
       (parent !== null && moved.get(parent) !== true ? `PR #${parent} below it is not settled` : null) ??
-      notOurs(ticket, plan.filter((other) => other.ticketId === ticketId).length, vocab) ??
-      (issue === null ? `ticket ${ticketId} has no issue number` : null);
-    if (problem !== null || "problem" in base || ticket === undefined || issue === null) {
+      notOurs(ticket, plan.filter((other) => other.ticketId === ticketId).length, vocab);
+    if (problem !== null || "problem" in base || ticket === undefined) {
       steps.push({ ...target, status: "skipped", detail: problem ?? "" });
       continue;
     }
 
     const result = await restacker.restack({
-      issue,
+      ticketId,
       branch: pull.headRef,
       baseBranch: base.branch,
       // No stage label means a human removed `factory:blocked` and handed the branch back.

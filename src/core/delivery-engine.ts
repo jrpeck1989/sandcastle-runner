@@ -31,7 +31,7 @@ import {
 } from "./claim-gate.ts";
 import type { ResolvedRunnerConfig } from "./config-schema.ts";
 import { checkContainerEnv, credentialPlan } from "./credential-guard.ts";
-import type { TicketId } from "./dependency-graph.ts";
+import { formatTicketId, isValidTicketId, type TicketId } from "./dependency-graph.ts";
 import {
   buildRecoveryBranchName,
   noopNotifier,
@@ -223,7 +223,6 @@ export interface BlockedResult {
   readonly outcome: "blocked";
   readonly ticketId: TicketId;
   readonly displayId: string;
-  readonly issue: number;
   readonly branch: string;
   readonly base: BaseRef | null;
   readonly head: string | null;
@@ -245,7 +244,6 @@ export interface ReadyResult {
   readonly outcome: "ready-for-review";
   readonly ticketId: TicketId;
   readonly displayId: string;
-  readonly issue: number;
   readonly branch: string;
   readonly base: BaseRef;
   readonly head: string;
@@ -262,7 +260,6 @@ export interface NeedsFixResult {
   readonly outcome: "needs-fix";
   readonly ticketId: TicketId;
   readonly displayId: string;
-  readonly issue: number;
   readonly branch: string;
   readonly base: BaseRef;
   readonly head: string;
@@ -281,7 +278,6 @@ export interface ApprovedResult {
   readonly outcome: "approved";
   readonly ticketId: TicketId;
   readonly displayId: string;
-  readonly issue: number;
   readonly branch: string;
   readonly base: BaseRef;
   readonly head: string;
@@ -307,7 +303,6 @@ export interface PublishedResult {
   readonly outcome: "published";
   readonly ticketId: TicketId;
   readonly displayId: string;
-  readonly issue: number;
   readonly branch: string;
   readonly base: BaseRef;
   readonly head: string;
@@ -377,17 +372,6 @@ export const selectForImplementation = (
   }
   const base: BaseRef = baseOverride ?? { branch: next.action.base.branch, sha: next.action.base.sha };
   return { ok: true, ticket, base };
-};
-
-export const parseNumericIssueId = (ticketId: TicketId): number | null => {
-  const stripped = ticketId.replace(/^#/, "").trim();
-  if (/^[1-9]\d{0,8}$/.test(stripped)) return Number(stripped);
-  const trailing = /(\d{1,9})$/.exec(stripped);
-  if (trailing?.[1] !== undefined) {
-    const parsed = Number(trailing[1]);
-    if (Number.isInteger(parsed) && parsed > 0) return parsed;
-  }
-  return null;
 };
 
 const branchBlockToBlockCode = (code: BranchBlockCode): BlockCode => code;
@@ -510,7 +494,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     skillsCommit: deps.prompt.skills.commit,
   });
 
-  let displayId = /^[0-9]+$/.test(deps.ticketId) ? `#${deps.ticketId}` : deps.ticketId;
+  let displayId = formatTicketId(deps.ticketId);
 
   /** Executes a tracker write with bounded retry (2 tries). Never throws. */
   const attemptWrite = async (write: () => Promise<unknown>): Promise<string | null> => {
@@ -540,8 +524,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     preloadedCheckpoint.reviewState?.approvedEvidence !== undefined &&
     preloadedCheckpoint.prCopyState !== undefined
   ) {
-    const parsedIssue = parseNumericIssueId(deps.ticketId);
-    if (parsedIssue !== null) {
+    if (isValidTicketId(deps.ticketId)) {
       const quickSnapshot = await deps.tracker.readQueueSnapshot({ explicitTicketId: deps.ticketId, policy });
       const quickTicket = quickSnapshot.tickets.find((candidate) => candidate.id === deps.ticketId);
       if (quickTicket !== undefined) displayId = quickTicket.displayId;
@@ -556,7 +539,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           ? liveDefaultBase
           : { branch: preloadedCheckpoint.baseBranch, sha: preloadedCheckpoint.baseSha });
 
-      const quickFacts = await deps.workspace.inspect(parsedIssue, expectedBase);
+      const quickFacts = await deps.workspace.inspect(deps.ticketId, expectedBase);
       const effectiveBase: BaseRef = {
         branch: expectedBase.branch,
         sha: quickFacts.baseTip ?? expectedBase.sha,
@@ -778,7 +761,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             outcome: "published",
             ticketId: deps.ticketId,
             displayId,
-            issue: parsedIssue,
             branch: preloadedCheckpoint.branch,
             base: effectiveBase,
             head: preloadedCheckpoint.headSha,
@@ -814,7 +796,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           outcome: "blocked",
           ticketId: deps.ticketId,
           displayId,
-          issue: parsedIssue,
           branch: preloadedCheckpoint.branch,
           base: effectiveBase,
           head: preloadedCheckpoint.headSha,
@@ -903,9 +884,8 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   }
   displayId = initialSelection.ticket.displayId;
 
-  const issueNumber = parseNumericIssueId(deps.ticketId);
-  if (issueNumber === null) {
-    return refuse("ticket", [`ticket ID "${deps.ticketId}" does not contain a valid positive numeric issue identifier`]);
+  if (!isValidTicketId(deps.ticketId)) {
+    return refuse("ticket", [`${JSON.stringify(deps.ticketId)} is not a valid ticket ID`]);
   }
 
   const initialParent = await loadParentSpec(deps.tracker, initialSnapshot, initialSelection.ticket);
@@ -940,7 +920,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     if (roleScope === "pr-writer" && deps.config.prCopyMode !== "llm") {
       return refuse("eligibility", ['role scope "pr-writer" requires prCopyMode "llm"']);
     }
-    const preFacts = await deps.workspace.inspect(issueNumber, initialSelection.base);
+    const preFacts = await deps.workspace.inspect(deps.ticketId, initialSelection.base);
     const prePlan = planBranch(preFacts);
     if (prePlan.kind === "refuse" || prePlan.kind === "block") {
       return refuse("base", [prePlan.reason]);
@@ -1140,7 +1120,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     prWriterCredentials = prCreds.env;
   }
 
-  const branch = factoryBranch(issueNumber, policy.branchPrefix);
+  const branch = factoryBranch(deps.ticketId, policy.branchPrefix);
   const comments = await deps.tracker.readComments(deps.ticketId);
   const promptTicket = {
     id: selected.ticket.id,
@@ -1164,7 +1144,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   }
 
   // 5. Inspect git workspace and plan branch creation/resume.
-  const facts = await deps.workspace.inspect(issueNumber, selected.base);
+  const facts = await deps.workspace.inspect(deps.ticketId, selected.base);
   const plan = planBranch(facts);
   if (plan.kind === "refuse") {
     return refuse("base", [plan.reason], report);
@@ -1220,13 +1200,12 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   };
 
   const block = async (
-    runData: Omit<BlockedRun, "outcome" | "ticketId" | "displayId" | "issue" | "branch">,
+    runData: Omit<BlockedRun, "outcome" | "ticketId" | "displayId" | "branch">,
   ): Promise<BlockedResult> => {
     const run: BlockedRun = {
       outcome: "blocked",
       ticketId: deps.ticketId,
       displayId,
-      issue: issueNumber,
       branch,
       ...runData,
     };
@@ -1397,7 +1376,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           outcome: "approved",
           ticketId: deps.ticketId,
           displayId,
-          issue: issueNumber,
           branch,
           base: plan.base,
           head: resumeDecision.checkpoint.headSha,
@@ -1442,7 +1420,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         outcome: "ready-for-review",
         ticketId: deps.ticketId,
         displayId,
-        issue: issueNumber,
         branch,
         base: plan.base,
         head: resumeDecision.checkpoint.headSha,
@@ -1654,7 +1631,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         outcome: "ready-for-review",
         ticketId: deps.ticketId,
         displayId,
-        issue: issueNumber,
         branch,
         base: plan.base,
         head: currentHead,
@@ -1911,7 +1887,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           outcome: "approved",
           ticketId: deps.ticketId,
           displayId,
-          issue: issueNumber,
           branch,
           base: plan.base,
           head: currentHead,
@@ -2088,7 +2063,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         outcome: "published",
         ticketId: deps.ticketId,
         displayId,
-        issue: issueNumber,
         branch,
         base: plan.base,
         head: currentHead,
@@ -2386,7 +2360,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
               outcome: "approved",
               ticketId: deps.ticketId,
               displayId,
-              issue: issueNumber,
               branch,
               base: plan.base,
               head: currentHead,
@@ -2425,7 +2398,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
               outcome: "needs-fix",
               ticketId: deps.ticketId,
               displayId,
-              issue: issueNumber,
               branch,
               base: plan.base,
               head: currentHead,
@@ -2618,7 +2590,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           outcome: "ready-for-review",
           ticketId: deps.ticketId,
           displayId,
-          issue: issueNumber,
           branch,
           base: plan.base,
           head: currentHead,

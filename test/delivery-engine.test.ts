@@ -197,10 +197,10 @@ const makeStubWorkspace = (
   };
 
   const workspace: GitWorkspace = {
-    inspect: async (issue, base) => {
+    inspect: async (ticketId, base) => {
       inspectedBase = base;
       return Promise.resolve({
-        issue,
+        ticketId,
         base,
         baseTip: base.sha,
         existing:
@@ -208,7 +208,7 @@ const makeStubWorkspace = (
             ? null
             : {
                 tip: overrides.existingTip,
-                assessment: { status: "valid", record: { issue, branch: base.branch, sha: base.sha } },
+                assessment: { status: "valid", record: { ticketId, branch: base.branch, sha: base.sha } },
                 containsBase: true,
               },
       });

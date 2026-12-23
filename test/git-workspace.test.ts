@@ -25,7 +25,7 @@ import type { WorkSession } from "../src/core/git-workspace-port.ts";
 import { baseRecordMessage, planBranch } from "../src/core/issue-branch.ts";
 import { keptRef } from "../src/core/kept-commits.ts";
 
-const ISSUE = 7;
+const TICKET = "7";
 const BRANCH = "factory/issue-7";
 const COMMIT = "git -c user.name=Agent -c user.email=agent@example.invalid -c commit.gpgsign=false commit --quiet --no-verify -m";
 const FAILING_TEST = [
@@ -58,7 +58,7 @@ const makeWorkspace = (p: TempProject, overrides: Partial<GitWorkspaceOptions> =
 
 const openSession = async (p: TempProject, overrides: Partial<GitWorkspaceOptions> = {}): Promise<WorkSession> => {
   const workspace = makeWorkspace(p, overrides);
-  const plan = planBranch(await workspace.inspect(ISSUE, { branch: "main", sha: await p.remoteTip("main") }));
+  const plan = planBranch(await workspace.inspect(TICKET, { branch: "main", sha: await p.remoteTip("main") }));
   if (plan.kind !== "create" && plan.kind !== "resume") {
     throw new Error(`expected to create or resume the branch, got ${JSON.stringify(plan)}`);
   }
@@ -198,7 +198,7 @@ describe("merge-commit base-record forgery rejection", () => {
     const session = await openSession(p);
     const originalRecordTip = await p.remoteTip(BRANCH);
     const baseSha = await p.remoteTip("main");
-    const forgedMsg = baseRecordMessage({ issue: ISSUE, branch: "wrong-branch", sha: baseSha });
+    const forgedMsg = baseRecordMessage({ ticketId: TICKET, branch: "wrong-branch", sha: baseSha });
 
     await runAgent(session, [
       ...FAILING_TEST,
@@ -246,13 +246,13 @@ describe("merge-commit base-record forgery rejection", () => {
     await p.gitAsPerson(["checkout", "--quiet", "-B", "forged-branch", oldMain]);
     await p.gitAsPerson(
       ["commit", "--quiet", "--allow-empty", "-F", "-"],
-      baseRecordMessage({ issue: ISSUE, branch: "main", sha: oldMain }),
+      baseRecordMessage({ ticketId: TICKET, branch: "main", sha: oldMain }),
     );
     await p.gitAsPerson(["merge", "--quiet", "--no-ff", realBranchTip, "-m", "Forge base record via merge"]);
     await p.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:refs/heads/${BRANCH}`]);
 
     const workspace = makeWorkspace(p);
-    const inspected = await workspace.inspect(ISSUE, { branch: "main", sha: currentMain });
+    const inspected = await workspace.inspect(TICKET, { branch: "main", sha: currentMain });
     const plan = planBranch(inspected);
     expect(plan).toMatchObject({
       kind: "block",
@@ -260,6 +260,81 @@ describe("merge-commit base-record forgery rejection", () => {
       code: "base-record-forged",
     });
   });
+});
+
+describe.each([
+  ["250", "Start factory work on #250"],
+  ["ENG-250", "Start factory work on ENG-250"],
+])("the branch of ticket %s", { timeout: 30_000 }, (ticketId, subject) => {
+  const branch = `factory/issue-${ticketId}`;
+  const planFor = async (p: TempProject, id = ticketId) =>
+    planBranch(await makeWorkspace(p).inspect(id, { branch: "main", sha: await p.remoteTip("main") }));
+  /** Runs one session that adds the greeting, and returns the published tip. */
+  const deliver = async (p: TempProject): Promise<string> => {
+    const plan = await planFor(p);
+    if (plan.kind !== "create") throw new Error(`expected a new branch, got ${JSON.stringify(plan)}`);
+    const session = await makeWorkspace(p).open(plan);
+    await runAgent(session, [...FAILING_TEST, ...CODE]);
+    expect(await session.publish()).toEqual({ status: "pushed" });
+    await session.close();
+    return p.remoteTip(branch);
+  };
+
+  it("is created with its base marker, then resumed", async () => {
+    const p = await start();
+    const base = await p.remoteTip("main");
+    const tip = await deliver(p);
+
+    const commits = await p.remoteLog(branch, base);
+    expect(commits.map((commit) => commit.subject)).toEqual(["Add greeting.sh", "Add a failing test", subject]);
+    expect(commits[2]?.message).toContain(`\nFactory-Issue: ${ticketId}\n`);
+    const plan = await planFor(p);
+    expect(plan).toEqual({ kind: "resume", ticketId, branch, base: { branch: "main", sha: base }, tip });
+
+    if (plan.kind !== "resume") return;
+    const session = await makeWorkspace(p).open(plan);
+    await runAgent(session, ["echo more > more.txt", "git add more.txt", `${COMMIT} 'Add more'`]);
+    expect(await session.publish()).toEqual({ status: "pushed" });
+    await session.close();
+    expect((await p.remoteLog(branch, tip)).map((commit) => commit.subject)).toEqual(["Add more"]);
+  });
+
+  it("is blocked after its base moved", async () => {
+    const p = await start();
+    await deliver(p);
+    await p.pushAsPerson("main", "docs.txt", "main moved on\n");
+    expect(await planFor(p)).toMatchObject({ kind: "block", branch, code: "base-drift" });
+  });
+
+  it("is blocked when it carries the marker of another ticket", async () => {
+    const p = await start();
+    const tip = await deliver(p);
+    for (const other of ["OPS-250", "251"]) {
+      await p.gitAsPerson(["fetch", "--quiet", "origin"]);
+      await p.gitAsPerson(["push", "--quiet", "--force", "origin", `${tip}:refs/heads/factory/issue-${other}`]);
+      expect(await planFor(p, other)).toMatchObject({ kind: "block", code: "wrong-issue-record" });
+    }
+  });
+
+  it("is blocked when a merge commit hides its marker behind a forged one", async () => {
+    const p = await start();
+    const oldMain = await p.remoteTip("main");
+    await p.pushAsPerson("main", "docs.txt", "second commit on main\n");
+    const tip = await deliver(p);
+    await p.gitAsPerson(["fetch", "--quiet", "origin"]);
+    await p.gitAsPerson(["checkout", "--quiet", "-B", "forged-branch", oldMain]);
+    await p.gitAsPerson(["commit", "--quiet", "--allow-empty", "-F", "-"], baseRecordMessage({ ticketId, branch: "main", sha: oldMain }));
+    await p.gitAsPerson(["merge", "--quiet", "--no-ff", tip, "-m", "Forge the base marker"]);
+    await p.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:refs/heads/${branch}`]);
+    expect(await planFor(p)).toMatchObject({ kind: "block", branch, code: "base-record-forged" });
+  });
+});
+
+it("starts a prefixed ticket fresh, whatever an old numeric-only branch with the same number holds", async () => {
+  const p = await start();
+  const base = { branch: "main", sha: await p.remoteTip("main") };
+  await p.pushAsPerson("factory/issue-250", "old.txt", "from before\n");
+  expect(planBranch(await makeWorkspace(p).inspect("ENG-250", base))).toMatchObject({ kind: "create", branch: "factory/issue-ENG-250" });
 });
 
 describe("quarantine refs on history-rewritten and branch-renamed", () => {
@@ -637,7 +712,7 @@ describe("independent review isolation, diff scoping, mutation detection, and mu
       runAgent: async (cwd, request) =>
         runProcess({ cwd, command: request.prompt, env: p.gitEnv, timeoutMs: 10_000 }),
     });
-    const facts = await ws.inspect(7, { branch: "factory/issue-6", sha: stackedSha });
+    const facts = await ws.inspect(TICKET, { branch: "factory/issue-6", sha: stackedSha });
     const plan = planBranch(facts);
     expect(plan.kind).toBe("create");
     if (plan.kind !== "create") return;
@@ -673,7 +748,7 @@ describe("independent review isolation, diff scoping, mutation detection, and mu
       },
     });
     const baseSha = await p.remoteTip("main");
-    const plan = planBranch(await ws.inspect(7, { branch: "main", sha: baseSha }));
+    const plan = planBranch(await ws.inspect(TICKET, { branch: "main", sha: baseSha }));
     if (plan.kind !== "create") throw new Error("expected create plan");
     const session = await ws.open(plan);
 
@@ -724,7 +799,7 @@ describe("independent review isolation, diff scoping, mutation detection, and mu
       },
     });
     const baseSha = await p.remoteTip("main");
-    const plan = planBranch(await ws.inspect(7, { branch: "main", sha: baseSha }));
+    const plan = planBranch(await ws.inspect(TICKET, { branch: "main", sha: baseSha }));
     if (plan.kind !== "create") throw new Error("expected create plan");
     const session = await ws.open(plan);
     await session.runAgent({ prompt: "true" });

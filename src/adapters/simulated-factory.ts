@@ -20,7 +20,7 @@ import {
   type ImplementScenario,
   type ScenarioRun,
 } from "../core/implement-scenarios.ts";
-import type { BaseRef } from "../core/issue-branch.ts";
+import { factoryBranch, type BaseRef } from "../core/issue-branch.ts";
 import type { QueuePolicy, TicketComment, TrackedTicket } from "../core/issue-tracker.ts";
 import { ledgerRoles, withRunLedger, type RunLedgerHook } from "../core/run-ledger.ts";
 import type { PinnedSkills } from "../core/pinned-skills.ts";
@@ -224,6 +224,7 @@ export const createSimulatedFactory = async (options: SimulatedFactoryOptions = 
             modelId: assignment.modelId,
             behaviour: runOptions.prWriterBehaviour ?? "valid-json",
             displayId: ticketObj?.displayId ?? `#${runOptions.ticketId}`,
+            branch: factoryBranch(runOptions.ticketId, options.policy?.branchPrefix),
             title,
             structuredOutputMode:
               request.structuredOutputMode ?? effectiveConfig.registry.harnesses[assignment.harness].structuredOutput,
