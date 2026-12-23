@@ -13,6 +13,7 @@ import {
   type HandoverPostResult,
   type IssueTracker,
   type IssueTrackerWriter,
+  type MarkDoneResult,
   type ParentSpec,
   type PullRequestLinkInput,
   type PullRequestLinkResult,
@@ -129,7 +130,12 @@ export const createSimulatedTracker = (options: SimulatedTrackerOptions): Simula
     return Promise.resolve({ ticketId, linked: true, attachmentId, url });
   };
 
-  const rawWriter: IssueTrackerWriter = { setStage, postHandover, linkPullRequest };
+  const markDone = (ticketId: TicketId): Promise<MarkDoneResult> => {
+    mustFind(ticketId);
+    return Promise.resolve({ ticketId, changed: false, addedLabels: [], removedLabels: [] });
+  };
+
+  const rawWriter: IssueTrackerWriter = { setStage, postHandover, linkPullRequest, markDone };
   const writer = brandSimulatedWriter(rawWriter);
 
   const readQueueSnapshot = async (readOptions: ReadQueueSnapshotOptions = {}): Promise<QueueSnapshot> => {
@@ -178,6 +184,7 @@ export const createSimulatedTracker = (options: SimulatedTrackerOptions): Simula
     setStage,
     postHandover,
     linkPullRequest,
+    markDone,
     ticket: (id) => tickets.get(id),
     labels: (id) => tickets.get(id)?.labels ?? [],
     posted: (id) => (comments.get(id) ?? []).filter((c) => c.author === SIMULATED_BOT_AUTHOR).map((c) => c.body),

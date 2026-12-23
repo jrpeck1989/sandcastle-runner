@@ -832,6 +832,7 @@ describe("delivery-engine end-to-end pr-copy -> publish -> report", () => {
         postHandover: (id, body) => tracker.postHandover(id, body),
         linkPullRequest: () =>
           Promise.reject(new Error(`Linear HTTP 503 for token ${SIM_HOST_ENV.SANDCASTLE_CLAUDE_API_KEY}`)),
+        markDone: (id) => tracker.markDone(id),
       });
       const host = createSimulatedGitHost({
         repo: REPO,

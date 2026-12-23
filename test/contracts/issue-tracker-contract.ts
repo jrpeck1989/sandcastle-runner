@@ -69,6 +69,7 @@ export interface IssueTrackerContractFactory {
   readonly supportsDirectionMismatch: boolean;
   readonly supportsPullStacks: boolean;
   readonly supportsPullRequestLinks: boolean;
+  readonly supportsMarkDone: boolean;
   readonly setup: (seed: ContractScenarioSeed) => ContractHarnessInstance;
 }
 
@@ -294,6 +295,48 @@ export const runIssueTrackerContractTests = (
         expect(instance.mutationCount()).toBe(mutationsBeforeLink);
       }
       expect(await instance.tracker.readComments("50")).toHaveLength(commentsBeforeLink);
+    });
+
+    it("handles markDone atomically and idempotently (or as a zero-mutation no-op) while preserving done protection", async () => {
+      const instance = factory.setup({
+        tickets: [
+          {
+            id: "60",
+            title: "Completed Work",
+            labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "backend"],
+          },
+        ],
+        policy: { ...DEFAULT_QUEUE_POLICY, ticketFilter: "leaf", stackMode: "branch" },
+      });
+
+      const mutationsBefore = instance.mutationCount();
+      const first = await instance.tracker.markDone("60");
+      expect(first.ticketId).toBe("60");
+      expect(first.changed).toBe(factory.supportsMarkDone);
+
+      if (factory.supportsMarkDone) {
+        expect(first.addedLabels).toEqual(["factory:done"]);
+        expect(first.removedLabels).toEqual(["factory:run", "factory:awaiting-human"]);
+
+        // Repeat call is a zero-mutation idempotent no-op.
+        const afterFirst = instance.mutationCount();
+        expect(afterFirst).toBeGreaterThan(mutationsBefore);
+        const second = await instance.tracker.markDone("60");
+        expect(second).toEqual({ ticketId: "60", changed: false, addedLabels: [], removedLabels: [] });
+        expect(instance.mutationCount()).toBe(afterFirst);
+
+        // Reconciled ticket is closed with zero leftover-label reconciliation warnings in preview.
+        const preview = previewQueue(await instance.tracker.readQueueSnapshot());
+        expect(preview.reconciliation).toEqual([]);
+        expect(preview.order.find((entry) => entry.id === "60")).toBeUndefined();
+
+        // Fail-closed done-label protection holds after markDone.
+        await expect(instance.tracker.setStage("60", "implementing")).rejects.toThrow(/done/i);
+      } else {
+        expect(first.addedLabels).toEqual([]);
+        expect(first.removedLabels).toEqual([]);
+        expect(instance.mutationCount()).toBe(mutationsBefore);
+      }
     });
   });
 };

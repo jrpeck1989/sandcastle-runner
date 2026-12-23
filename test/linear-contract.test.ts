@@ -48,6 +48,7 @@ runIssueTrackerContractTests("linear", {
   supportsDirectionMismatch: true,
   supportsPullStacks: true,
   supportsPullRequestLinks: true,
+  supportsMarkDone: true,
   setup: createLinearContractSetup({ workspaceTeamKey: "ENG", teamId: "team-uuid-eng", configureTeamKey: true }),
 });
 
@@ -55,5 +56,6 @@ runIssueTrackerContractTests("linear (single-team auto-discovery)", {
   supportsDirectionMismatch: true,
   supportsPullStacks: true,
   supportsPullRequestLinks: true,
+  supportsMarkDone: true,
   setup: createLinearContractSetup({ workspaceTeamKey: "OPS", teamId: "team-uuid-ops", configureTeamKey: false }),
 });

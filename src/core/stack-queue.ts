@@ -20,6 +20,7 @@ import type { BlockCode, BlockReason } from "./implement-outcome.ts";
 import type { BaseRef } from "./issue-branch.ts";
 import {
   ACTIVE_TICKET_STAGES,
+  resolveDoneLabel,
   stagesOfLabels,
   type IssueTrackerWriter,
   type QueuePolicy,
@@ -27,6 +28,7 @@ import {
   type ReadOnlyIssueTracker,
   type TrackedTicket,
 } from "./issue-tracker.ts";
+import { reconcileMergedLinearTickets } from "./linear-tracker.ts";
 import { openRunnerPulls, syncNativeStacks, type GitHubStackRegistrar, type StackRegistration } from "./native-stacks.ts";
 import { branchForTicket, type PullRequestRecord, type PullReview } from "./pull-evidence.ts";
 import { previewQueue } from "./queue-preview.ts";
@@ -476,6 +478,15 @@ export const createStackQueue = (deps: StackQueueDeps): StackQueue => {
       let snapshot = await tracker.readQueueSnapshot({ policy });
       const stopped = queueStop(snapshot);
       if (stopped !== null) return { kind: "stop", ...stopped };
+
+      const reconciled = await reconcileMergedLinearTickets({
+        snapshot,
+        target: deps.target,
+        doneLabel: resolveDoneLabel(deps.config.tracker),
+      });
+      if (reconciled.length > 0) {
+        snapshot = await tracker.readQueueSnapshot({ policy });
+      }
 
       const steps = await restackOpenPulls(snapshot);
       if (steps.some((step) => step.status !== "up-to-date" && step.status !== "skipped")) {

@@ -17,6 +17,7 @@ import {
   type ExplicitTicketLookup,
   type HandoverPostResult,
   type IssueTracker,
+  type MarkDoneResult,
   type ParentSpec,
   type PullEvidence,
   type PullRequestLinkInput,
@@ -25,6 +26,7 @@ import {
   type QueueSnapshot,
   type ReadOnlyIssueTracker,
   type ReadQueueSnapshotOptions,
+  type StageLabelTransitionPlan,
   type StageTransitionResult,
   type TicketComment,
   type TicketStage,
@@ -36,6 +38,7 @@ import {
   inferTeamKeyFromTicketId,
   MAX_PARENT_DESCRIPTION_CHARS,
   normalizeLinearTeamKey,
+  planLinearMarkDoneTransition,
   planLinearStageLabelTransition,
   resolveLinearTicketState,
   resolveSingleLinearTeam,
@@ -420,6 +423,43 @@ export const createLinearIssueTracker = (options: LinearTrackerOptions): IssueTr
     cache,
   );
 
+  const applyLabelPlan = async (
+    issue: LinearIssueRecord,
+    plan: StageLabelTransitionPlan,
+  ): Promise<{
+    readonly changed: boolean;
+    readonly addedLabels: readonly string[];
+    readonly removedLabels: readonly string[];
+  }> => {
+    if (!plan.changed) {
+      return {
+        changed: false,
+        addedLabels: [],
+        removedLabels: [],
+      };
+    }
+
+    const removedSet = new Set(plan.removedLabels);
+    const keptLabelIds = issue.labels.filter((label) => !removedSet.has(label.name)).map((label) => label.id);
+    const addedLabelIds: string[] = [];
+
+    if (plan.addedLabels.length > 0) {
+      const teamId = await resolveTeamId(issue.teamKey, issue.id);
+      for (const labelName of plan.addedLabels) {
+        const labelId = await ensureLinearLabel(request, teamId, labelName, labelColor);
+        addedLabelIds.push(labelId);
+      }
+    }
+
+    await setLinearIssueLabelIds(request, { id: issue.id, uuid: issue.uuid }, [...keptLabelIds, ...addedLabelIds]);
+
+    return {
+      changed: true,
+      addedLabels: plan.addedLabels,
+      removedLabels: plan.removedLabels,
+    };
+  };
+
   return {
     ...reader,
 
@@ -433,37 +473,11 @@ export const createLinearIssueTracker = (options: LinearTrackerOptions): IssueTr
         doneLabel,
         ...(options.allowMutateDone !== undefined ? { allowMutateDone: options.allowMutateDone } : {}),
       });
-
-      if (!plan.changed) {
-        return {
-          ticketId: issue.id,
-          stage,
-          changed: false,
-          addedLabels: [],
-          removedLabels: [],
-        };
-      }
-
-      const removedSet = new Set(plan.removedLabels);
-      const keptLabelIds = issue.labels.filter((label) => !removedSet.has(label.name)).map((label) => label.id);
-      const addedLabelIds: string[] = [];
-
-      if (plan.addedLabels.length > 0) {
-        const teamId = await resolveTeamId(issue.teamKey, issue.id);
-        for (const labelName of plan.addedLabels) {
-          const labelId = await ensureLinearLabel(request, teamId, labelName, labelColor);
-          addedLabelIds.push(labelId);
-        }
-      }
-
-      await setLinearIssueLabelIds(request, { id: issue.id, uuid: issue.uuid }, [...keptLabelIds, ...addedLabelIds]);
-
+      const applied = await applyLabelPlan(issue, plan);
       return {
         ticketId: issue.id,
         stage,
-        changed: true,
-        addedLabels: plan.addedLabels,
-        removedLabels: plan.removedLabels,
+        ...applied,
       };
     },
 
@@ -495,6 +509,20 @@ export const createLinearIssueTracker = (options: LinearTrackerOptions): IssueTr
         linked: true,
         ...(result.attachmentId !== undefined ? { attachmentId: result.attachmentId } : {}),
         ...(result.url !== undefined ? { url: result.url } : { url: trimmedUrl }),
+      };
+    },
+
+    async markDone(ticketId: TicketId): Promise<MarkDoneResult> {
+      const issue = await fetchLinearIssue(request, ticketId.trim());
+      if (issue === null) {
+        throw new Error(`Linear issue not found: ${ticketId}`);
+      }
+      const currentNames = issue.labels.map((label) => label.name);
+      const plan = planLinearMarkDoneTransition(currentNames, policy.labels, doneLabel);
+      const applied = await applyLabelPlan(issue, plan);
+      return {
+        ticketId: issue.id,
+        ...applied,
       };
     },
   };

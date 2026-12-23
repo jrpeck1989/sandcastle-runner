@@ -2,17 +2,25 @@
  * Pure Linear issue-tracker domain semantics.
  *
  * Encapsulates Linear status precedence (`done` overrides stuck stage labels),
- * fail-closed done-mutation protection, parent description truncation, and
- * team-key/identifier helpers with zero I/O and zero hardcoded team keys.
+ * fail-closed done-mutation protection, merged-PR reconciliation rules, parent
+ * description truncation, and team-key/identifier helpers with zero I/O and
+ * zero hardcoded team keys.
  */
-import type { TicketId, TicketState } from "./dependency-graph.ts";
+import { compareTicketIds, type TicketId, type TicketState } from "./dependency-graph.ts";
 import {
   planStageLabelTransition,
+  pullRepositoryOf,
+  stagesOfLabels,
+  type IssueTrackerWriter,
   type LabelVocabulary,
+  type MarkDoneResult,
   type PullRequestLinkInput,
+  type QueueSnapshot,
   type StageLabelTransitionPlan,
   type TicketStage,
+  type TrackedTicket,
 } from "./issue-tracker.ts";
+import { ticketIdOfBranch, type PullRequestRecord } from "./pull-evidence.ts";
 
 /**
  * Parent specs provide background context rather than the child's scope.
@@ -152,4 +160,166 @@ export const planLinearStageLabelTransition = (
     );
   }
   return planStageLabelTransition(currentLabels, targetStage, vocabulary);
+};
+
+/**
+ * Plans an atomic, idempotent Linear transition to the configured `done` label:
+ * adds `doneLabel`, removes both `awaiting-human` and `run` labels, preserves
+ * every unrelated domain/project label, and never mutates an already-`done` ticket.
+ */
+export const planLinearMarkDoneTransition = (
+  currentLabels: readonly string[],
+  vocabulary: LabelVocabulary,
+  doneLabel: string,
+): StageLabelTransitionPlan => {
+  if (currentLabels.includes(doneLabel)) {
+    return {
+      changed: false,
+      addedLabels: [],
+      removedLabels: [],
+      nextLabels: [...currentLabels],
+    };
+  }
+
+  const removable = new Set<string>([vocabulary.run, vocabulary.awaitingHuman]);
+  const removedLabels: string[] = [];
+  const nextLabels: string[] = [];
+
+  for (const label of currentLabels) {
+    if (removable.has(label)) {
+      if (!removedLabels.includes(label)) removedLabels.push(label);
+    } else {
+      nextLabels.push(label);
+    }
+  }
+
+  nextLabels.push(doneLabel);
+  return {
+    changed: true,
+    addedLabels: [doneLabel],
+    removedLabels,
+    nextLabels,
+  };
+};
+
+export interface LinearReconciliationCandidate {
+  readonly ticketId: TicketId;
+  readonly displayId: string;
+  readonly mergedPullNumbers: readonly number[];
+}
+
+export interface LinearReconciliationOptions {
+  readonly doneLabel?: string;
+}
+
+const REPO_SLUG_PATTERN = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
+
+/**
+ * Identifies open Linear tickets eligible for automatic post-merge reconciliation
+ * to `done`. A ticket qualifies only when it is open (not already `done`/closed),
+ * carries exactly one stage label and it is `awaiting-human`, has zero open
+ * Runner PRs, and has at least one merged Runner PR targeting the Main Branch.
+ */
+export const findReconcilableLinearTickets = (
+  snapshot: QueueSnapshot,
+  options: LinearReconciliationOptions = {},
+): readonly LinearReconciliationCandidate[] => {
+  if (snapshot.trackerType !== "linear") return [];
+  if (snapshot.defaultBranch.status !== "loaded" || snapshot.pulls.status !== "loaded") return [];
+
+  const mainBranch = snapshot.defaultBranch.value.name;
+  const repository = pullRepositoryOf(snapshot);
+  const isRepoSlug = REPO_SLUG_PATTERN.test(repository);
+  const { branchPrefix, labels: vocabulary } = snapshot.policy;
+
+  const allPulls = new Map<number, PullRequestRecord>();
+  const conflictingPulls = new Set<number>();
+  for (const pr of snapshot.pulls.value) {
+    const seen = allPulls.get(pr.number);
+    if (seen !== undefined && JSON.stringify(seen) !== JSON.stringify(pr)) {
+      conflictingPulls.add(pr.number);
+    } else if (seen === undefined) {
+      allPulls.set(pr.number, pr);
+    }
+  }
+
+  const openByTicket = new Map<TicketId, number[]>();
+  const mergedToMainByTicket = new Map<TicketId, number[]>();
+  const conflictingTickets = new Set<TicketId>();
+
+  for (const pr of [...allPulls.values()].sort((a, b) => a.number - b.number)) {
+    const ticketId = ticketIdOfBranch(pr.headRef, branchPrefix);
+    if (ticketId === null) continue;
+    if (pr.headRepo !== null && pr.headRepo.toLowerCase() !== repository) continue;
+    if (pr.headRepo === null && isRepoSlug) continue;
+    if (conflictingPulls.has(pr.number)) {
+      conflictingTickets.add(ticketId);
+      continue;
+    }
+    if (pr.state === "open") {
+      openByTicket.set(ticketId, [...(openByTicket.get(ticketId) ?? []), pr.number]);
+    } else if (pr.merged && pr.baseRef === mainBranch) {
+      mergedToMainByTicket.set(ticketId, [...(mergedToMainByTicket.get(ticketId) ?? []), pr.number]);
+    }
+  }
+
+  const ticketCopies = new Map<TicketId, TrackedTicket[]>();
+  for (const ticket of snapshot.tickets) {
+    const list = ticketCopies.get(ticket.id) ?? [];
+    list.push(ticket);
+    ticketCopies.set(ticket.id, list);
+  }
+
+  const candidates: LinearReconciliationCandidate[] = [];
+  for (const [ticketId, copies] of [...ticketCopies].sort((a, b) => compareTicketIds(a[0], b[0]))) {
+    const first = copies[0];
+    if (first === undefined) continue;
+    if (copies.length > 1) {
+      const shapes = new Set(copies.map((copy) => JSON.stringify({ ...copy, labels: [...copy.labels].sort() })));
+      if (shapes.size > 1) continue;
+    }
+    if (first.state !== "open") continue;
+    if (options.doneLabel !== undefined && first.labels.includes(options.doneLabel)) continue;
+    if (conflictingTickets.has(ticketId)) continue;
+
+    const stages = stagesOfLabels(first.labels, vocabulary);
+    if (stages.length !== 1 || stages[0] !== "awaiting-human") continue;
+    if ((openByTicket.get(ticketId)?.length ?? 0) > 0) continue;
+
+    const mergedPullNumbers = mergedToMainByTicket.get(ticketId) ?? [];
+    if (mergedPullNumbers.length === 0) continue;
+
+    candidates.push({
+      ticketId,
+      displayId: first.displayId,
+      mergedPullNumbers,
+    });
+  }
+
+  return candidates;
+};
+
+export interface ReconciledLinearTicket extends LinearReconciliationCandidate {
+  readonly result: MarkDoneResult;
+}
+
+/**
+ * Reconciles every eligible Linear ticket in `snapshot` whose Runner PR merged
+ * into the Main Branch by atomically marking it done via `target.markDone`.
+ */
+export const reconcileMergedLinearTickets = async (options: {
+  readonly snapshot: QueueSnapshot;
+  readonly target: Pick<IssueTrackerWriter, "markDone">;
+  readonly doneLabel?: string;
+}): Promise<readonly ReconciledLinearTicket[]> => {
+  const candidates = findReconcilableLinearTickets(
+    options.snapshot,
+    options.doneLabel === undefined ? {} : { doneLabel: options.doneLabel },
+  );
+  const reconciled: ReconciledLinearTicket[] = [];
+  for (const candidate of candidates) {
+    const result = await options.target.markDone(candidate.ticketId);
+    reconciled.push({ ...candidate, result });
+  }
+  return reconciled;
 };
