@@ -12,6 +12,7 @@ import {
   queuePolicyFromConfig,
   resolveDoneLabel,
   type IssueTracker,
+  type PullEvidence,
   type QueuePolicy,
   type ReadOnlyIssueTracker,
 } from "../core/issue-tracker.ts";
@@ -92,17 +93,19 @@ export const createReadOnlyTrackerFromConfig = (
       );
       const gitHub = gitHubEvidenceAccess({ env, repo: options.repo ?? env.GITHUB_REPOSITORY, fetchFn: options.fetchFn });
       const { defaultBranch } = options;
-      const readPullEvidence: PullEvidenceReader | undefined = gitHub.ok
-        ? gitHub.read
-        : // Lightweight stacks are built from labels and branches, so they have no gap without pull requests.
-          policy.lightweightStack === true
-          ? undefined
-          : () =>
-              Promise.resolve({
-                defaultBranch: defaultBranch === undefined ? missing(gitHub.reason) : loaded(defaultBranch),
-                pulls: missing(gitHub.reason),
-                stacks: missing(gitHub.reason),
-              });
+      let readPullEvidence: PullEvidenceReader | undefined;
+      if (gitHub.ok) {
+        readPullEvidence = gitHub.read;
+      } else if (policy.lightweightStack !== true) {
+        // Lightweight stacks come from labels and branches alone. Every other mode has a gap here.
+        const unread = missing<never>(gitHub.reason);
+        const evidence: PullEvidence = {
+          defaultBranch: defaultBranch === undefined ? unread : loaded(defaultBranch),
+          pulls: unread,
+          stacks: unread,
+        };
+        readPullEvidence = () => Promise.resolve(evidence);
+      }
       return createReadOnlyLinearIssueTracker({
         ...(teamKey !== undefined ? { teamKey } : {}),
         ...(readPullEvidence !== undefined ? { readPullEvidence } : {}),
