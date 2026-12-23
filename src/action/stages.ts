@@ -924,6 +924,7 @@ const runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContex
     expectedHeadSha: checkpoint.headSha,
     remoteUrl,
     ...(publishToken === "" ? {} : { token: publishToken }),
+    saveHead: config.stack.mode === "github-native",
   });
   if (!pushed.ok) {
     writeOutputs(env, { published: "false", pr_number: "", pr_url: "", outcome: pushed.code });
@@ -942,6 +943,13 @@ const runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContex
     };
   }
 
+  const warning =
+    pushed.saveHeadProblem === undefined
+      ? ""
+      : annotationCommand(
+          "warning",
+          `The pull request was published, but its head could not be saved. If GitHub rebases this branch after a merge, a person will have to hand the ticket back. ${pushed.saveHeadProblem}`,
+        );
   const payload = JSON.parse(result.stdout) as {
     readonly ok: boolean;
     readonly action?: string;
@@ -953,7 +961,7 @@ const runPublishStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContex
     pr_url: payload.pull?.url ?? "",
     outcome: payload.action ?? "published",
   });
-  return result;
+  return { ...result, stdout: `${warning}${result.stdout}` };
 };
 
 const runReportStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliResult> => {

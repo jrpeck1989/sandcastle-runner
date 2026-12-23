@@ -1,6 +1,7 @@
 /** Repairs in a GitHub Actions stack drain: restacks, change requests, and the fix budgets that outlive a run. */
 import { describe, expect } from "vitest";
 import { ciDrainTest, type WorkflowRun } from "./helpers/ci-drain.ts";
+import { mergeOnGitHub, rebaseLikeGitHub } from "./helpers/github-merge.ts";
 import { ticket } from "./helpers/stack-project.ts";
 
 const tickets = (runs: readonly WorkflowRun[]) => runs.map((run) => run.ticket);
@@ -94,6 +95,25 @@ describe("GitHub Actions stack drain: repairs", { timeout: 120_000 }, () => {
     expect(tickets(runs), last(runs).job("stack-drain").log).toEqual([null, "2"]);
     expect(ci.github.pull(ci.pullOf(2))).toMatchObject({ baseRef: "main" });
     expect(ci.takeCalls()).toEqual(["review 2"]);
+  });
+
+  ciDrainTest("carries on after GitHub merged the parent and rebased the child, which drops the base record", async ({ create }) => {
+    const ci = await create([ticket(1), ticket(2, { blockedBy: [1] })]);
+    await ci.start();
+    ci.takeCalls();
+    const trunk = await mergeOnGitHub(ci.project, "factory/issue-1", "merge");
+    const rebased = await rebaseLikeGitHub(ci.project, "factory/issue-2", "factory/issue-1", "main");
+    ci.github.markMerged(ci.pullOf(1));
+    ci.github.closeIssue(1);
+
+    const runs = await ci.start();
+
+    expect(tickets(runs), last(runs).job("stack-drain").log).toEqual([null, "2"]);
+    expect(ci.takeCalls()).toEqual(["review 2"]);
+    expect(ci.github.pull(ci.pullOf(2))).toMatchObject({ baseRef: "main" });
+    expect((await ci.project.remoteLog("factory/issue-2", trunk)).map((commit) => commit.subject)).toEqual(["Build part 2", "Start factory work on #2"]);
+    expect(await ci.project.remoteTip(`factory/recovery/factory-issue-2/restack-${rebased.slice(0, 7)}`)).toBe(rebased);
+    expect(ci.github.labels(2)).toContain("factory:awaiting-human");
   });
 
   ciDrainTest("answers a formal change request first, with its own budget", async ({ create }) => {

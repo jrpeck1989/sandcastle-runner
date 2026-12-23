@@ -99,6 +99,22 @@ describe("candidate-bundle adapter", () => {
       remoteUrl: remote,
     });
     expect(pushedAgain).toEqual({ ok: true, headSha });
+    const savedHead = () => sh(["for-each-ref", "--format=%(refname) %(objectname)", "refs/sandcastle"], remote);
+    expect(await savedHead()).toBe("");
+
+    // Saving the head is asked for only with stacks, and a remote that refuses the ref does not undo the delivery.
+    const withHead = {
+      bundlePath: candidateBundlePath, baseBundlePath, branch: "factory/issue-19", baseBranch: "main", baseSha,
+      defaultBranch: "main", expectedHeadSha: headSha, remoteUrl: remote, saveHead: true,
+    };
+    const hook = join(remote, "hooks", "update");
+    writeFileSync(hook, '#!/bin/sh\ncase "$1" in refs/sandcastle/*) echo "refs refused" >&2; exit 1;; esac\n', { mode: 0o755 });
+    const refused = await importAndPushCandidateBundle(withHead);
+    expect(refused).toMatchObject({ ok: true, headSha });
+    expect(refused.ok ? refused.saveHeadProblem : "").toContain("refs refused");
+    rmSync(hook);
+    expect(await importAndPushCandidateBundle(withHead)).toEqual({ ok: true, headSha });
+    expect(await savedHead()).toBe(`refs/sandcastle/published/factory/issue-19 ${headSha}`);
   }, 30_000);
 
   it("refuses a candidate bundle whose head does not descend from the planned base commit", async () => {

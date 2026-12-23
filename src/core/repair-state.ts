@@ -65,11 +65,14 @@ export const emptyRepairState = (repositoryId: string, ticketId: TicketId): Repa
 export const isSameWork = (state: RepairState, a: string | null, b: string | null): boolean =>
   a !== null && b !== null && (a === b || (state.sameWorkTips.includes(a) && state.sameWorkTips.includes(b)));
 
-export const recordRestack = (state: RepairState, move: { readonly oldTip: string; readonly newTip: string }): RepairState => ({
-  ...state,
-  needsReview: true,
-  sameWorkTips: [...(state.sameWorkTips.includes(move.oldTip) ? state.sameWorkTips : [move.oldTip]), move.newTip],
-});
+/** Records a restack. `publishedTip` is the head that held this work before GitHub rebased it to `oldTip`. */
+export const recordRestack = (
+  state: RepairState,
+  { oldTip, newTip, publishedTip = oldTip }: { readonly oldTip: string; readonly newTip: string; readonly publishedTip?: string },
+): RepairState => {
+  const known = state.sameWorkTips.includes(oldTip) || state.sameWorkTips.includes(publishedTip) ? state.sameWorkTips : [];
+  return { ...state, needsReview: true, sameWorkTips: [...new Set([...known, publishedTip, oldTip, newTip])] };
+};
 
 export const budgetOf = (state: RepairState, reviewId: number): ChangeRequestBudget =>
   state.changeRequests.find((entry) => entry.reviewId === reviewId) ?? { reviewId, fixCyclesRun: 0, addressed: false };

@@ -39,7 +39,7 @@ import {
   type RepairState,
   type RepairStateStore,
 } from "./repair-state.ts";
-import { cascadeRestack, type BranchRestacker, type PullBaseEditor, type RestackStep } from "./restack.ts";
+import { cascadeRestack, type BranchRestacker, type PullBaseEditor, type RestackMove, type RestackStep } from "./restack.ts";
 import type { ReviewFinding } from "./review-verdict.ts";
 
 export const DEFAULT_CHANGE_REQUEST_FIX_CYCLES = 2;
@@ -122,7 +122,7 @@ export interface StackSelectorDeps {
 export interface StackSelector {
   readonly stateOf: (ticketId: TicketId) => Promise<RepairState>;
   readonly updateState: (ticketId: TicketId, change: (state: RepairState) => RepairState) => Promise<void>;
-  readonly beforePush: (ticketId: TicketId, move: { readonly oldTip: string; readonly newTip: string }) => Promise<void>;
+  readonly beforePush: (ticketId: TicketId, move: RestackMove) => Promise<void>;
   /** Picks a repair first, then the next unblocked ticket. */
   readonly choose: (
     snapshot: QueueSnapshot,
@@ -141,7 +141,7 @@ export const createStackSelector = (deps: StackSelectorDeps): StackSelector => {
   const updateState = async (ticketId: TicketId, change: (state: RepairState) => RepairState): Promise<void> =>
     repairStates.save(change(await stateOf(ticketId)));
 
-  const beforePush = async (ticketId: TicketId, move: { readonly oldTip: string; readonly newTip: string }): Promise<void> => {
+  const beforePush = async (ticketId: TicketId, move: RestackMove): Promise<void> => {
     await updateState(ticketId, (state) => recordRestack(state, move));
     // The saved approval was for the old base, so it must not be reused.
     await checkpoints.clear(repositoryId, ticketId);

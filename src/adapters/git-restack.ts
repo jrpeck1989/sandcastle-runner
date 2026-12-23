@@ -8,6 +8,10 @@
  * push uses `--force-with-lease` pinned to the exact tip that was replayed, and
  * the same atomic push saves that tip on a recovery branch. If anybody pushed
  * in between, git rejects both updates.
+ *
+ * GitHub rebases a stacked branch itself when the pull request below it merges,
+ * and drops the empty base-record commit. Such a branch is accepted only when
+ * its commits are exactly what replaying the last published ones would give.
  */
 import { errorMessage } from "../core/bounded-sandbox.ts";
 import { buildRecoveryBranchName } from "../core/engine-ports.ts";
@@ -17,6 +21,7 @@ import { shortSha } from "../core/primitives.ts";
 import type { BranchRestacker, RestackRequest, RestackResult } from "../core/restack.ts";
 import { ORCHESTRATOR_GIT_FLAGS, ORCHESTRATOR_IDENTITY, parseCommitLog } from "./git-workspace.ts";
 import { git, gitTry, type GitOptions } from "./git.ts";
+import { PUBLISHED_HEADS_REFSPEC, publishedHeadRef, savePublishedHead } from "./published-head.ts";
 
 export interface GitRestackerOptions {
   /** Orchestrator's clone of the repository. */
@@ -27,7 +32,13 @@ export interface GitRestackerOptions {
 }
 
 type OwnCommits =
-  | { readonly ok: true; readonly commits: readonly BranchCommit[]; readonly recordedBase: { readonly branch: string; readonly sha: string } | null }
+  | {
+      readonly ok: true;
+      readonly commits: readonly BranchCommit[];
+      readonly recordedBase: { readonly branch: string; readonly sha: string } | null;
+      /** The published head these commits were proven to match, when the base record was lost. */
+      readonly publishedTip?: string;
+    }
   | { readonly ok: false; readonly detail: string };
 
 export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRestackerOptions): BranchRestacker => {
@@ -42,49 +53,6 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
   };
   const isAncestor = async (ancestor: string, of: string): Promise<boolean> =>
     (await attempt(["merge-base", "--is-ancestor", ancestor, of])).code === 0;
-
-  /** The commits that belong to this issue: everything after its single base record. */
-  const ownCommits = async (request: RestackRequest, tip: string, baseTip: string): Promise<OwnCommits> => {
-    const range = `${baseTip}..${tip}`;
-    const line = parseCommitLog(`${await run(["log", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B%x00", range])}\n`);
-    const recordIndexes = line.flatMap((commit, index) => (parseBaseRecord(commit.message)?.issue === request.issue ? [index] : []));
-    const [recordIndex] = recordIndexes;
-
-    let commits: readonly BranchCommit[];
-    let recordedBase: { readonly branch: string; readonly sha: string } | null = null;
-    if (recordIndex === undefined) {
-      if (!request.adoptUnrecorded) {
-        return { ok: false, detail: `${request.branch} has no base record for this ticket, so its own commits cannot be told apart from its parent's` };
-      }
-      if (!(await isAncestor(baseTip, tip))) {
-        return { ok: false, detail: `${request.branch} has no base record and is not based on the current ${request.baseBranch}; rebase it onto ${request.baseBranch} by hand first` };
-      }
-      commits = line;
-    } else {
-      if (recordIndexes.length > 1) {
-        return { ok: false, detail: `${request.branch} records its base ${recordIndexes.length} times, so its history cannot be trusted` };
-      }
-      const recordCommit = line[recordIndex];
-      const record = recordCommit === undefined ? null : parseBaseRecord(recordCommit.message);
-      const parent = recordCommit?.parents[0];
-      // GitHub may have rebased the branch after a merge, which moves the record commit onto the new base.
-      const trusted =
-        record !== null &&
-        parent !== undefined &&
-        recordCommit?.parents.length === 1 &&
-        (parent === record.sha || (await isAncestor(parent, baseTip)));
-      if (!trusted) {
-        return { ok: false, detail: `${request.branch} has a base record that does not match its history` };
-      }
-      recordedBase = parent === record.sha ? { branch: record.branch, sha: record.sha } : null;
-      commits = line.slice(recordIndex + 1);
-    }
-    const merge = commits.find((commit) => commit.parents.length !== 1);
-    if (merge !== undefined) {
-      return { ok: false, detail: `${request.branch} contains merge commit ${shortSha(merge.sha)}, which a replay would flatten; GitHub stacks need linear history` };
-    }
-    return { ok: true, commits, recordedBase };
-  };
 
   /** Recreates one commit on `onto`, keeping its author, date, and message. */
   const replay = async (commit: BranchCommit, onto: string): Promise<{ readonly tip: string } | { readonly files: readonly string[] }> => {
@@ -103,6 +71,132 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
         stdin: `${message}\n`,
       }),
     };
+  };
+
+  const firstParentLine = async (range: string): Promise<readonly BranchCommit[]> =>
+    parseCommitLog(`${await run(["log", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B%x00", range])}\n`);
+
+  /** Everything a rebase must leave as it was: the resulting files, the author, and the message. */
+  const contentOf = async (sha: string): Promise<string> =>
+    (await run(["log", "-1", "--date=raw", "--format=%T%x1f%an%x1f%ae%x1f%ad%x1f%B", sha])).trimEnd();
+  const treeOf = (commit: string): Promise<string> => run(["rev-parse", "--verify", `${commit}^{tree}`]);
+
+  /** The commits of the last published head that belong to this issue, read from its own base record. */
+  const publishedCommits = async (request: RestackRequest, publishedTip: string, baseTip: string): Promise<readonly BranchCommit[] | null> => {
+    const line = await firstParentLine(`${baseTip}..${publishedTip}`);
+    const records = line.flatMap((commit, index) => {
+      const record = parseBaseRecord(commit.message);
+      return record?.issue === request.issue ? [{ commit, index, record }] : [];
+    });
+    const [found] = records;
+    if (found === undefined || records.length !== 1 || found.commit.parents.length !== 1 || found.commit.parents[0] !== found.record.sha) return null;
+    const commits = line.slice(found.index + 1);
+    return commits.length > 0 && commits.every((commit) => commit.parents.length === 1) ? commits : null;
+  };
+
+  /**
+   * Where a rebased branch may start: the base's current tip, or a tip the
+   * runner itself moved the base away from. GitHub rebases a whole stack at
+   * once, so when the runner then restacks a lower branch, the one above it
+   * still sits on the tip that restack saved as a recovery branch.
+   */
+  const startsOf = async (baseBranch: string, baseTip: string, tip: string): Promise<readonly string[]> => {
+    const anyRestack = buildRecoveryBranchName(baseBranch, "restack", "0").replace(/0$/, "*");
+    const saved = await run(["for-each-ref", "--format=%(objectname)", `refs/remotes/origin/${anyRestack}`]);
+    const starts: string[] = [];
+    for (const start of new Set([baseTip, ...saved.split("\n").filter((sha) => sha !== "")])) {
+      if (await isAncestor(start, tip)) starts.push(start);
+    }
+    return starts;
+  };
+
+  /**
+   * Proves that a branch without a base record holds exactly the commits the
+   * runner last published for this ticket. It replays the published commits onto
+   * the place the branch starts from, and compares every result with the commit
+   * that is there now. Anything added, removed, or edited makes them differ.
+   */
+  const verifyAgainstPublished = async (request: RestackRequest, tip: string, baseTip: string): Promise<OwnCommits> => {
+    const { branch, baseBranch } = request;
+    const no = (detail: string): OwnCommits => ({ ok: false, detail });
+    await run(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "origin", PUBLISHED_HEADS_REFSPEC]);
+    const publishedTip = await tipOf(publishedHeadRef(branch));
+    if (publishedTip === null) return no("there is no saved copy of what the runner last published to compare them with");
+    const published = await publishedCommits(request, publishedTip, baseTip);
+    if (published === null) return no(`the saved copy of what the runner last published, ${shortSha(publishedTip)}, cannot be trusted`);
+    const starts = await startsOf(baseBranch, baseTip, tip);
+    if (starts.length === 0) return no(`it is not based on the current ${baseBranch}`);
+
+    for (const start of starts) {
+      const commits = await firstParentLine(`${start}..${tip}`);
+      if (commits.length === 0 || commits[0]?.parents[0] !== start || commits.some((commit) => commit.parents.length !== 1)) continue;
+      if (await sameAsReplayed(commits, published, start)) return { ok: true, commits, recordedBase: null, publishedTip };
+    }
+    return no(`they are not the commits the runner last published at ${shortSha(publishedTip)}`);
+  };
+
+  const sameAsReplayed = async (commits: readonly BranchCommit[], published: readonly BranchCommit[], start: string): Promise<boolean> => {
+    let onto = start;
+    let matched = 0;
+    for (const commit of published) {
+      const replayed = await replay(commit, onto);
+      if ("files" in replayed) return false;
+      // GitHub drops a commit that changes nothing.
+      if ((await treeOf(replayed.tip)) === (await treeOf(onto))) continue;
+      const actual = commits[matched];
+      if (actual === undefined || (await contentOf(actual.sha)) !== (await contentOf(replayed.tip))) return false;
+      matched += 1;
+      onto = replayed.tip;
+    }
+    return matched === commits.length;
+  };
+
+  /** The commits that belong to this issue: everything after its single base record. */
+  const ownCommits = async (request: RestackRequest, tip: string, baseTip: string): Promise<OwnCommits> => {
+    const range = `${baseTip}..${tip}`;
+    const line = await firstParentLine(range);
+    const recordIndexes = line.flatMap((commit, index) => (parseBaseRecord(commit.message)?.issue === request.issue ? [index] : []));
+    const [recordIndex] = recordIndexes;
+
+    let commits: readonly BranchCommit[];
+    let recordedBase: { readonly branch: string; readonly sha: string } | null = null;
+    if (recordIndex === undefined) {
+      const verified = await verifyAgainstPublished(request, tip, baseTip);
+      if (verified.ok) return verified;
+      if (!request.adoptUnrecorded) {
+        return {
+          ok: false,
+          detail: `${request.branch} has no base record for this ticket, so its own commits cannot be told apart from its parent's: ${verified.detail}`,
+        };
+      }
+      if (!(await isAncestor(baseTip, tip))) {
+        return { ok: false, detail: `${request.branch} has no base record and is not based on the current ${request.baseBranch}; rebase it onto ${request.baseBranch} by hand first` };
+      }
+      commits = line;
+    } else {
+      if (recordIndexes.length > 1) {
+        return { ok: false, detail: `${request.branch} records its base ${recordIndexes.length} times, so its history cannot be trusted` };
+      }
+      const recordCommit = line[recordIndex];
+      const record = recordCommit === undefined ? null : parseBaseRecord(recordCommit.message);
+      const parent = recordCommit?.parents[0];
+      // A rebase that keeps empty commits moves the record onto the new base. GitHub's own rebase drops it instead.
+      const trusted =
+        record !== null &&
+        parent !== undefined &&
+        recordCommit?.parents.length === 1 &&
+        (parent === record.sha || (await isAncestor(parent, baseTip)));
+      if (!trusted) {
+        return { ok: false, detail: `${request.branch} has a base record that does not match its history` };
+      }
+      recordedBase = parent === record.sha ? { branch: record.branch, sha: record.sha } : null;
+      commits = line.slice(recordIndex + 1);
+    }
+    const merge = commits.find((commit) => commit.parents.length !== 1);
+    if (merge !== undefined) {
+      return { ok: false, detail: `${request.branch} contains merge commit ${shortSha(merge.sha)}, which a replay would flatten; GitHub stacks need linear history` };
+    }
+    return { ok: true, commits, recordedBase };
   };
 
   const restack = async (request: RestackRequest): Promise<RestackResult> => {
@@ -142,11 +236,12 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
 
     // Already on the remote at `tip`, so this only stops a later run mistaking it for unpublished work.
     if (kept !== null) await run(["update-ref", "-d", keptRef(branch), kept]);
-    await request.beforePush?.({ oldTip: tip, newTip });
+    await request.beforePush?.({ oldTip: tip, newTip, ...(own.publishedTip === undefined ? {} : { publishedTip: own.publishedTip }) });
     const recoveryBranch = buildRecoveryBranchName(branch, "restack", shortSha(tip));
     const pushed = await attempt([
       "push", "--quiet", "--atomic", `--force-with-lease=refs/heads/${branch}:${tip}`, "origin",
       `${newTip}:refs/heads/${branch}`, `${tip}:refs/heads/${recoveryBranch}`,
+      `+${newTip}:${publishedHeadRef(branch)}`,
     ]);
     if (pushed.code !== 0) {
       return { status: "failed", detail: `the restacked ${branch} could not be pushed: ${pushed.stderr.replace(/\s+/g, " ").trim()}` };
@@ -155,6 +250,8 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
   };
 
   return {
+    savePublished: (branch, sha) =>
+      savePublishedHead({ cwd: repoDir, remote: "origin", branch, sha, ...(gitEnv === undefined ? {} : { env: gitEnv }) }),
     restack: async (request) => {
       try {
         return await restack(request);
