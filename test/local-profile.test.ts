@@ -44,7 +44,11 @@ const fakeGitHubApi = (project: TempProject) => {
     const body: unknown = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
     const path = url.pathname.replace(`/repos/${REPO}`, "");
     calls.push({ method, path, authorization: new Headers(init?.headers).get("authorization"), body });
+    if (method === "GET" && path === "") return json(200, { default_branch: "main" });
     if (method === "GET" && path === "/pulls") return json(200, pulls);
+    if (method === "GET" && /^\/pulls\/\d+\/reviews$/.test(path)) return json(200, []);
+    if (method === "GET" && /^\/commits\/[^/]+\/check-runs$/.test(path)) return json(200, { total_count: 0, check_runs: [] });
+    if (method === "GET" && /^\/commits\/[^/]+\/status$/.test(path)) return json(200, { state: "success", total_count: 0 });
     if (method === "POST" && path === "/pulls") {
       const { title, body: text, head, base } = body as Record<"title" | "body" | "head" | "base", string>;
       const pull = {
