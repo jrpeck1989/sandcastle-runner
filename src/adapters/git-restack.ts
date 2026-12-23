@@ -12,6 +12,8 @@
  * GitHub rebases a stacked branch itself when the pull request below it merges,
  * and drops the empty base-record commit. Such a branch is accepted only when
  * its commits are exactly what replaying the last published ones would give.
+ * The one addition allowed is the empty copy of a merge commit that GitHub's
+ * "Rebase stack" button puts in front of them.
  */
 import { errorMessage } from "../core/bounded-sandbox.ts";
 import { buildRecoveryBranchName } from "../core/engine-ports.ts";
@@ -76,13 +78,19 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
   const firstParentLine = async (range: string): Promise<readonly BranchCommit[]> =>
     parseCommitLog(`${await run(["log", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B%x00", range])}\n`);
 
-  /** Everything a rebase must leave as it was: the resulting files, the author, and the message. */
-  const contentOf = async (sha: string): Promise<string> =>
-    (await run(["log", "-1", "--date=raw", "--format=%T%x1f%an%x1f%ae%x1f%ad%x1f%B", sha])).trimEnd();
+  /** The author, author date, and message of a commit, which every rebase keeps. */
+  const authorshipOf = async (sha: string): Promise<string> =>
+    (await run(["log", "-1", "--date=raw", "--format=%an%x1f%ae%x1f%ad%x1f%B", sha])).trimEnd();
   const treeOf = (commit: string): Promise<string> => run(["rev-parse", "--verify", `${commit}^{tree}`]);
+  /** Everything a rebase must leave as it was: the resulting files, the author, and the message. */
+  const contentOf = async (sha: string): Promise<string> => `${await treeOf(sha)}\x1f${await authorshipOf(sha)}`;
 
-  /** The commits of the last published head that belong to this issue, read from its own base record. */
-  const publishedCommits = async (request: RestackRequest, publishedTip: string, baseTip: string): Promise<readonly BranchCommit[] | null> => {
+  /** The commits of the last published head that belong to this issue, and the base they sat on, read from its own base record. */
+  const publishedCommits = async (
+    request: RestackRequest,
+    publishedTip: string,
+    baseTip: string,
+  ): Promise<{ readonly commits: readonly BranchCommit[]; readonly baseSha: string } | null> => {
     const line = await firstParentLine(`${baseTip}..${publishedTip}`);
     const records = line.flatMap((commit, index) => {
       const record = parseBaseRecord(commit.message);
@@ -91,7 +99,29 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
     const [found] = records;
     if (found === undefined || records.length !== 1 || found.commit.parents.length !== 1 || found.commit.parents[0] !== found.record.sha) return null;
     const commits = line.slice(found.index + 1);
-    return commits.length > 0 && commits.every((commit) => commit.parents.length === 1) ? commits : null;
+    return commits.length > 0 && commits.every((commit) => commit.parents.length === 1) ? { commits, baseSha: found.record.sha } : null;
+  };
+
+  /**
+   * Leaves out the copies of merge commits that GitHub's "Rebase stack" button
+   * puts in front of a branch's own commits. A copy changes no file, and has the
+   * author, date, and message of a merge that `start` already holds and that
+   * landed after the ticket was last published.
+   */
+  const withoutMergeCopies = async (commits: readonly BranchCommit[], start: string, publishedBase: string): Promise<readonly BranchCommit[]> => {
+    const startTree = await treeOf(start);
+    let copies = 0;
+    let merges: ReadonlySet<string> | null = null;
+    for (const commit of commits) {
+      if ((await treeOf(commit.sha)) !== startTree) break;
+      if (merges === null) {
+        const landed = (await firstParentLine(`${publishedBase}..${start}`)).filter(({ parents }) => parents.length > 1);
+        merges = new Set(await Promise.all(landed.map(({ sha }) => authorshipOf(sha))));
+      }
+      if (!merges.has(await authorshipOf(commit.sha))) break;
+      copies += 1;
+    }
+    return commits.slice(copies);
   };
 
   /**
@@ -114,7 +144,8 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
    * Proves that a branch without a base record holds exactly the commits the
    * runner last published for this ticket. It replays the published commits onto
    * the place the branch starts from, and compares every result with the commit
-   * that is there now. Anything added, removed, or edited makes them differ.
+   * that is there now. Anything added, removed, or edited makes them differ,
+   * except for GitHub's own empty copies of merge commits.
    */
   const verifyAgainstPublished = async (request: RestackRequest, tip: string, baseTip: string): Promise<OwnCommits> => {
     const { branch, baseBranch } = request;
@@ -128,9 +159,10 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
     if (starts.length === 0) return no(`it is not based on the current ${baseBranch}`);
 
     for (const start of starts) {
-      const commits = await firstParentLine(`${start}..${tip}`);
-      if (commits.length === 0 || commits[0]?.parents[0] !== start || commits.some((commit) => commit.parents.length !== 1)) continue;
-      if (await sameAsReplayed(commits, published, start)) return { ok: true, commits, recordedBase: null, publishedTip };
+      const line = await firstParentLine(`${start}..${tip}`);
+      if (line[0]?.parents[0] !== start || line.some((commit) => commit.parents.length !== 1)) continue;
+      const commits = await withoutMergeCopies(line, start, published.baseSha);
+      if (commits.length > 0 && (await sameAsReplayed(commits, published.commits, start))) return { ok: true, commits, recordedBase: null, publishedTip };
     }
     return no(`they are not the commits the runner last published at ${shortSha(publishedTip)}`);
   };
