@@ -20,7 +20,7 @@ import { queuePolicyFromConfig, resolveLabelVocabulary, type TrackedTicket } fro
 import { loaded, type PullRequestRecord } from "../src/core/pull-evidence.ts";
 import { createSimulatedTracker } from "../src/core/simulated-tracker.ts";
 import { createStackQueue } from "../src/core/stack-queue.ts";
-import { createFakeLinearServer } from "./helpers/fake-linear.ts";
+import { createLinearOnGitHub, GITHUB_TOKEN, LINEAR_KEY } from "./helpers/linear-on-github.ts";
 
 const REPO = "example-org/example-repo";
 const LABELS = resolveLabelVocabulary();
@@ -60,9 +60,9 @@ const ticket = (id: string, overrides: Partial<TrackedTicket> = {}): TrackedTick
 describe("Plan & Claim", { timeout: 60_000 }, () => {
   it("plans a live Linear ticket on a branch with its full identifier", async () => {
     const project = await newProject();
-    const linear = createFakeLinearServer(
+    const world = createLinearOnGitHub(
       [{ id: "ENG-250", title: "Add a greeting", teamKey: "ENG", description: "Greet people.", labels: ["ready-for-agent", "factory:run"] }],
-      { teamKey: "ENG" },
+      { defaultBranchSha: await project.remoteTip("main") },
     );
     writeFileSync(
       join(project.repoDir, "sandcastle-runner.config.json"),
@@ -72,7 +72,7 @@ describe("Plan & Claim", { timeout: 60_000 }, () => {
 
     const planned = await runActionStage({
       cwd: project.repoDir,
-      fetchFn: linear.fetchFn,
+      fetchFn: world.fetchFn,
       env: {
         INPUT_STAGE: "plan-claim",
         INPUT_MODE: "live",
@@ -84,8 +84,8 @@ describe("Plan & Claim", { timeout: 60_000 }, () => {
         GITHUB_ACTOR: "maintainer",
         GITHUB_REF: "refs/heads/main",
         GITHUB_REF_PROTECTED: "true",
-        GITHUB_TOKEN: "dummy-plan-token",
-        LINEAR_API_KEY: "test-linear-api-key-99999",
+        GITHUB_TOKEN,
+        LINEAR_API_KEY: LINEAR_KEY,
       },
     });
 
@@ -95,7 +95,7 @@ describe("Plan & Claim", { timeout: 60_000 }, () => {
       displayId: "ENG-250",
       branch: "factory/issue-ENG-250",
     });
-    expect(linear.issuesById.get("ENG-250")?.labels.map((label) => label.name)).toContain("factory:implementing");
+    expect(world.linear.issuesById.get("ENG-250")?.labels.map((label) => label.name)).toContain("factory:implementing");
   });
 
   const simulate = async (ticketId: string) =>
