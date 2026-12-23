@@ -9,7 +9,7 @@
  * Pure core module: all I/O goes through the `GitHubStackRegistrar` port.
  */
 import { errorMessage } from "./bounded-sandbox.ts";
-import type { QueueSnapshot } from "./issue-tracker.ts";
+import { pullRepositoryOf, type PullSnapshot } from "./issue-tracker.ts";
 import { buildStacks, loaded, ticketIdOfBranch, type NativeStack, type PullRequestRecord } from "./pull-evidence.ts";
 
 /** Narrow port over GitHub's stacked pull request REST API. It has no way to merge. */
@@ -22,13 +22,14 @@ export interface GitHubStackRegistrar {
 }
 
 /** Open PRs the runner owns: named for a ticket and opened from this repository. */
-export const openRunnerPulls = (snapshot: QueueSnapshot): readonly PullRequestRecord[] => {
+export const openRunnerPulls = (snapshot: PullSnapshot): readonly PullRequestRecord[] => {
   if (snapshot.pulls.status === "missing") return [];
+  const repository = pullRepositoryOf(snapshot);
   const unique = new Map(snapshot.pulls.value.map((pr) => [pr.number, pr]));
   return [...unique.values()].filter(
     (pr) =>
       pr.state === "open" &&
-      pr.headRepo?.toLowerCase() === snapshot.scope.toLowerCase() &&
+      pr.headRepo?.toLowerCase() === repository &&
       ticketIdOfBranch(pr.headRef, snapshot.policy.branchPrefix) !== null,
   );
 };
@@ -99,7 +100,7 @@ const registerChain = async (registrar: GitHubStackRegistrar, pulls: readonly nu
 /** Registers every chain of two or more open runner PRs, oldest chain first. */
 export const syncNativeStacks = async (input: {
   readonly registrar: GitHubStackRegistrar;
-  readonly snapshot: QueueSnapshot;
+  readonly snapshot: PullSnapshot;
 }): Promise<readonly StackRegistration[]> => {
   const { registrar, snapshot } = input;
   if (snapshot.policy.stackMode !== "github-native" || snapshot.defaultBranch.status === "missing") return [];

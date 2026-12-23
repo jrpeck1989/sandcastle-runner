@@ -5,6 +5,8 @@
  * write HTTP request separately so tests can assert zero mutations during preview.
  */
 import type { GitHubHttpClient, GitHubMutationMethod, GitHubResponse } from "../../src/adapters/github-http.ts";
+import type { QueuePolicy } from "../../src/core/issue-tracker.ts";
+import type { ContractPullSeed } from "../contracts/issue-tracker-contract.ts";
 
 export const TEST_REPO = "example-org/example-repo";
 export const TEST_MAIN_SHA = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
@@ -169,6 +171,33 @@ interface MutableIssue {
     createdAt: string;
   }[];
 }
+
+/** The contract suite's PRs, as this double serves them. */
+export const contractPullFixtures = (pulls: readonly ContractPullSeed[] | undefined, policy: QueuePolicy): FixturePull[] =>
+  (pulls ?? []).map((p) => {
+    const baseSha = p.baseSha ?? TEST_MAIN_SHA;
+    return {
+      number: p.number,
+      issue: Number(p.ticketId),
+      headSha: p.headSha,
+      baseRef: p.baseRef ?? "main",
+      baseSha,
+      createdAt: p.createdAt,
+      checks: [
+        { name: "CI", conclusion: "success" },
+        ...(p.approved === true && policy.approval.appSlug !== null
+          ? [
+              {
+                name: policy.approval.checkName,
+                conclusion: "success",
+                app: policy.approval.appSlug,
+                externalId: `pr-${p.number}:${baseSha}`,
+              },
+            ]
+          : []),
+      ],
+    };
+  });
 
 export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: FakeGitHubOptions = {}): FakeGitHub => {
   const repo = options.repo ?? TEST_REPO;

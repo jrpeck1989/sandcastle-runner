@@ -7,6 +7,7 @@
  */
 import { appendFileSync } from "node:fs";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
+import { gitTry } from "../adapters/git.ts";
 import { createReadOnlyTrackerFromConfig } from "../adapters/tracker-factory.ts";
 import {
   STACK_MODES,
@@ -22,6 +23,7 @@ import {
   type QueuePolicyOverrides,
   type ReadOnlyIssueTracker,
 } from "../core/issue-tracker.ts";
+import { gitHubSlugFromRemoteUrl } from "../core/local-profile.ts";
 import {
   formatQueuePreviewJson,
   parseTicketIdInput,
@@ -195,6 +197,17 @@ const redactSecrets = (text: string, env: Readonly<Record<string, string | undef
   return output;
 };
 
+/** The GitHub repository the current directory was cloned from, if git can tell. */
+const repoFromGitOrigin = async (cwd: string): Promise<string | undefined> => {
+  try {
+    const origin = await gitTry(["remote", "get-url", "origin"], { cwd });
+    return origin.code === 0 ? gitHubSlugFromRemoteUrl(origin.stdout) : undefined;
+  } catch {
+    // Git is not installed. The preview then reports that the repository is unknown.
+    return undefined;
+  }
+};
+
 export const runPreviewCommand = async (args: readonly string[], options: PreviewCliOptions = {}): Promise<CliResult> => {
   const cwd = options.cwd ?? process.cwd();
   const env = options.env ?? process.env;
@@ -237,6 +250,12 @@ export const runPreviewCommand = async (args: readonly string[], options: Previe
             tracker: { ...loadedConfig.config.tracker, type: parsed.trackerType },
           };
 
+    const knownRepo = parsed.repo ?? env.GITHUB_REPOSITORY ?? "";
+    const repo =
+      knownRepo === "" && options.tracker === undefined && effectiveConfig.tracker.type === "linear"
+        ? await repoFromGitOrigin(cwd)
+        : parsed.repo;
+
     const tracker: ReadOnlyIssueTracker =
       options.tracker ??
       createReadOnlyTrackerFromConfig({
@@ -244,7 +263,7 @@ export const runPreviewCommand = async (args: readonly string[], options: Previe
         cwd,
         env,
         policy,
-        ...(parsed.repo !== undefined ? { repo: parsed.repo } : {}),
+        ...(repo !== undefined ? { repo } : {}),
         ...(parsed.teamKey !== undefined ? { teamKey: parsed.teamKey } : {}),
         ...(parsed.directory !== undefined ? { directory: parsed.directory } : {}),
         ...(parsed.defaultBranch !== undefined ? { defaultBranch: { name: parsed.defaultBranch, sha: "0".repeat(40) } } : {}),

@@ -24,6 +24,7 @@ import {
 } from "./dependency-graph.ts";
 import {
   ACTIVE_TICKET_STAGES,
+  pullRepositoryOf,
   stageLabelFor,
   stagesOfLabels,
   trackedLabelsOf,
@@ -200,7 +201,7 @@ interface PullIndex {
 
 const indexPulls = (
   pulls: readonly PullRequestRecord[],
-  scope: string,
+  repository: string,
   branchPrefix: string,
   notes: string[],
 ): PullIndex => {
@@ -219,19 +220,18 @@ const indexPulls = (
   const mergedByTicket = new Map<TicketId, PullRequestRecord[]>();
   const factoryOpen: PullRequestRecord[] = [];
   const conflictingTickets = new Set<TicketId>();
-  const normalizedScope = scope.toLowerCase();
-  const isRepoSlugScope = /^[a-z0-9-]+\/[a-z0-9._-]+$/.test(normalizedScope);
+  const isRepoSlug = /^[a-z0-9-]+\/[a-z0-9._-]+$/.test(repository);
 
   for (const pr of [...all.values()].sort((a, b) => a.number - b.number)) {
     const ticketId = ticketIdOfBranch(pr.headRef, branchPrefix);
     if (ticketId === null) continue;
-    if (pr.headRepo !== null && pr.headRepo.toLowerCase() !== normalizedScope) {
+    if (pr.headRepo !== null && pr.headRepo.toLowerCase() !== repository) {
       if (pr.state === "open") {
         notes.push(`PR #${pr.number} uses the runner branch name ${pr.headRef} from another repository and is ignored.`);
       }
       continue;
     }
-    if (pr.headRepo === null && isRepoSlugScope) {
+    if (pr.headRepo === null && isRepoSlug) {
       if (pr.state === "open") {
         notes.push(`PR #${pr.number} uses the runner branch name ${pr.headRef} from an unknown repository and is ignored.`);
       }
@@ -865,7 +865,7 @@ export const previewQueue = (snapshot: QueueSnapshot): QueuePreview => {
 
   const pulls =
     snapshot.pulls.status === "loaded"
-      ? indexPulls(snapshot.pulls.value, snapshot.scope, policy.branchPrefix, reconciliation)
+      ? indexPulls(snapshot.pulls.value, pullRepositoryOf(snapshot), policy.branchPrefix, reconciliation)
       : null;
   const defaultName = snapshot.defaultBranch.status === "loaded" ? snapshot.defaultBranch.value.name : null;
   const stacks =

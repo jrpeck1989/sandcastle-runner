@@ -10,7 +10,7 @@
 import { errorMessage } from "./bounded-sandbox.ts";
 import type { TicketId } from "./dependency-graph.ts";
 import type { BaseRef } from "./issue-branch.ts";
-import { stagesOfLabels, type LabelVocabulary, type QueueSnapshot, type TrackedTicket } from "./issue-tracker.ts";
+import { pullRepositoryOf, stagesOfLabels, type LabelVocabulary, type QueueSnapshot, type TrackedTicket } from "./issue-tracker.ts";
 import { openRunnerPulls } from "./native-stacks.ts";
 import { ticketIdOfBranch, type PullRequestRecord } from "./pull-evidence.ts";
 
@@ -92,10 +92,10 @@ interface PlannedPull {
 const planCascade = (snapshot: QueueSnapshot, defaultBranch: string): readonly PlannedPull[] => {
   const open = openRunnerPulls(snapshot);
   const openByHead = new Map(open.map((pr) => [pr.headRef, pr]));
-  const scope = snapshot.scope.toLowerCase();
+  const repository = pullRepositoryOf(snapshot);
   const mergedByHead = new Map(
     (snapshot.pulls.status === "loaded" ? [...snapshot.pulls.value] : [])
-      .filter((pr) => pr.merged && pr.headRepo?.toLowerCase() === scope)
+      .filter((pr) => pr.merged && pr.headRepo?.toLowerCase() === repository)
       .sort((a, b) => a.number - b.number)
       .map((pr) => [pr.headRef, pr]),
   );

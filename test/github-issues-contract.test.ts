@@ -1,7 +1,7 @@
 import { createGitHubIssueTracker } from "../src/adapters/github-issues-tracker.ts";
 import { DEFAULT_QUEUE_POLICY } from "../src/core/issue-tracker.ts";
 import { runIssueTrackerContractTests } from "./contracts/issue-tracker-contract.ts";
-import { createFakeGitHub, TEST_MAIN_SHA, TEST_REPO, type FixtureIssue, type FixturePull } from "./helpers/fake-github.ts";
+import { contractPullFixtures, createFakeGitHub, TEST_MAIN_SHA, TEST_REPO, type FixtureIssue } from "./helpers/fake-github.ts";
 
 runIssueTrackerContractTests("github-issues", {
   supportsDirectionMismatch: true,
@@ -39,32 +39,7 @@ runIssueTrackerContractTests("github-issues", {
         : {}),
     }));
 
-    const pulls: FixturePull[] = (seed.pulls ?? []).map((p) => {
-      const baseSha = p.baseSha ?? TEST_MAIN_SHA;
-      return {
-        number: p.number,
-        issue: Number(p.ticketId),
-        headSha: p.headSha,
-        baseRef: p.baseRef ?? "main",
-        baseSha,
-        createdAt: p.createdAt,
-        checks: [
-          { name: "CI", conclusion: "success" },
-          ...(p.approved === true && policy.approval.appSlug !== null
-            ? [
-                {
-                  name: policy.approval.checkName,
-                  conclusion: "success",
-                  app: policy.approval.appSlug,
-                  externalId: `pr-${p.number}:${baseSha}`,
-                },
-              ]
-            : []),
-        ],
-      };
-    });
-
-    const fake = createFakeGitHub(issues, { repo: TEST_REPO, pulls, pageSize: 2 });
+    const fake = createFakeGitHub(issues, { repo: TEST_REPO, pulls: contractPullFixtures(seed.pulls, policy), pageSize: 2 });
     const tracker = createGitHubIssueTracker({
       repo: TEST_REPO,
       client: fake.client,

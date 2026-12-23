@@ -28,7 +28,7 @@ You need Node 24.11 or later. Use the same commit SHA your caller workflow pins 
 
 ```sh
 export SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN=...  # or SANDCASTLE_CLAUDE_API_KEY; the credential of each harness your roles use
-export GITHUB_TOKEN=...                # optional for non-GitHub trackers; opens the pull request
+export GITHUB_TOKEN=...                # optional for non-GitHub trackers; reads open pull requests and opens the new one
 sandcastle-runner run --profile local --ticket 42 --runtime docker
 ```
 
@@ -51,6 +51,14 @@ Things to know:
 - **After a crash,** run the same command again. State is kept in `~/.local/state/sandcastle-runner/` (or `$XDG_STATE_HOME`, or `--state-dir`).
 - **Your clone:** the runner fetches with `--prune` and keeps its own refs under `refs/factory/`. It does not touch your working tree, except for ticket files when you use the `local-markdown` tracker.
 - **Linux:** build the image with `--build-arg AGENT_UID=$(id -u) --build-arg AGENT_GID=$(id -g)`, so the container user owns the files it writes.
+
+### Linear tickets with code on GitHub
+
+Set both `LINEAR_API_KEY` and `GITHUB_TOKEN` (or `GH_TOKEN`). The runner then reads pull requests, checks, reviews, and stacks from GitHub, exactly as it does for GitHub Issues. Dependent tickets stack on approved pull requests in `branch` and `github-native` mode. You do not need `tracker.lightweightStack`.
+
+- **`preview` with only `LINEAR_API_KEY`** still works. It lists the pull requests as an evidence gap, so no ticket is shown as ready to start.
+- **`preview` finds the repository** from `--repo`, then `GITHUB_REPOSITORY`, then the `origin` remote.
+- **GitHub Actions** refuses to claim a ticket without a GitHub token and repository.
 
 ### Read-only mounts
 

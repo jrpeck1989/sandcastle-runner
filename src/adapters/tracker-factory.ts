@@ -15,13 +15,37 @@ import {
   type QueuePolicy,
   type ReadOnlyIssueTracker,
 } from "../core/issue-tracker.ts";
-import type { Evidence } from "../core/pull-evidence.ts";
+import { loaded, missing, type Evidence } from "../core/pull-evidence.ts";
 import { parseRepositorySlug } from "../core/queue-preview.ts";
 import { createGitHubHttpClient, createGitHubReadOnlyTransport } from "./github-http.ts";
 import { createGitHubIssueTracker, createReadOnlyGitHubIssueTracker } from "./github-issues-tracker.ts";
+import { createGitHubPullEvidenceReader, type PullEvidenceReader } from "./github-pull-evidence.ts";
 import { createLinearReadOnlyTransport, createLinearTransport } from "./linear-http.ts";
 import { createLinearIssueTracker, createReadOnlyLinearIssueTracker, type DefaultBranchRef } from "./linear-tracker.ts";
 import { createLocalMarkdownTracker, createReadOnlyLocalMarkdownTracker } from "./local-markdown-tracker.ts";
+
+type GitHubEvidenceAccess =
+  | { readonly ok: true; readonly read: PullEvidenceReader }
+  /** What the host environment lacks, as a phrase. */
+  | { readonly ok: false; readonly reason: string };
+
+/** GitHub pull request evidence for a tracker that is not GitHub Issues, when the environment gives access to it. */
+const gitHubEvidenceAccess = (options: {
+  readonly env: Readonly<Record<string, string | undefined>>;
+  readonly repo: string | undefined;
+  readonly fetchFn: typeof fetch | undefined;
+}): GitHubEvidenceAccess => {
+  const token = (options.env.GITHUB_TOKEN ?? options.env.GH_TOKEN ?? "").trim();
+  const repo = options.repo?.trim() ?? "";
+  if (token !== "" && repo !== "") {
+    return { ok: true, read: createGitHubPullEvidenceReader({ repo, get: createGitHubReadOnlyTransport(token, options.fetchFn) }) };
+  }
+  const lacks = [
+    ...(token === "" ? ["GITHUB_TOKEN or GH_TOKEN is not set"] : []),
+    ...(repo === "" ? ["no GitHub repository is known (pass --repo <owner/name> or set GITHUB_REPOSITORY)"] : []),
+  ];
+  return { ok: false, reason: `not read from GitHub: ${lacks.join(" and ")}` };
+};
 
 export interface ReadOnlyTrackerFactoryOptions {
   readonly config: Pick<ResolvedRunnerConfig, "tracker" | "stack">;
@@ -66,12 +90,26 @@ export const createReadOnlyTrackerFromConfig = (
         apiKey,
         options.fetchFn !== undefined ? { fetchFn: options.fetchFn } : {},
       );
+      const gitHub = gitHubEvidenceAccess({ env, repo: options.repo ?? env.GITHUB_REPOSITORY, fetchFn: options.fetchFn });
+      const { defaultBranch } = options;
+      const readPullEvidence: PullEvidenceReader | undefined = gitHub.ok
+        ? gitHub.read
+        : // Lightweight stacks are built from labels and branches, so they have no gap without pull requests.
+          policy.lightweightStack === true
+          ? undefined
+          : () =>
+              Promise.resolve({
+                defaultBranch: defaultBranch === undefined ? missing(gitHub.reason) : loaded(defaultBranch),
+                pulls: missing(gitHub.reason),
+                stacks: missing(gitHub.reason),
+              });
       return createReadOnlyLinearIssueTracker({
         ...(teamKey !== undefined ? { teamKey } : {}),
+        ...(readPullEvidence !== undefined ? { readPullEvidence } : {}),
         request,
         policy,
         doneLabel: resolveDoneLabel(config.tracker),
-        ...(options.defaultBranch !== undefined ? { defaultBranch: options.defaultBranch } : {}),
+        ...(defaultBranch !== undefined ? { defaultBranch } : {}),
       });
     }
 
@@ -93,7 +131,7 @@ export interface TrackerFactoryOptions {
   readonly env: Readonly<Record<string, string | undefined>>;
   readonly policy?: QueuePolicy;
   readonly repo?: string;
-  /** Read on every snapshot, so a run never works from a stale base. GitHub Issues reads its own. */
+  /** Read on every snapshot, so a run never works from a stale base. Unused when pull requests are read from GitHub, which reports its own. */
   readonly defaultBranch: () => Promise<Evidence<DefaultBranchRef>>;
   readonly fetchFn?: typeof fetch;
 }
@@ -115,8 +153,11 @@ export const createTrackerFromConfig = (options: TrackerFactoryOptions): IssueTr
       const apiKey = (env.LINEAR_API_KEY ?? "").trim();
       if (apiKey === "") throw new Error("Set LINEAR_API_KEY in the host environment.");
       const teamKey = (config.tracker.teamKey ?? env.LINEAR_TEAM_KEY ?? "").trim();
+      // A local run may work without GitHub access. A live CI stage has to refuse before it gets here.
+      const gitHub = gitHubEvidenceAccess({ env, repo: options.repo, fetchFn: options.fetchFn });
       return createLinearIssueTracker({
         ...(teamKey === "" ? {} : { teamKey }),
+        ...(gitHub.ok ? { readPullEvidence: gitHub.read } : {}),
         request: createLinearTransport(apiKey, options.fetchFn === undefined ? {} : { fetchFn: options.fetchFn }),
         policy,
         doneLabel: resolveDoneLabel(config.tracker),

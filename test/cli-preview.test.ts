@@ -2,6 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { git } from "../src/adapters/git.ts";
 import { runCliAsync } from "../src/cli/index.ts";
 import type { ReadOnlyIssueTracker } from "../src/core/issue-tracker.ts";
 import { DEFAULT_QUEUE_POLICY } from "../src/core/issue-tracker.ts";
@@ -9,6 +10,15 @@ import { loaded } from "../src/core/pull-evidence.ts";
 import type { QueuePreview } from "../src/core/queue-preview.ts";
 import { createFakeGitHub, TEST_MAIN_SHA, TEST_REPO } from "./helpers/fake-github.ts";
 import { createFakeLinearServer } from "./helpers/fake-linear.ts";
+import {
+  awaitingTicket,
+  createLinearOnGitHub,
+  GITHUB_TOKEN,
+  LINEAR_KEY,
+  queuedTicket,
+  REVIEW_APP,
+  runnerPull,
+} from "./helpers/linear-on-github.ts";
 
 describe("CLI preview subcommand", () => {
   const tempDirs: string[] = [];
@@ -381,6 +391,64 @@ describe("CLI preview subcommand", () => {
     expect(zeroFail.exitCode).toBe(1);
     expect(zeroFail.stderr).toMatch(/no linear teams/i);
     expect(zeroTeamFake.mutations).toEqual([]);
+  });
+
+  describe("against Linear tickets whose code is on GitHub", () => {
+    const changeRequest = { id: 1, state: "CHANGES_REQUESTED", commit: "3".repeat(40) };
+    const createWorld = () =>
+      createLinearOnGitHub(
+        [awaitingTicket("ENG-1"), queuedTicket("ENG-2", { blockedBy: ["ENG-1"] }), awaitingTicket("ENG-3")],
+        { pulls: [runnerPull(41, "ENG-1"), runnerPull(43, "ENG-3", { reviews: [changeRequest] })] },
+      );
+    const preview = (cwd: string, fetchFn: typeof fetch, env: Readonly<Record<string, string>>, ...args: readonly string[]) =>
+      runCliAsync(["preview", "--tracker", "linear", "--team", "ENG", "--review-app", REVIEW_APP, ...args], {
+        cwd,
+        env: { LINEAR_API_KEY: LINEAR_KEY, ...env },
+        fetchFn,
+      });
+
+    it.each(["branch", "github-native"])("shows stacks, approvals, and change requests in %s mode with zero mutations", async (mode) => {
+      const world = createWorld();
+
+      const result = await preview(makeTempDir(), world.fetchFn, { GITHUB_TOKEN }, "--repo", TEST_REPO, "--stack-mode", mode);
+
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).toContain("- PR #41: PR #41 (ENG-1)");
+      expect(result.stdout).toContain("PR #41 passed independent review and checks");
+      expect(result.stdout).toContain("extend PR #41 from factory/issue-ENG-1");
+      expect(result.stdout).toContain("**Next candidate:** ENG-3");
+      expect(result.stdout).toContain("maintainer requested changes on PR #43");
+      expect(result.stdout).not.toContain("Evidence gaps");
+      expect([...world.linear.mutations, ...world.github.mutations]).toEqual([]);
+    });
+
+    it("finds the repository from the git origin", async () => {
+      const dir = makeTempDir();
+      await git(["init", "--quiet"], { cwd: dir });
+      await git(["remote", "add", "origin", `git@github.com:${TEST_REPO}.git`], { cwd: dir });
+
+      const result = await preview(dir, createWorld().fetchFn, { GH_TOKEN: GITHUB_TOKEN }, "--json");
+
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect((JSON.parse(result.stdout) as QueuePreview).stacks).toHaveLength(2);
+    });
+
+    it.each([
+      ["no GitHub token or repository", {}, "GITHUB_TOKEN or GH_TOKEN is not set and no GitHub repository is known"],
+      ["no repository", { GITHUB_TOKEN }, "no GitHub repository is known"],
+      ["no GitHub token", { GITHUB_REPOSITORY: TEST_REPO }, "GITHUB_TOKEN or GH_TOKEN is not set"],
+    ])("reports an evidence gap with %s", async (_, env, reason) => {
+      const world = createWorld();
+
+      const result = await preview(makeTempDir(), world.fetchFn, env);
+
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(result.stdout).toContain("### Evidence gaps");
+      expect(result.stdout).toMatch(new RegExp(`Pull requests: not read from GitHub: .*${reason}`));
+      expect(result.stdout).toContain("ENG-2");
+      expect(result.stdout).toContain("**Next candidate:** none");
+      expect(world.github.requests).toEqual([]);
+    });
   });
 
   it("runs read-only preview against local-markdown ticket files without modifying disk", async () => {
