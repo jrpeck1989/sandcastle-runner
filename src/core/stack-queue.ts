@@ -13,8 +13,8 @@ import {
   type CheckpointStore,
 } from "./checkpoint.ts";
 import type { ResolvedRunnerConfig } from "./config-schema.ts";
-import { parseNumericIssueId, type FixBudget } from "./delivery-engine.ts";
-import { compareTicketIds, type TicketId } from "./dependency-graph.ts";
+import type { FixBudget } from "./delivery-engine.ts";
+import { compareTicketIds, isValidTicketId, type TicketId } from "./dependency-graph.ts";
 import { renderHandover } from "./implement-handover.ts";
 import type { BlockCode, BlockReason } from "./implement-outcome.ts";
 import type { BaseRef } from "./issue-branch.ts";
@@ -116,7 +116,7 @@ export interface StackSelectorDeps {
   readonly changeRequests: ChangeRequestReader;
   readonly restacker: BranchRestacker;
   /** True when the ticket's branch is already on the remote. */
-  readonly branchExists: (issue: number, base: BaseRef) => Promise<boolean>;
+  readonly branchExists: (ticketId: TicketId, base: BaseRef) => Promise<boolean>;
 }
 
 export interface StackSelector {
@@ -245,23 +245,21 @@ export const createStackSelector = (deps: StackSelectorDeps): StackSelector => {
       return index < 0 ? Number.MAX_SAFE_INTEGER : index;
     };
     const starts = preview.order
-      .flatMap(({ id, verdict }) =>
-        verdict.kind === "eligible" && verdict.action.kind === "start" && allowed(id) ? [{ id, base: verdict.action.base }] : [],
-      )
+      .filter(({ id }) => isValidTicketId(id) && allowed(id))
+      .flatMap(({ id, verdict }) => (verdict.kind === "eligible" && verdict.action.kind === "start" ? [{ id, base: verdict.action.base }] : []))
       .sort((a, b) => stackAge(a.base.stack) - stackAge(b.base.stack) || compareTicketIds(a.id, b.id));
     const [start] = starts;
     const ticket = snapshot.tickets.find((candidate) => candidate.id === start?.id);
-    const issue = start === undefined ? null : parseNumericIssueId(start.id);
-    if (start === undefined || ticket === undefined || issue === null) return null;
+    if (start === undefined || ticket === undefined) return null;
 
     let base: BaseRef = { branch: start.base.branch, sha: start.base.sha };
-    if (!(await deps.branchExists(issue, base))) return { ticket, base, head: null, request: null, resume: { kind: "engine" } };
+    if (!(await deps.branchExists(ticket.id, base))) return { ticket, base, head: null, request: null, resume: { kind: "engine" } };
 
     // An earlier run left a branch without a PR. Bring it onto the base chosen now before resuming it.
     const branch = branchForTicket(ticket.id, policy.branchPrefix);
     const before = await stateOf(ticket.id);
     const moved = await deps.restacker.restack({
-      issue,
+      ticketId: ticket.id,
       branch,
       baseBranch: base.branch,
       adoptUnrecorded: before.parked !== null,
@@ -433,7 +431,6 @@ export const createStackQueue = (deps: StackQueueDeps): StackQueue => {
         outcome: "blocked",
         ticketId: ticket.id,
         displayId: ticket.displayId,
-        issue: parseNumericIssueId(ticket.id) ?? 0,
         branch: branchForTicket(ticket.id, policy.branchPrefix),
         base,
         head,

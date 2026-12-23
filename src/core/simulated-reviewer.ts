@@ -322,12 +322,13 @@ export interface SimulatedPrWriterOptions {
   readonly modelId: string;
   readonly behaviour: PrWriterBehaviour;
   readonly displayId: string;
+  readonly branch: string;
   readonly title: string;
   readonly structuredOutputMode: StructuredOutputMode;
   readonly env: Readonly<Record<string, string>>;
 }
 
-const makeSimulatedMakeAPrBody = (displayId: string, extraClosingKeyword = false): string =>
+const makeSimulatedMakeAPrBody = (displayId: string, branch: string, extraClosingKeyword = false): string =>
   [
     "## Why",
     "",
@@ -346,7 +347,7 @@ const makeSimulatedMakeAPrBody = (displayId: string, extraClosingKeyword = false
     "",
     "## Test it yourself",
     "",
-    "About 2 minutes. Start with `git fetch origin && git checkout factory/issue-7`.",
+    `About 2 minutes. Start with \`git fetch origin && git checkout ${branch}\`.`,
     "",
     "### Command line",
     "",
@@ -366,7 +367,7 @@ const makeSimulatedMakeAPrBody = (displayId: string, extraClosingKeyword = false
 export const simulatedPrWriterCommand = (
   options: SimulatedPrWriterOptions,
 ): Extract<SandboxAgentSpec, { readonly kind: "command" }> => {
-  const { harness, modelId, behaviour, displayId, title, structuredOutputMode } = options;
+  const { harness, modelId, behaviour, displayId, branch, title, structuredOutputMode } = options;
   let text: string;
   let mutate = false;
   if (behaviour === "malformed") {
@@ -378,20 +379,20 @@ export const simulatedPrWriterCommand = (
         : JSON.stringify({ title: `${title} (${displayId})`, body: "## Summary\n\nMissing required make-a-pr sections." });
   } else if (behaviour === "mutate-branch") {
     mutate = true;
-    text = JSON.stringify({ title: `${title} (${displayId})`, body: makeSimulatedMakeAPrBody(displayId) });
+    text = JSON.stringify({ title: `${title} (${displayId})`, body: makeSimulatedMakeAPrBody(displayId, branch) });
   } else if (behaviour === "closing-keyword") {
-    const body = makeSimulatedMakeAPrBody(displayId, true);
+    const body = makeSimulatedMakeAPrBody(displayId, branch, true);
     text =
       structuredOutputMode === "tagged-json"
         ? `<pr-title>Closes ${displayId}: ${title}</pr-title>\n<pr-body>${body}</pr-body>`
         : JSON.stringify({ title: `Closes ${displayId}: ${title}`, body });
   } else if (behaviour === "valid-tags" || structuredOutputMode === "tagged-json") {
-    const body = makeSimulatedMakeAPrBody(displayId);
+    const body = makeSimulatedMakeAPrBody(displayId, branch);
     text = `<pr-title>${title} (${displayId})</pr-title>\n<pr-body>${body}</pr-body>`;
   } else {
     text = JSON.stringify({
       title: `${title} (${displayId})`,
-      body: makeSimulatedMakeAPrBody(displayId),
+      body: makeSimulatedMakeAPrBody(displayId, branch),
     });
   }
 

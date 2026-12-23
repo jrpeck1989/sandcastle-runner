@@ -5,7 +5,7 @@
  * modes. Pure: adapters read remote state and supply plain records.
  */
 import type { StackMode } from "./config-schema.ts";
-import type { TicketId } from "./dependency-graph.ts";
+import { isValidTicketId, type TicketId } from "./dependency-graph.ts";
 import { shortSha } from "./primitives.ts";
 
 /** Data read from a remote API, or why it could not be read. */
@@ -105,7 +105,6 @@ export const missingReviewAppHint = (config: Pick<ApprovalConfig, "missingAppHin
   config.missingAppHint ?? DEFAULT_MISSING_REVIEW_APP_HINT;
 
 export const DEFAULT_BRANCH_PREFIX = "factory/issue-";
-const VALID_TICKET_SUFFIX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 /** The branch name used for a ticket's PR. */
 export const branchForTicket = (ticketId: TicketId, branchPrefix: string = DEFAULT_BRANCH_PREFIX): string =>
@@ -115,7 +114,7 @@ export const branchForTicket = (ticketId: TicketId, branchPrefix: string = DEFAU
 export const ticketIdOfBranch = (ref: string, branchPrefix: string = DEFAULT_BRANCH_PREFIX): TicketId | null => {
   if (!ref.startsWith(branchPrefix)) return null;
   const suffix = ref.slice(branchPrefix.length);
-  return VALID_TICKET_SUFFIX.test(suffix) ? suffix : null;
+  return isValidTicketId(suffix) ? suffix : null;
 };
 
 const PASSING_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);

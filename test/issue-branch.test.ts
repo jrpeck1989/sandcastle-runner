@@ -28,24 +28,24 @@ const commit = (overrides: Partial<BranchCommit> & { message: string }): BranchC
 
 describe("factoryBranch and base record", () => {
   it("builds default and custom-prefix issue branch names", () => {
-    expect(factoryBranch(7)).toBe("factory/issue-7");
-    expect(factoryBranch(42, "sandcastle/issue-")).toBe("sandcastle/issue-42");
+    expect(factoryBranch("7")).toBe("factory/issue-7");
+    expect(factoryBranch("42", "sandcastle/issue-")).toBe("sandcastle/issue-42");
   });
 
   it("round-trips the issue, base branch, and base commit through a commit message", () => {
-    const record = { issue: 7, branch: "main", sha: MAIN };
+    const record = { ticketId: "7", branch: "main", sha: MAIN };
     const message = baseRecordMessage(record);
     expect(message.split("\n")[0]).toBe("Start factory work on #7");
     expect(message).toContain("Factory-Base-Branch: main");
     expect(message).toContain(`Factory-Base-Commit: ${MAIN}`);
     expect(parseBaseRecord(message)).toEqual(record);
-    expect(sameBaseRecord(record, { issue: 7, branch: "main", sha: MAIN })).toBe(true);
-    expect(sameBaseRecord(record, { issue: 8, branch: "main", sha: MAIN })).toBe(false);
+    expect(sameBaseRecord(record, { ticketId: "7", branch: "main", sha: MAIN })).toBe(true);
+    expect(sameBaseRecord(record, { ticketId: "8", branch: "main", sha: MAIN })).toBe(false);
     expect(sameBaseRecord(null, record)).toBe(false);
   });
 });
 
-const RECORD = { issue: 7, branch: "main", sha: MAIN };
+const RECORD = { ticketId: "7", branch: "main", sha: MAIN };
 const TRAILERS = `Factory-Issue: 7\nFactory-Base-Branch: main\nFactory-Base-Commit: ${MAIN}`;
 
 describe("parseBaseRecord", () => {
@@ -69,6 +69,102 @@ describe("parseBaseRecord", () => {
   ])("returns null for %s", (_name, message) => {
     expect(parseBaseRecord(message)).toBeNull();
   });
+});
+
+describe("full ticket IDs", () => {
+  const messageFor = (subject: string, trailer: string): string =>
+    [
+      `Start factory work on ${subject}`,
+      "",
+      "The factory branched from the base below. It stops, and overwrites",
+      "nothing, if a later run would choose a different base.",
+      "",
+      `Factory-Issue: ${trailer}`,
+      "Factory-Base-Branch: main",
+      `Factory-Base-Commit: ${MAIN}`,
+      "",
+    ].join("\n");
+
+  it.each([
+    ["a GitHub issue number, unchanged byte for byte", "250", "factory/issue-250", messageFor("#250", "250")],
+    ["a Linear identifier, with its team key", "ENG-250", "factory/issue-ENG-250", messageFor("ENG-250", "ENG-250")],
+  ])("names the branch and writes the base marker for %s", (_name, ticketId, branch, message) => {
+    expect(factoryBranch(ticketId)).toBe(branch);
+    expect(baseRecordMessage({ ticketId, branch: "main", sha: MAIN })).toBe(message);
+    expect(parseBaseRecord(message)).toEqual({ ticketId, branch: "main", sha: MAIN });
+  });
+
+  it.each([
+    ["a prefixed ID written like an issue number", messageFor("#ENG-250", "ENG-250")],
+    ["an issue number written like a prefixed ID", messageFor("250", "250")],
+    ["a subject that dropped the team key", messageFor("#250", "ENG-250")],
+    ["a subject for the same number in another team", messageFor("OPS-250", "ENG-250")],
+    ["an ID with a slash", messageFor("ENG/250", "ENG/250")],
+    ["an ID with a space", messageFor("ENG 250", "ENG 250")],
+    ["an ID that starts with punctuation", messageFor("-250", "-250")],
+    ["an ID that is too long", messageFor("R".repeat(65), "R".repeat(65))],
+    ["an ID git cannot use in a branch name", messageFor("ENG..250", "ENG..250")],
+  ])("reads no base marker from %s", (_name, message) => {
+    expect(parseBaseRecord(message)).toBeNull();
+  });
+
+  it.each(["", "#250", "ENG 250", "ENG/250", "-250", "ENG-250\nFactory-Issue: 7", "R".repeat(65), "ENG..250", "ENG.lock", "ENG."])(
+    "refuses to name a branch or write a base marker for the malformed ID %j",
+    (ticketId) => {
+      expect(() => factoryBranch(ticketId)).toThrow("not a valid ticket ID");
+      expect(() => baseRecordMessage({ ticketId, branch: "main", sha: MAIN })).toThrow("not a valid ticket ID");
+    },
+  );
+});
+
+describe.each(["7", "ENG-250"])("drift and tampering on the branch of ticket %s", (ticketId) => {
+  const branch = `factory/issue-${ticketId}`;
+  const record = { ticketId, branch: "main", sha: MAIN };
+  const base = { branch: "main", sha: MAIN };
+  const plan = (firstParentCommits: readonly BranchCommit[], overrides: Partial<BranchFacts> = {}, containsBase = true) =>
+    planBranch({
+      ticketId,
+      base,
+      baseTip: MAIN,
+      existing: {
+        tip: TIP,
+        containsBase,
+        assessment: assessBaseRecord({
+          base,
+          firstParentCommits,
+          allCommitsAfterBase: firstParentCommits,
+          tipContainsSelectedBase: containsBase,
+        }),
+      },
+      ...overrides,
+    });
+  const marker = commit({ message: baseRecordMessage(record) });
+
+  it("creates, then resumes, the branch with the full ID", () => {
+    expect(planBranch({ ticketId, base, baseTip: MAIN, existing: null })).toEqual({ kind: "create", ticketId, branch, base });
+    expect(plan([marker])).toEqual({ kind: "resume", ticketId, branch, base, tip: TIP });
+  });
+
+  it("blocks base drift, rewritten history, and a merge commit posing as the marker", () => {
+    expect(plan([marker], { base: { branch: "main", sha: MOVED }, baseTip: MOVED })).toMatchObject({ kind: "block", branch, code: "base-drift" });
+    expect(plan([marker], {}, false)).toMatchObject({ kind: "block", branch, code: "history-rewritten" });
+    expect(plan([{ ...marker, parents: [MAIN, OTHER] }])).toMatchObject({ kind: "block", branch, code: "base-record-forged" });
+    expect(plan([commit({ message: "Started by hand" })])).toMatchObject({ kind: "block", branch, code: "missing-base-record" });
+  });
+
+  it.each(["250", "OPS-250", "8"])("blocks a marker for ticket %s", (other) => {
+    const wrong = plan([commit({ message: baseRecordMessage({ ...record, ticketId: other }) })]);
+    expect(wrong).toMatchObject({ kind: "block", branch, code: "wrong-issue-record" });
+  });
+});
+
+it("names both tickets when a branch carries another ticket's marker", () => {
+  const reasonFor = (ticketId: string, other: string) => {
+    const found = planBranch(facts({ ticketId, existing: existing({ assessment: { status: "valid", record: { ...RECORD, ticketId: other } } }) }));
+    return found.kind === "block" ? found.reason : found.kind;
+  };
+  expect(reasonFor("7", "8")).toBe("factory/issue-7 carries a base record for #8, not #7");
+  expect(reasonFor("ENG-250", "250")).toBe("factory/issue-ENG-250 carries a base record for #250, not ENG-250");
 });
 
 describe("assessBaseRecord and merge-commit forgery rejection", () => {
@@ -145,7 +241,7 @@ describe("assessBaseRecord and merge-commit forgery rejection", () => {
     const forgedOnOld = commit({
       sha: FORGED_SHA,
       parents: [OLD_BASE],
-      message: baseRecordMessage({ issue: 7, branch: "main", sha: OLD_BASE }),
+      message: baseRecordMessage({ ticketId: "7", branch: "main", sha: OLD_BASE }),
     });
     const mergeCommit = commit({
       sha: TIP,
@@ -165,7 +261,7 @@ describe("assessBaseRecord and merge-commit forgery rejection", () => {
     const forgedSameSha = commit({
       sha: FORGED_SHA,
       parents: [MAIN],
-      message: baseRecordMessage({ issue: 7, branch: "wrong-branch", sha: MAIN }),
+      message: baseRecordMessage({ ticketId: "7", branch: "wrong-branch", sha: MAIN }),
     });
     const mergeCommit = commit({
       sha: TIP,
@@ -185,7 +281,7 @@ describe("assessBaseRecord and merge-commit forgery rejection", () => {
     const driftedRecord = commit({
       sha: RECORD_SHA,
       parents: [OLD_BASE],
-      message: baseRecordMessage({ issue: 7, branch: "main", sha: OLD_BASE }),
+      message: baseRecordMessage({ ticketId: "7", branch: "main", sha: OLD_BASE }),
     });
     const work = commit({ sha: TIP, parents: [RECORD_SHA], message: "Work commit" });
     const assessment = assessBaseRecord({
@@ -194,7 +290,7 @@ describe("assessBaseRecord and merge-commit forgery rejection", () => {
       allCommitsAfterBase: [driftedRecord, work],
       tipContainsSelectedBase: false,
     });
-    expect(assessment).toEqual({ status: "valid", record: { issue: 7, branch: "main", sha: OLD_BASE } });
+    expect(assessment).toEqual({ status: "valid", record: { ticketId: "7", branch: "main", sha: OLD_BASE } });
   });
 
   it("returns missing when the first commit is not a base record or there are no commits", () => {
@@ -218,7 +314,7 @@ describe("assessBaseRecord and merge-commit forgery rejection", () => {
 });
 
 const facts = (overrides: Partial<BranchFacts> = {}): BranchFacts => ({
-  issue: 7,
+  ticketId: "7",
   base: { branch: "main", sha: MAIN },
   baseTip: MAIN,
   existing: null,
@@ -227,14 +323,14 @@ const facts = (overrides: Partial<BranchFacts> = {}): BranchFacts => ({
 
 const existing = (overrides: Partial<NonNullable<BranchFacts["existing"]>> = {}): NonNullable<BranchFacts["existing"]> => ({
   tip: TIP,
-  assessment: { status: "valid", record: { issue: 7, branch: "main", sha: MAIN } },
+  assessment: { status: "valid", record: { ticketId: "7", branch: "main", sha: MAIN } },
   containsBase: true,
   ...overrides,
 });
 
 describe("planBranch", () => {
   it("creates factory/issue-<number> from the selected base when no branch exists", () => {
-    expect(planBranch(facts())).toEqual({ kind: "create", issue: 7, branch: "factory/issue-7", base: { branch: "main", sha: MAIN } });
+    expect(planBranch(facts())).toEqual({ kind: "create", ticketId: "7", branch: "factory/issue-7", base: { branch: "main", sha: MAIN } });
   });
 
   it("refuses without claiming when the base branch moved after selection", () => {
@@ -250,7 +346,7 @@ describe("planBranch", () => {
   it("resumes an existing branch whose recorded base matches the selected base", () => {
     expect(planBranch(facts({ existing: existing() }))).toEqual({
       kind: "resume",
-      issue: 7,
+      ticketId: "7",
       branch: "factory/issue-7",
       base: { branch: "main", sha: MAIN },
       tip: TIP,
@@ -287,7 +383,7 @@ describe("planBranch", () => {
       code: "missing-base-record",
     });
     expect(
-      planBranch(facts({ existing: existing({ assessment: { status: "valid", record: { issue: 8, branch: "main", sha: MAIN } } }) })),
+      planBranch(facts({ existing: existing({ assessment: { status: "valid", record: { ticketId: "8", branch: "main", sha: MAIN } } }) })),
     ).toMatchObject({ kind: "block", code: "wrong-issue-record" });
     expect(planBranch(facts({ existing: existing({ containsBase: false }) }))).toMatchObject({
       kind: "block",

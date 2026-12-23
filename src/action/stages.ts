@@ -72,7 +72,8 @@ import {
   type ConfigIssue,
   type ResolvedRunnerConfig,
 } from "../core/config-schema.ts";
-import { parseNumericIssueId, type RunTicketResult } from "../core/delivery-engine.ts";
+import type { RunTicketResult } from "../core/delivery-engine.ts";
+import { formatTicketId } from "../core/dependency-graph.ts";
 import { evaluateBranchProtection } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
@@ -386,7 +387,6 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
 
   if (mode === "simulated") {
     const ticketId = ticketInput ?? SIMULATED_ISSUE_ID;
-    const numericId = /^\d+$/.test(ticketId) ? Number(ticketId) : 1;
     const baseSha = await readHeadSha(cwd);
     const plan: DeliveryPlanRecord = {
       schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
@@ -396,8 +396,8 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       runId,
       shouldRun: true,
       ticketId,
-      displayId: /^\d+$/.test(ticketId) ? `#${ticketId}` : ticketId,
-      branch: factoryBranch(numericId),
+      displayId: formatTicketId(ticketId),
+      branch: factoryBranch(ticketId),
       baseBranch: defaultBranch,
       baseSha,
       policyDigest,
@@ -526,18 +526,10 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   }
   const comments = await tracker.readComments(selected.id);
 
-  const numericId = parseNumericIssueId(selected.id);
-  if (selected.action.kind !== "repair" && numericId === null) {
-    return {
-      exitCode: 1,
-      stdout: errorCommand(`Refused Plan & Claim: ticket ID "${selected.id}" does not contain a valid positive numeric issue identifier.`),
-      stderr: "",
-    };
-  }
   const branch =
     selected.action.kind === "repair"
       ? selected.action.branch
-      : factoryBranch(numericId as number, policy.branchPrefix);
+      : factoryBranch(selected.id, policy.branchPrefix);
   const defaultBranchRef =
     snapshot.defaultBranch.status === "loaded"
       ? snapshot.defaultBranch.value
@@ -1229,7 +1221,7 @@ const runStackStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliR
       number: num,
       state: "open" as const,
       merged: false,
-      headRef: factoryBranch(num),
+      headRef: factoryBranch(String(num)),
       headSha: "0".repeat(40),
     });
     const registrar: GitHubStackRegistrar = {

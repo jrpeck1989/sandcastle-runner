@@ -94,7 +94,7 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
     const line = await firstParentLine(`${baseTip}..${publishedTip}`);
     const records = line.flatMap((commit, index) => {
       const record = parseBaseRecord(commit.message);
-      return record?.issue === request.issue ? [{ commit, index, record }] : [];
+      return record?.ticketId === request.ticketId ? [{ commit, index, record }] : [];
     });
     const [found] = records;
     if (found === undefined || records.length !== 1 || found.commit.parents.length !== 1 || found.commit.parents[0] !== found.record.sha) return null;
@@ -187,7 +187,7 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
   const ownCommits = async (request: RestackRequest, tip: string, baseTip: string): Promise<OwnCommits> => {
     const range = `${baseTip}..${tip}`;
     const line = await firstParentLine(range);
-    const recordIndexes = line.flatMap((commit, index) => (parseBaseRecord(commit.message)?.issue === request.issue ? [index] : []));
+    const recordIndexes = line.flatMap((commit, index) => (parseBaseRecord(commit.message)?.ticketId === request.ticketId ? [index] : []));
     const [recordIndex] = recordIndexes;
 
     let commits: readonly BranchCommit[];
@@ -232,7 +232,7 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
   };
 
   const restack = async (request: RestackRequest): Promise<RestackResult> => {
-    const { branch, baseBranch, issue } = request;
+    const { branch, baseBranch, ticketId } = request;
     await run(["fetch", "--quiet", "--prune", "origin"]);
     const tip = await tipOf(`refs/remotes/origin/${branch}`);
     const baseTip = await tipOf(`refs/remotes/origin/${baseBranch}`);
@@ -255,7 +255,7 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
 
     let newTip = await git([...ORCHESTRATOR_IDENTITY, "commit-tree", `${baseTip}^{tree}`, "-p", baseTip], {
       ...inRepo,
-      stdin: baseRecordMessage({ issue, branch: baseBranch, sha: baseTip }),
+      stdin: baseRecordMessage({ ticketId, branch: baseBranch, sha: baseTip }),
     });
     for (const commit of own.commits) {
       const replayed = await replay(commit, newTip);

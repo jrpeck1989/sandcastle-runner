@@ -85,7 +85,7 @@ export const planStackWork = async (options: StackPlanOptions): Promise<StackPla
         return outcome;
       },
     },
-    branchExists: (issue) => remoteHasBranch(cwd, branchForTicket(String(issue), policy.branchPrefix), gitEnv),
+    branchExists: (ticketId) => remoteHasBranch(cwd, branchForTicket(ticketId, policy.branchPrefix), gitEnv),
   });
   const steps = await cascadeRestack({
     snapshot,

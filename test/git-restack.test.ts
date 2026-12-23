@@ -25,23 +25,23 @@ afterEach(() => {
   project.cleanup();
 });
 
-const branchOf = (issue: number) => `factory/issue-${issue}`;
+const branchOf = (ticket: number | string) => `factory/issue-${ticket}`;
 
 /** Starts an issue branch the way the factory does: one empty base-record commit on the base tip. */
-const startBranch = async (issue: number, baseBranch: string): Promise<string> => {
+const startBranch = async (ticket: number | string, baseBranch: string): Promise<string> => {
   const sha = await project.remoteTip(baseBranch);
   await project.gitAsPerson(["fetch", "--quiet", "origin"]);
   const record = await project.gitAsPerson(
     ["commit-tree", `${sha}^{tree}`, "-p", sha],
-    baseRecordMessage({ issue, branch: baseBranch, sha }),
+    baseRecordMessage({ ticketId: String(ticket), branch: baseBranch, sha }),
   );
-  await project.gitAsPerson(["push", "--quiet", "origin", `${record}:refs/heads/${branchOf(issue)}`]);
+  await project.gitAsPerson(["push", "--quiet", "origin", `${record}:refs/heads/${branchOf(ticket)}`]);
   return record;
 };
 
 const inRemote = (args: readonly string[]) => git(args, { cwd: project.remoteDir, env: project.gitEnv });
-const restack = (issue: number, baseBranch: string, adoptUnrecorded = false) =>
-  restacker.restack({ issue, branch: branchOf(issue), baseBranch, adoptUnrecorded });
+const restack = (ticket: number | string, baseBranch: string, adoptUnrecorded = false) =>
+  restacker.restack({ ticketId: String(ticket), branch: branchOf(ticket), baseBranch, adoptUnrecorded });
 
 /** Issue 1 on main and issue 2 stacked on it, each with one real commit. */
 const stackOfTwo = async (): Promise<{ readonly childTip: string }> => {
@@ -66,7 +66,7 @@ describe("createGitRestacker", { timeout: 60_000 }, () => {
   it("moves nothing when it may only read, but still recognises a branch that is up to date", async () => {
     const { childTip } = await stackOfTwo();
     const reader = createGitRestacker({ repoDir: project.repoDir, gitEnv: project.gitEnv, readOnly: true });
-    const request = { issue: 2, branch: branchOf(2), baseBranch: branchOf(1), adoptUnrecorded: false };
+    const request = { ticketId: "2", branch: branchOf(2), baseBranch: branchOf(1), adoptUnrecorded: false };
     expect(await reader.restack(request)).toMatchObject({ status: "up-to-date", tip: childTip });
 
     await project.pushAsPerson(branchOf(1), "one.txt", "one, revised\n");
@@ -86,7 +86,7 @@ describe("createGitRestacker", { timeout: 60_000 }, () => {
     expect(result).toMatchObject({ status: "restacked", oldTip: childTip, newTip, baseSha: parentTip });
     const commits = await project.remoteLog(branchOf(2), parentTip);
     expect(commits.map((commit) => commit.subject)).toEqual(["Change two.txt by hand", "Start factory work on #2"]);
-    expect(parseBaseRecord(commits[1]?.message ?? "")).toEqual({ issue: 2, branch: branchOf(1), sha: parentTip });
+    expect(parseBaseRecord(commits[1]?.message ?? "")).toEqual({ ticketId: "2", branch: branchOf(1), sha: parentTip });
     expect(await inRemote(["show", `${newTip}:one.txt`])).toBe("one, revised");
     expect(await inRemote(["show", `${newTip}:two.txt`])).toBe("two");
     expect(await inRemote(["log", "-1", "--format=%an <%ae>", newTip])).toBe("A Maintainer <maintainer@example.invalid>");
@@ -114,7 +114,7 @@ describe("createGitRestacker", { timeout: 60_000 }, () => {
     expect(await restack(2, "main")).toMatchObject({ status: "restacked" });
     const commits = await project.remoteLog(branchOf(2), trunk);
     expect(commits).toHaveLength(2);
-    expect(parseBaseRecord(commits[1]?.message ?? "")).toEqual({ issue: 2, branch: "main", sha: trunk });
+    expect(parseBaseRecord(commits[1]?.message ?? "")).toEqual({ ticketId: "2", branch: "main", sha: trunk });
   });
 
   it("pushes nothing on a conflict and names the commit and files", async () => {
@@ -204,12 +204,63 @@ describe("createGitRestacker", { timeout: 60_000 }, () => {
     const tip = await project.remoteTip(branchOf(1));
     const forged = await project.gitAsPerson(
       ["commit-tree", `${tip}^{tree}`, "-p", tip],
-      baseRecordMessage({ issue: 1, branch: "main", sha: tip }),
+      baseRecordMessage({ ticketId: "1", branch: "main", sha: tip }),
     );
     await project.gitAsPerson(["push", "--quiet", "origin", `${forged}:${branchOf(1)}`]);
     await project.pushAsPerson("main", "trunk.txt", "moved\n");
 
     expect(await restack(1, "main")).toMatchObject({ status: "refused", tip: forged });
+  });
+});
+
+describe("a stack of prefixed tickets", { timeout: 60_000 }, () => {
+  const stackOfPrefixed = async (): Promise<string> => {
+    await startBranch("ENG-250", "main");
+    await project.pushAsPerson(branchOf("ENG-250"), "one.txt", "one\n");
+    await startBranch("ENG-251", branchOf("ENG-250"));
+    return project.pushAsPerson(branchOf("ENG-251"), "two.txt", "two\n");
+  };
+
+  it("replays a child onto its moved parent and keeps the full ID in the marker", async () => {
+    const childTip = await stackOfPrefixed();
+    const parentTip = await project.pushAsPerson(branchOf("ENG-250"), "one.txt", "one, revised\n");
+
+    const result = await restack("ENG-251", branchOf("ENG-250"));
+
+    expect(result).toMatchObject({
+      status: "restacked",
+      oldTip: childTip,
+      baseSha: parentTip,
+      recoveryBranch: `factory/recovery/factory-issue-ENG-251/restack-${childTip.slice(0, 7)}`,
+    });
+    const commits = await project.remoteLog(branchOf("ENG-251"), parentTip);
+    expect(commits.map((commit) => commit.subject)).toEqual(["Change two.txt by hand", "Start factory work on ENG-251"]);
+    expect(parseBaseRecord(commits[1]?.message ?? "")).toEqual({ ticketId: "ENG-251", branch: branchOf("ENG-250"), sha: parentTip });
+    expect(await restack("ENG-251", branchOf("ENG-250"))).toMatchObject({ status: "up-to-date" });
+  });
+
+  it("restores the marker after GitHub merged the parent and rebased the child", async () => {
+    const publishedTip = await stackOfPrefixed();
+    await git(["fetch", "--quiet", "origin"], { cwd: project.repoDir, env: project.gitEnv });
+    await savePublishedHead({ cwd: project.repoDir, env: project.gitEnv, remote: "origin", branch: branchOf("ENG-251"), sha: publishedTip });
+    const trunk = await mergeOnGitHub(project, branchOf("ENG-250"), "squash");
+    await rebaseLikeGitHub(project, branchOf("ENG-251"), branchOf("ENG-250"), "main");
+
+    expect(await restack("ENG-251", "main")).toMatchObject({ status: "restacked", baseSha: trunk });
+    const commits = await project.remoteLog(branchOf("ENG-251"), trunk);
+    expect(commits.map((commit) => commit.subject)).toEqual(["Change two.txt by hand", "Start factory work on ENG-251"]);
+  });
+
+  it.each(["251", "OPS-251"])("refuses a branch whose marker names ticket %s, which only shares the number", async (other) => {
+    await startBranch(other, "main");
+    const tip = await project.pushAsPerson(branchOf(other), "two.txt", "two\n");
+    await project.gitAsPerson(["push", "--quiet", "origin", `${tip}:refs/heads/${branchOf("ENG-251")}`]);
+    await project.pushAsPerson("main", "trunk.txt", "moved\n");
+
+    const result = await restack("ENG-251", "main");
+    expect(result).toMatchObject({ status: "refused", tip });
+    expect(result.status === "refused" ? result.detail : "").toMatch(/no base record for this ticket/);
+    expect(await project.remoteTip(branchOf("ENG-251"))).toBe(tip);
   });
 });
 
@@ -252,7 +303,7 @@ describe("a branch GitHub rebased after its parent merged, which drops the base 
     const moves: unknown[] = [];
 
     const result = await createGitRestacker({ repoDir: fresh, gitEnv: project.gitEnv }).restack({
-      issue: 2, branch: branchOf(2), baseBranch: "main", adoptUnrecorded: false,
+      ticketId: "2", branch: branchOf(2), baseBranch: "main", adoptUnrecorded: false,
       beforePush: (move) => { moves.push(move); return Promise.resolve(); },
     });
 
@@ -261,7 +312,7 @@ describe("a branch GitHub rebased after its parent merged, which drops the base 
     expect(moves).toEqual([{ oldTip: rebased, newTip, publishedTip }]);
     const commits = await project.remoteLog(branchOf(2), trunk);
     expect(commits.map((commit) => commit.subject)).toEqual(["Change two.txt by hand", "Start factory work on #2"]);
-    expect(parseBaseRecord(commits[1]?.message ?? "")).toEqual({ issue: 2, branch: "main", sha: trunk });
+    expect(parseBaseRecord(commits[1]?.message ?? "")).toEqual({ ticketId: "2", branch: "main", sha: trunk });
     if (result.status !== "restacked") throw new Error("expected a restack");
     expect(await project.remoteTip(result.recoveryBranch)).toBe(rebased);
     // The moved commits are now the last published ones, so the next merge below can be verified too.
@@ -275,7 +326,7 @@ describe("a branch GitHub rebased after its parent merged, which drops the base 
     const refs = await inRemote(["for-each-ref"]);
     const reader = createGitRestacker({ repoDir: project.repoDir, gitEnv: project.gitEnv, readOnly: true });
 
-    expect(await reader.restack({ issue: 2, branch: branchOf(2), baseBranch: "main", adoptUnrecorded: false })).toMatchObject({ status: "failed" });
+    expect(await reader.restack({ ticketId: "2", branch: branchOf(2), baseBranch: "main", adoptUnrecorded: false })).toMatchObject({ status: "failed" });
     expect(await inRemote(["for-each-ref"])).toBe(refs);
   });
 

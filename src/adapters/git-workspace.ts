@@ -290,16 +290,16 @@ export const gitWorkspace = (options: GitWorkspaceOptions): GitWorkspace => {
   };
 
   return {
-    inspect: async (issue, base) => {
+    inspect: async (ticketId, base) => {
       await git([...ORCHESTRATOR_GIT_FLAGS, "fetch", "--prune", REMOTE], inRepo);
-      const branch = factoryBranch(issue, options.branchPrefix);
+      const branch = factoryBranch(ticketId, options.branchPrefix);
       const tip = await tipOf(remoteRef(branch));
       const baseTip = await tipOf(remoteRef(base.branch));
       const branchPrefixField = options.branchPrefix === undefined ? {} : { branchPrefix: options.branchPrefix };
-      if (tip === null) return { issue, ...branchPrefixField, base, baseTip, existing: null };
+      if (tip === null) return { ticketId, ...branchPrefixField, base, baseTip, existing: null };
       const assessment = await assessRecord(tip, base);
       const containsBase = assessment.status === "valid" && (await isAncestor(assessment.record.sha, tip));
-      return { issue, ...branchPrefixField, base, baseTip, existing: { tip, assessment, containsBase } };
+      return { ticketId, ...branchPrefixField, base, baseTip, existing: { tip, assessment, containsBase } };
     },
 
     open: async (plan) => {
@@ -339,7 +339,7 @@ export const gitWorkspace = (options: GitWorkspaceOptions): GitWorkspace => {
                 recordMatches:
                   keptAssessment !== null &&
                   keptAssessment.status === "valid" &&
-                  sameBaseRecord(keptAssessment.record, { issue: plan.issue, ...base }),
+                  sameBaseRecord(keptAssessment.record, { ticketId: plan.ticketId, ...base }),
               },
       });
       if (start.kind === "stop") throw new Error(start.reason);
@@ -351,7 +351,7 @@ export const gitWorkspace = (options: GitWorkspaceOptions): GitWorkspace => {
         if (start.needsBaseRecordCommit) {
           startTip = await git([...ORCHESTRATOR_IDENTITY, "commit-tree", `${base.sha}^{tree}`, "-p", base.sha], {
             ...inRepo,
-            stdin: baseRecordMessage({ issue: plan.issue, ...base }),
+            stdin: baseRecordMessage({ ticketId: plan.ticketId, ...base }),
           });
         }
         await git([...ORCHESTRATOR_GIT_FLAGS, "push", REMOTE, `${startTip}:refs/heads/${branch}`], inRepo);

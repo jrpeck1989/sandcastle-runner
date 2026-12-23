@@ -7591,18 +7591,148 @@ ${tail}`}`
   };
 };
 
+// src/core/dependency-graph.ts
+var TICKET_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+var REFUSED_BY_GIT = /\.\.|\.$|\.lock$/;
+var isValidTicketId = (value2) => TICKET_ID_PATTERN.test(value2) && !REFUSED_BY_GIT.test(value2);
+var formatTicketId = (ticketId) => /^[0-9]+$/.test(ticketId) ? `#${ticketId}` : ticketId;
+var PURE_INT = /^[0-9]+$/;
+var PREFIXED_INT = /^([A-Za-z][A-Za-z0-9_-]*?)-([0-9]+)$/;
+var compareTicketIds = (a2, b) => {
+  if (a2 === b) return 0;
+  const aInt = PURE_INT.test(a2);
+  const bInt = PURE_INT.test(b);
+  if (aInt && bInt) return Number(a2) - Number(b) || a2.localeCompare(b);
+  if (aInt !== bInt) return aInt ? -1 : 1;
+  const aPrefixed = PREFIXED_INT.exec(a2);
+  const bPrefixed = PREFIXED_INT.exec(b);
+  if (aPrefixed !== null && bPrefixed !== null) {
+    const prefixDiff = (aPrefixed[1] ?? "").localeCompare(bPrefixed[1] ?? "");
+    if (prefixDiff !== 0) return prefixDiff;
+    const numDiff = Number(aPrefixed[2]) - Number(bPrefixed[2]);
+    if (numDiff !== 0) return numDiff;
+  }
+  return a2.localeCompare(b);
+};
+var sameScopeOpenIds = (list) => list.status === "loaded" ? list.items.filter((item) => item.externalScope === null && item.state === "open").map((item) => item.id) : [];
+var sameScopeIds = (list) => new Set(list.status === "loaded" ? list.items.filter((item) => item.externalScope === null).map((item) => item.id) : []);
+var findDirectionMismatches = (byId) => {
+  const mismatches = /* @__PURE__ */ new Map();
+  const add5 = (dependant, blocker) => {
+    const list = mismatches.get(dependant) ?? [];
+    if (!list.includes(blocker)) {
+      list.push(blocker);
+      list.sort(compareTicketIds);
+    }
+    mismatches.set(dependant, list);
+  };
+  for (const ticket of byId.values()) {
+    if (ticket.state !== "open") continue;
+    for (const dependant of sameScopeIds(ticket.blocking)) {
+      const other = byId.get(dependant);
+      if (other?.blockedBy.status === "loaded" && !sameScopeIds(other.blockedBy).has(ticket.id)) {
+        add5(dependant, ticket.id);
+      }
+    }
+    for (const blocker of sameScopeIds(ticket.blockedBy)) {
+      const other = byId.get(blocker);
+      if (other?.state === "open" && other.blocking.status === "loaded" && !sameScopeIds(other.blocking).has(ticket.id)) {
+        add5(ticket.id, blocker);
+      }
+    }
+  }
+  return mismatches;
+};
+var buildDependencyGraph = (byId) => {
+  const graph = /* @__PURE__ */ new Map();
+  const openIds = [...byId.values()].filter((ticket) => ticket.state === "open").map((ticket) => ticket.id);
+  for (const id3 of openIds) graph.set(id3, /* @__PURE__ */ new Set());
+  for (const id3 of openIds) {
+    const ticket = byId.get(id3);
+    if (ticket === void 0) continue;
+    for (const blocker of sameScopeOpenIds(ticket.blockedBy)) {
+      graph.get(blocker)?.add(id3);
+    }
+    for (const dependant of sameScopeOpenIds(ticket.blocking)) {
+      if (graph.has(dependant)) graph.get(id3)?.add(dependant);
+    }
+  }
+  return graph;
+};
+var findDependencyCycles = (graph) => {
+  let counter6 = 0;
+  const index = /* @__PURE__ */ new Map();
+  const low = /* @__PURE__ */ new Map();
+  const stack = [];
+  const onStack = /* @__PURE__ */ new Set();
+  const cycles = [];
+  const visit = (node) => {
+    index.set(node, counter6);
+    low.set(node, counter6);
+    counter6 += 1;
+    stack.push(node);
+    onStack.add(node);
+    for (const next4 of [...graph.get(node) ?? []].sort(compareTicketIds)) {
+      if (!index.has(next4)) {
+        visit(next4);
+        low.set(node, Math.min(low.get(node) ?? counter6, low.get(next4) ?? counter6));
+      } else if (onStack.has(next4)) {
+        low.set(node, Math.min(low.get(node) ?? counter6, index.get(next4) ?? counter6));
+      }
+    }
+    if (low.get(node) !== index.get(node)) return;
+    const component = [];
+    for (; ; ) {
+      const member = stack.pop();
+      if (member === void 0) break;
+      onStack.delete(member);
+      component.push(member);
+      if (member === node) break;
+    }
+    if (component.length > 1 || graph.get(node)?.has(node) === true) {
+      cycles.push(component.sort(compareTicketIds));
+    }
+  };
+  for (const node of [...graph.keys()].sort(compareTicketIds)) {
+    if (!index.has(node)) visit(node);
+  }
+  return cycles.sort((a2, b) => compareTicketIds(a2[0] ?? "", b[0] ?? ""));
+};
+var topologicalSortTickets = (graph) => {
+  const indegree = new Map([...graph.keys()].map((id3) => [id3, 0]));
+  for (const dependants of graph.values()) {
+    for (const dependant of dependants) {
+      indegree.set(dependant, (indegree.get(dependant) ?? 0) + 1);
+    }
+  }
+  const ready = [...indegree].filter(([, count4]) => count4 === 0).map(([id3]) => id3);
+  const order = [];
+  while (ready.length > 0) {
+    ready.sort(compareTicketIds);
+    const node = ready.shift();
+    if (node === void 0) break;
+    order.push(node);
+    for (const dependant of graph.get(node) ?? []) {
+      const remaining = (indegree.get(dependant) ?? 0) - 1;
+      indegree.set(dependant, remaining);
+      if (remaining === 0) ready.push(dependant);
+    }
+  }
+  const placed = new Set(order);
+  return [...order, ...[...graph.keys()].filter((id3) => !placed.has(id3)).sort(compareTicketIds)];
+};
+
 // src/core/pull-evidence.ts
 var loaded = (value2) => ({ status: "loaded", value: value2 });
 var missing = (reason) => ({ status: "missing", reason });
 var DEFAULT_MISSING_REVIEW_APP_HINT = "--review-app / SANDCASTLE_REVIEW_APP";
 var missingReviewAppHint = (config2) => config2.missingAppHint ?? DEFAULT_MISSING_REVIEW_APP_HINT;
 var DEFAULT_BRANCH_PREFIX = "factory/issue-";
-var VALID_TICKET_SUFFIX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 var branchForTicket = (ticketId, branchPrefix = DEFAULT_BRANCH_PREFIX) => `${branchPrefix}${ticketId}`;
 var ticketIdOfBranch = (ref, branchPrefix = DEFAULT_BRANCH_PREFIX) => {
   if (!ref.startsWith(branchPrefix)) return null;
   const suffix = ref.slice(branchPrefix.length);
-  return VALID_TICKET_SUFFIX.test(suffix) ? suffix : null;
+  return isValidTicketId(suffix) ? suffix : null;
 };
 var PASSING_CONCLUSIONS = /* @__PURE__ */ new Set(["success", "neutral", "skipped"]);
 var TRUSTED_ASSOCIATIONS = /* @__PURE__ */ new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
@@ -7886,16 +8016,20 @@ var buildStacks = (factoryPulls, nativeStacks, defaultBranch, allPulls, stackMod
 };
 
 // src/core/issue-branch.ts
-var factoryBranch = (issue, prefix = DEFAULT_BRANCH_PREFIX) => `${prefix}${String(issue)}`;
-var TRAILER = { issue: "Factory-Issue", branch: "Factory-Base-Branch", sha: "Factory-Base-Commit" };
-var subjectFor = (issue) => `Start factory work on #${String(issue)}`;
+var requireTicketId = (ticketId) => {
+  if (!isValidTicketId(ticketId)) throw new Error(`${JSON.stringify(ticketId)} is not a valid ticket ID`);
+  return ticketId;
+};
+var factoryBranch = (ticketId, prefix) => branchForTicket(requireTicketId(ticketId), prefix);
+var TRAILER = { ticketId: "Factory-Issue", branch: "Factory-Base-Branch", sha: "Factory-Base-Commit" };
+var subjectFor = (ticketId) => `Start factory work on ${formatTicketId(ticketId)}`;
 var baseRecordMessage = (record) => [
-  subjectFor(record.issue),
+  subjectFor(requireTicketId(record.ticketId)),
   "",
   "The factory branched from the base below. It stops, and overwrites",
   "nothing, if a later run would choose a different base.",
   "",
-  `${TRAILER.issue}: ${String(record.issue)}`,
+  `${TRAILER.ticketId}: ${record.ticketId}`,
   `${TRAILER.branch}: ${record.branch}`,
   `${TRAILER.sha}: ${record.sha}`,
   ""
@@ -7911,15 +8045,15 @@ var parseBaseRecord = (message) => {
     const values = trailers.filter((line) => line.startsWith(`${name}: `)).map((line) => line.slice(name.length + 2).trim());
     return values.length === 1 ? values[0] ?? null : null;
   };
-  const issue = field(TRAILER.issue);
+  const ticketId = field(TRAILER.ticketId);
   const branch = field(TRAILER.branch);
   const sha = field(TRAILER.sha);
-  if (issue === null || branch === null || sha === null) return null;
-  if (!/^[1-9]\d{0,8}$/.test(issue) || !/^[0-9a-f]{40}$/.test(sha) || /\s/.test(branch)) return null;
-  if (lines[0] !== subjectFor(issue)) return null;
-  return { issue: Number(issue), branch, sha };
+  if (ticketId === null || branch === null || sha === null) return null;
+  if (!isValidTicketId(ticketId) || !/^[0-9a-f]{40}$/.test(sha) || /\s/.test(branch)) return null;
+  if (lines[0] !== subjectFor(ticketId)) return null;
+  return { ticketId, branch, sha };
 };
-var sameBaseRecord = (a2, b) => a2 !== null && a2.issue === b.issue && a2.branch === b.branch && a2.sha === b.sha;
+var sameBaseRecord = (a2, b) => a2 !== null && a2.ticketId === b.ticketId && a2.branch === b.branch && a2.sha === b.sha;
 var assessBaseRecord = ({
   base,
   firstParentCommits,
@@ -7969,7 +8103,7 @@ var assessBaseRecord = ({
 };
 var planBranch = (facts) => {
   const { base, baseTip, existing } = facts;
-  const branch = factoryBranch(facts.issue, facts.branchPrefix);
+  const branch = factoryBranch(facts.ticketId, facts.branchPrefix);
   if (baseTip === null) {
     return { kind: "refuse", reason: `the base branch ${base.branch} no longer exists on the remote` };
   }
@@ -7979,7 +8113,7 @@ var planBranch = (facts) => {
       reason: `the base branch ${base.branch} moved from ${shortSha(base.sha)} to ${shortSha(baseTip)} after it was selected; run again to pick up the new base`
     };
   }
-  if (existing === null) return { kind: "create", issue: facts.issue, branch, base };
+  if (existing === null) return { kind: "create", ticketId: facts.ticketId, branch, base };
   const block2 = (code, reason) => ({ kind: "block", branch, code, reason });
   if (existing.assessment.status === "forged") {
     return block2(
@@ -7994,10 +8128,10 @@ var planBranch = (facts) => {
     );
   }
   const { record } = existing.assessment;
-  if (record.issue !== facts.issue) {
+  if (record.ticketId !== facts.ticketId) {
     return block2(
       "wrong-issue-record",
-      `${branch} carries a base record for #${String(record.issue)}, not #${String(facts.issue)}`
+      `${branch} carries a base record for ${formatTicketId(record.ticketId)}, not ${formatTicketId(facts.ticketId)}`
     );
   }
   if (record.branch !== base.branch || record.sha !== base.sha) {
@@ -8012,7 +8146,7 @@ var planBranch = (facts) => {
       `${branch} does not contain its recorded base commit ${shortSha(record.sha)}; its history was rewritten`
     );
   }
-  return { kind: "resume", issue: facts.issue, branch, base, tip: existing.tip };
+  return { kind: "resume", ticketId: facts.ticketId, branch, base, tip: existing.tip };
 };
 var classifyAgentBranch = (facts) => {
   const { expectedBranch, startTip, expectedBranchTip, headBranch, headTip, keepsStartFirstParent } = facts;
@@ -11117,16 +11251,16 @@ var gitWorkspace = (options) => {
     }
   };
   return {
-    inspect: async (issue, base) => {
+    inspect: async (ticketId, base) => {
       await git([...ORCHESTRATOR_GIT_FLAGS, "fetch", "--prune", REMOTE], inRepo);
-      const branch = factoryBranch(issue, options.branchPrefix);
+      const branch = factoryBranch(ticketId, options.branchPrefix);
       const tip = await tipOf2(remoteRef(branch));
       const baseTip = await tipOf2(remoteRef(base.branch));
       const branchPrefixField = options.branchPrefix === void 0 ? {} : { branchPrefix: options.branchPrefix };
-      if (tip === null) return { issue, ...branchPrefixField, base, baseTip, existing: null };
+      if (tip === null) return { ticketId, ...branchPrefixField, base, baseTip, existing: null };
       const assessment = await assessRecord(tip, base);
       const containsBase = assessment.status === "valid" && await isAncestor(assessment.record.sha, tip);
-      return { issue, ...branchPrefixField, base, baseTip, existing: { tip, assessment, containsBase } };
+      return { ticketId, ...branchPrefixField, base, baseTip, existing: { tip, assessment, containsBase } };
     },
     open: async (plan) => {
       const { branch, base } = plan;
@@ -11155,7 +11289,7 @@ var gitWorkspace = (options) => {
           tip: kept,
           onRemote: await isAncestor(kept, remoteStart),
           extendsRemote: await isAncestor(remoteStart, kept),
-          recordMatches: keptAssessment !== null && keptAssessment.status === "valid" && sameBaseRecord(keptAssessment.record, { issue: plan.issue, ...base })
+          recordMatches: keptAssessment !== null && keptAssessment.status === "valid" && sameBaseRecord(keptAssessment.record, { ticketId: plan.ticketId, ...base })
         }
       });
       if (start3.kind === "stop") throw new Error(start3.reason);
@@ -11166,7 +11300,7 @@ var gitWorkspace = (options) => {
         if (start3.needsBaseRecordCommit) {
           startTip = await git([...ORCHESTRATOR_IDENTITY, "commit-tree", `${base.sha}^{tree}`, "-p", base.sha], {
             ...inRepo,
-            stdin: baseRecordMessage({ issue: plan.issue, ...base })
+            stdin: baseRecordMessage({ ticketId: plan.ticketId, ...base })
           });
         }
         await git([...ORCHESTRATOR_GIT_FLAGS, "push", REMOTE, `${startTip}:refs/heads/${branch}`], inRepo);
@@ -12099,133 +12233,6 @@ var readGitHubBranchProtection = async (options) => {
     classic,
     rulesets
   };
-};
-
-// src/core/dependency-graph.ts
-var PURE_INT = /^[0-9]+$/;
-var PREFIXED_INT = /^([A-Za-z][A-Za-z0-9_-]*?)-([0-9]+)$/;
-var compareTicketIds = (a2, b) => {
-  if (a2 === b) return 0;
-  const aInt = PURE_INT.test(a2);
-  const bInt = PURE_INT.test(b);
-  if (aInt && bInt) return Number(a2) - Number(b) || a2.localeCompare(b);
-  if (aInt !== bInt) return aInt ? -1 : 1;
-  const aPrefixed = PREFIXED_INT.exec(a2);
-  const bPrefixed = PREFIXED_INT.exec(b);
-  if (aPrefixed !== null && bPrefixed !== null) {
-    const prefixDiff = (aPrefixed[1] ?? "").localeCompare(bPrefixed[1] ?? "");
-    if (prefixDiff !== 0) return prefixDiff;
-    const numDiff = Number(aPrefixed[2]) - Number(bPrefixed[2]);
-    if (numDiff !== 0) return numDiff;
-  }
-  return a2.localeCompare(b);
-};
-var sameScopeOpenIds = (list) => list.status === "loaded" ? list.items.filter((item) => item.externalScope === null && item.state === "open").map((item) => item.id) : [];
-var sameScopeIds = (list) => new Set(list.status === "loaded" ? list.items.filter((item) => item.externalScope === null).map((item) => item.id) : []);
-var findDirectionMismatches = (byId) => {
-  const mismatches = /* @__PURE__ */ new Map();
-  const add5 = (dependant, blocker) => {
-    const list = mismatches.get(dependant) ?? [];
-    if (!list.includes(blocker)) {
-      list.push(blocker);
-      list.sort(compareTicketIds);
-    }
-    mismatches.set(dependant, list);
-  };
-  for (const ticket of byId.values()) {
-    if (ticket.state !== "open") continue;
-    for (const dependant of sameScopeIds(ticket.blocking)) {
-      const other = byId.get(dependant);
-      if (other?.blockedBy.status === "loaded" && !sameScopeIds(other.blockedBy).has(ticket.id)) {
-        add5(dependant, ticket.id);
-      }
-    }
-    for (const blocker of sameScopeIds(ticket.blockedBy)) {
-      const other = byId.get(blocker);
-      if (other?.state === "open" && other.blocking.status === "loaded" && !sameScopeIds(other.blocking).has(ticket.id)) {
-        add5(ticket.id, blocker);
-      }
-    }
-  }
-  return mismatches;
-};
-var buildDependencyGraph = (byId) => {
-  const graph = /* @__PURE__ */ new Map();
-  const openIds = [...byId.values()].filter((ticket) => ticket.state === "open").map((ticket) => ticket.id);
-  for (const id3 of openIds) graph.set(id3, /* @__PURE__ */ new Set());
-  for (const id3 of openIds) {
-    const ticket = byId.get(id3);
-    if (ticket === void 0) continue;
-    for (const blocker of sameScopeOpenIds(ticket.blockedBy)) {
-      graph.get(blocker)?.add(id3);
-    }
-    for (const dependant of sameScopeOpenIds(ticket.blocking)) {
-      if (graph.has(dependant)) graph.get(id3)?.add(dependant);
-    }
-  }
-  return graph;
-};
-var findDependencyCycles = (graph) => {
-  let counter6 = 0;
-  const index = /* @__PURE__ */ new Map();
-  const low = /* @__PURE__ */ new Map();
-  const stack = [];
-  const onStack = /* @__PURE__ */ new Set();
-  const cycles = [];
-  const visit = (node) => {
-    index.set(node, counter6);
-    low.set(node, counter6);
-    counter6 += 1;
-    stack.push(node);
-    onStack.add(node);
-    for (const next4 of [...graph.get(node) ?? []].sort(compareTicketIds)) {
-      if (!index.has(next4)) {
-        visit(next4);
-        low.set(node, Math.min(low.get(node) ?? counter6, low.get(next4) ?? counter6));
-      } else if (onStack.has(next4)) {
-        low.set(node, Math.min(low.get(node) ?? counter6, index.get(next4) ?? counter6));
-      }
-    }
-    if (low.get(node) !== index.get(node)) return;
-    const component = [];
-    for (; ; ) {
-      const member = stack.pop();
-      if (member === void 0) break;
-      onStack.delete(member);
-      component.push(member);
-      if (member === node) break;
-    }
-    if (component.length > 1 || graph.get(node)?.has(node) === true) {
-      cycles.push(component.sort(compareTicketIds));
-    }
-  };
-  for (const node of [...graph.keys()].sort(compareTicketIds)) {
-    if (!index.has(node)) visit(node);
-  }
-  return cycles.sort((a2, b) => compareTicketIds(a2[0] ?? "", b[0] ?? ""));
-};
-var topologicalSortTickets = (graph) => {
-  const indegree = new Map([...graph.keys()].map((id3) => [id3, 0]));
-  for (const dependants of graph.values()) {
-    for (const dependant of dependants) {
-      indegree.set(dependant, (indegree.get(dependant) ?? 0) + 1);
-    }
-  }
-  const ready = [...indegree].filter(([, count4]) => count4 === 0).map(([id3]) => id3);
-  const order = [];
-  while (ready.length > 0) {
-    ready.sort(compareTicketIds);
-    const node = ready.shift();
-    if (node === void 0) break;
-    order.push(node);
-    for (const dependant of graph.get(node) ?? []) {
-      const remaining = (indegree.get(dependant) ?? 0) - 1;
-      indegree.set(dependant, remaining);
-      if (remaining === 0) ready.push(dependant);
-    }
-  }
-  const placed = new Set(order);
-  return [...order, ...[...graph.keys()].filter((id3) => !placed.has(id3)).sort(compareTicketIds)];
 };
 
 // src/core/issue-tracker.ts
@@ -84178,14 +84185,13 @@ var cascadeRestack = async (options) => {
   for (const { pull, ticketId, parent, base } of plan) {
     const target = { ticketId, pull: pull.number, branch: pull.headRef };
     const ticket = tickets.get(ticketId);
-    const issue = parseNumericIssueId(ticketId);
-    const problem = ("problem" in base ? base.problem : null) ?? (parent !== null && moved.get(parent) !== true ? `PR #${parent} below it is not settled` : null) ?? notOurs(ticket, plan.filter((other) => other.ticketId === ticketId).length, vocab) ?? (issue === null ? `ticket ${ticketId} has no issue number` : null);
-    if (problem !== null || "problem" in base || ticket === void 0 || issue === null) {
+    const problem = ("problem" in base ? base.problem : null) ?? (parent !== null && moved.get(parent) !== true ? `PR #${parent} below it is not settled` : null) ?? notOurs(ticket, plan.filter((other) => other.ticketId === ticketId).length, vocab);
+    if (problem !== null || "problem" in base || ticket === void 0) {
       steps.push({ ...target, status: "skipped", detail: problem ?? "" });
       continue;
     }
     const result2 = await restacker.restack({
-      issue,
+      ticketId,
       branch: pull.headRef,
       baseBranch: base.branch,
       // No stage label means a human removed `factory:blocked` and handed the branch back.
@@ -84311,19 +84317,16 @@ var createStackSelector = (deps) => {
       const index = preview.stacks?.findIndex((stack) => stack.label === label) ?? -1;
       return index < 0 ? Number.MAX_SAFE_INTEGER : index;
     };
-    const starts = preview.order.flatMap(
-      ({ id: id3, verdict }) => verdict.kind === "eligible" && verdict.action.kind === "start" && allowed(id3) ? [{ id: id3, base: verdict.action.base }] : []
-    ).sort((a2, b) => stackAge(a2.base.stack) - stackAge(b.base.stack) || compareTicketIds(a2.id, b.id));
+    const starts = preview.order.filter(({ id: id3 }) => isValidTicketId(id3) && allowed(id3)).flatMap(({ id: id3, verdict }) => verdict.kind === "eligible" && verdict.action.kind === "start" ? [{ id: id3, base: verdict.action.base }] : []).sort((a2, b) => stackAge(a2.base.stack) - stackAge(b.base.stack) || compareTicketIds(a2.id, b.id));
     const [start3] = starts;
     const ticket = snapshot.tickets.find((candidate) => candidate.id === start3?.id);
-    const issue = start3 === void 0 ? null : parseNumericIssueId(start3.id);
-    if (start3 === void 0 || ticket === void 0 || issue === null) return null;
+    if (start3 === void 0 || ticket === void 0) return null;
     let base = { branch: start3.base.branch, sha: start3.base.sha };
-    if (!await deps.branchExists(issue, base)) return { ticket, base, head: null, request: null, resume: { kind: "engine" } };
+    if (!await deps.branchExists(ticket.id, base)) return { ticket, base, head: null, request: null, resume: { kind: "engine" } };
     const branch = branchForTicket(ticket.id, policy.branchPrefix);
     const before = await stateOf(ticket.id);
     const moved = await deps.restacker.restack({
-      issue,
+      ticketId: ticket.id,
       branch,
       baseBranch: base.branch,
       adoptUnrecorded: before.parked !== null,
@@ -84431,7 +84434,6 @@ var createStackQueue = (deps) => {
         outcome: "blocked",
         ticketId: ticket.id,
         displayId: ticket.displayId,
-        issue: parseNumericIssueId(ticket.id) ?? 0,
         branch: branchForTicket(ticket.id, policy.branchPrefix),
         base,
         head: head5,
@@ -86524,16 +86526,6 @@ var selectForImplementation = (snapshot, ticketId, baseOverride) => {
   const base = baseOverride ?? { branch: next4.action.base.branch, sha: next4.action.base.sha };
   return { ok: true, ticket, base };
 };
-var parseNumericIssueId = (ticketId) => {
-  const stripped = ticketId.replace(/^#/, "").trim();
-  if (/^[1-9]\d{0,8}$/.test(stripped)) return Number(stripped);
-  const trailing = /(\d{1,9})$/.exec(stripped);
-  if (trailing?.[1] !== void 0) {
-    const parsed = Number(trailing[1]);
-    if (Number.isInteger(parsed) && parsed > 0) return parsed;
-  }
-  return null;
-};
 var branchBlockToBlockCode = (code) => code;
 var WRITE_TRIES = 2;
 var BUDGET_ERROR_RE = /error_max_turns|error_max_budget|max[ _-]turns|budget/i;
@@ -86621,7 +86613,7 @@ var runTicket = async (deps) => {
     checkCommand: deps.prompt.checkCommand,
     skillsCommit: deps.prompt.skills.commit
   });
-  let displayId = /^[0-9]+$/.test(deps.ticketId) ? `#${deps.ticketId}` : deps.ticketId;
+  let displayId = formatTicketId(deps.ticketId);
   const attemptWrite = async (write4) => {
     let lastError = "";
     for (let tries = 0; tries < WRITE_TRIES; tries += 1) {
@@ -86634,16 +86626,16 @@ var runTicket = async (deps) => {
     }
     return lastError;
   };
-  const preloadedCheckpoint = deps.checkpoints === void 0 ? null : await deps.checkpoints.load(deps.repositoryId, deps.ticketId);
+  const savedCheckpoint = deps.checkpoints === void 0 ? null : await deps.checkpoints.load(deps.repositoryId, deps.ticketId);
+  const preloadedCheckpoint = savedCheckpoint?.branch === branchForTicket(deps.ticketId, policy.branchPrefix) ? savedCheckpoint : null;
   if (activePublisher !== void 0 && preloadedCheckpoint !== null && (preloadedCheckpoint.stage === "pr-copied" || preloadedCheckpoint.stage === "published" || preloadedCheckpoint.stage === "reported") && preloadedCheckpoint.headSha !== null && preloadedCheckpoint.reviewState?.approvedEvidence !== void 0 && preloadedCheckpoint.prCopyState !== void 0) {
-    const parsedIssue = parseNumericIssueId(deps.ticketId);
-    if (parsedIssue !== null) {
+    if (isValidTicketId(deps.ticketId)) {
       const quickSnapshot = await deps.tracker.readQueueSnapshot({ explicitTicketId: deps.ticketId, policy });
       const quickTicket = quickSnapshot.tickets.find((candidate) => candidate.id === deps.ticketId);
       if (quickTicket !== void 0) displayId = quickTicket.displayId;
       const liveDefaultBase = quickSnapshot.defaultBranch.status === "loaded" ? { branch: quickSnapshot.defaultBranch.value.name, sha: quickSnapshot.defaultBranch.value.sha } : null;
       const expectedBase = deps.baseOverride ?? (liveDefaultBase !== null && liveDefaultBase.branch === preloadedCheckpoint.baseBranch ? liveDefaultBase : { branch: preloadedCheckpoint.baseBranch, sha: preloadedCheckpoint.baseSha });
-      const quickFacts = await deps.workspace.inspect(parsedIssue, expectedBase);
+      const quickFacts = await deps.workspace.inspect(deps.ticketId, expectedBase);
       const effectiveBase = {
         branch: expectedBase.branch,
         sha: quickFacts.baseTip ?? expectedBase.sha
@@ -86843,7 +86835,6 @@ var runTicket = async (deps) => {
             outcome: "published",
             ticketId: deps.ticketId,
             displayId,
-            issue: parsedIssue,
             branch: preloadedCheckpoint.branch,
             base: effectiveBase,
             head: preloadedCheckpoint.headSha,
@@ -86872,7 +86863,6 @@ var runTicket = async (deps) => {
           outcome: "blocked",
           ticketId: deps.ticketId,
           displayId,
-          issue: parsedIssue,
           branch: preloadedCheckpoint.branch,
           base: effectiveBase,
           head: preloadedCheckpoint.headSha,
@@ -86953,9 +86943,8 @@ var runTicket = async (deps) => {
     return refuse("eligibility", [initialSelection.reason]);
   }
   displayId = initialSelection.ticket.displayId;
-  const issueNumber = parseNumericIssueId(deps.ticketId);
-  if (issueNumber === null) {
-    return refuse("ticket", [`ticket ID "${deps.ticketId}" does not contain a valid positive numeric issue identifier`]);
+  if (!isValidTicketId(deps.ticketId)) {
+    return refuse("ticket", [`${JSON.stringify(deps.ticketId)} is not a valid ticket ID`]);
   }
   const initialParent = await loadParentSpec(deps.tracker, initialSnapshot, initialSelection.ticket);
   if (!initialParent.ok) {
@@ -86982,7 +86971,7 @@ var runTicket = async (deps) => {
     if (roleScope === "pr-writer" && deps.config.prCopyMode !== "llm") {
       return refuse("eligibility", ['role scope "pr-writer" requires prCopyMode "llm"']);
     }
-    const preFacts = await deps.workspace.inspect(issueNumber, initialSelection.base);
+    const preFacts = await deps.workspace.inspect(deps.ticketId, initialSelection.base);
     const prePlan = planBranch(preFacts);
     if (prePlan.kind === "refuse" || prePlan.kind === "block") {
       return refuse("base", [prePlan.reason]);
@@ -87140,7 +87129,7 @@ var runTicket = async (deps) => {
     if (!prCreds.ok) return refuse("preflight", prCreds.reasons, report);
     prWriterCredentials = prCreds.env;
   }
-  const branch = factoryBranch(issueNumber, policy.branchPrefix);
+  const branch = factoryBranch(deps.ticketId, policy.branchPrefix);
   const comments = await deps.tracker.readComments(deps.ticketId);
   const promptTicket = {
     id: selected.ticket.id,
@@ -87162,7 +87151,7 @@ var runTicket = async (deps) => {
   if (!builtPrompt.ok) {
     return refuse("ticket", [builtPrompt.reason], report);
   }
-  const facts = await deps.workspace.inspect(issueNumber, selected.base);
+  const facts = await deps.workspace.inspect(deps.ticketId, selected.base);
   const plan = planBranch(facts);
   if (plan.kind === "refuse") {
     return refuse("base", [plan.reason], report);
@@ -87204,7 +87193,6 @@ var runTicket = async (deps) => {
       outcome: "blocked",
       ticketId: deps.ticketId,
       displayId,
-      issue: issueNumber,
       branch,
       ...runData
     };
@@ -87354,7 +87342,6 @@ var runTicket = async (deps) => {
           outcome: "approved",
           ticketId: deps.ticketId,
           displayId,
-          issue: issueNumber,
           branch,
           base: plan.base,
           head: resumeDecision.checkpoint.headSha,
@@ -87392,7 +87379,6 @@ var runTicket = async (deps) => {
         outcome: "ready-for-review",
         ticketId: deps.ticketId,
         displayId,
-        issue: issueNumber,
         branch,
         base: plan.base,
         head: resumeDecision.checkpoint.headSha,
@@ -87559,7 +87545,6 @@ var runTicket = async (deps) => {
         outcome: "ready-for-review",
         ticketId: deps.ticketId,
         displayId,
-        issue: issueNumber,
         branch,
         base: plan.base,
         head: currentHead,
@@ -87772,7 +87757,6 @@ var runTicket = async (deps) => {
           outcome: "approved",
           ticketId: deps.ticketId,
           displayId,
-          issue: issueNumber,
           branch,
           base: plan.base,
           head: currentHead,
@@ -87939,7 +87923,6 @@ var runTicket = async (deps) => {
         outcome: "published",
         ticketId: deps.ticketId,
         displayId,
-        issue: issueNumber,
         branch,
         base: plan.base,
         head: currentHead,
@@ -88195,7 +88178,6 @@ var runTicket = async (deps) => {
               outcome: "approved",
               ticketId: deps.ticketId,
               displayId,
-              issue: issueNumber,
               branch,
               base: plan.base,
               head: currentHead,
@@ -88227,7 +88209,6 @@ var runTicket = async (deps) => {
               outcome: "needs-fix",
               ticketId: deps.ticketId,
               displayId,
-              issue: issueNumber,
               branch,
               base: plan.base,
               head: currentHead,
@@ -88385,7 +88366,6 @@ var runTicket = async (deps) => {
           outcome: "ready-for-review",
           ticketId: deps.ticketId,
           displayId,
-          issue: issueNumber,
           branch,
           base: plan.base,
           head: currentHead,
@@ -88659,7 +88639,6 @@ var evaluateImplementScenario = (name, result2, observed, labels = DEFAULT_LABEL
   return { matched: mismatches.length === 0, mismatches };
 };
 var SIMULATED_REPO = "example-org/greeting-tools";
-var SIMULATED_ISSUE_NUMBER = 7;
 var SIMULATED_ISSUE_ID = "7";
 var SIMULATED_SPEC_ID = "2";
 var simulatedQueue = (labels = DEFAULT_LABELS) => [
@@ -88718,7 +88697,7 @@ var playImplementScenario = async (scenario, world, log6 = () => void 0, labels 
   }
   const last2 = steps.at(-1);
   if (last2 === void 0) throw new Error(`Scenario "${scenario}" has no steps.`);
-  const remote = await world.remoteBranch(factoryBranch(SIMULATED_ISSUE_NUMBER), initialBase);
+  const remote = await world.remoteBranch(factoryBranch(SIMULATED_ISSUE_ID), initialBase);
   const output = world.lastAgentOutput();
   const observed = {
     labels: world.labels(SIMULATED_ISSUE_ID),
@@ -89279,7 +89258,7 @@ var simulatedFixerCommand = (options) => ({
   command: simulatedFixerScript(options),
   env: { ...options.env }
 });
-var makeSimulatedMakeAPrBody = (displayId, extraClosingKeyword = false) => [
+var makeSimulatedMakeAPrBody = (displayId, branch, extraClosingKeyword = false) => [
   "## Why",
   "",
   extraClosingKeyword ? `The repository lacked the requested command. Fixes ${displayId}.` : `The repository lacked the requested command described in ${displayId}. Ref: ${displayId}.`,
@@ -89295,7 +89274,7 @@ var makeSimulatedMakeAPrBody = (displayId, extraClosingKeyword = false) => [
   "",
   "## Test it yourself",
   "",
-  "About 2 minutes. Start with `git fetch origin && git checkout factory/issue-7`.",
+  `About 2 minutes. Start with \`git fetch origin && git checkout ${branch}\`.`,
   "",
   "### Command line",
   "",
@@ -89311,7 +89290,7 @@ var makeSimulatedMakeAPrBody = (displayId, extraClosingKeyword = false) => [
   "**Door:** two-way. **Blast radius:** isolated to the new greeting command and its test script."
 ].join("\n");
 var simulatedPrWriterCommand = (options) => {
-  const { harness, modelId, behaviour, displayId, title, structuredOutputMode } = options;
+  const { harness, modelId, behaviour, displayId, branch, title, structuredOutputMode } = options;
   let text3;
   let mutate6 = false;
   if (behaviour === "malformed") {
@@ -89323,19 +89302,19 @@ var simulatedPrWriterCommand = (options) => {
 Missing required make-a-pr sections.</pr-body>` : JSON.stringify({ title: `${title} (${displayId})`, body: "## Summary\n\nMissing required make-a-pr sections." });
   } else if (behaviour === "mutate-branch") {
     mutate6 = true;
-    text3 = JSON.stringify({ title: `${title} (${displayId})`, body: makeSimulatedMakeAPrBody(displayId) });
+    text3 = JSON.stringify({ title: `${title} (${displayId})`, body: makeSimulatedMakeAPrBody(displayId, branch) });
   } else if (behaviour === "closing-keyword") {
-    const body = makeSimulatedMakeAPrBody(displayId, true);
+    const body = makeSimulatedMakeAPrBody(displayId, branch, true);
     text3 = structuredOutputMode === "tagged-json" ? `<pr-title>Closes ${displayId}: ${title}</pr-title>
 <pr-body>${body}</pr-body>` : JSON.stringify({ title: `Closes ${displayId}: ${title}`, body });
   } else if (behaviour === "valid-tags" || structuredOutputMode === "tagged-json") {
-    const body = makeSimulatedMakeAPrBody(displayId);
+    const body = makeSimulatedMakeAPrBody(displayId, branch);
     text3 = `<pr-title>${title} (${displayId})</pr-title>
 <pr-body>${body}</pr-body>`;
   } else {
     text3 = JSON.stringify({
       title: `${title} (${displayId})`,
-      body: makeSimulatedMakeAPrBody(displayId)
+      body: makeSimulatedMakeAPrBody(displayId, branch)
     });
   }
   const promptChecks = ["## Why", "<diff>"].map(
@@ -89937,6 +89916,7 @@ var createSimulatedFactory = async (options = {}) => {
             modelId: assignment.modelId,
             behaviour: runOptions.prWriterBehaviour ?? "valid-json",
             displayId: ticketObj?.displayId ?? `#${runOptions.ticketId}`,
+            branch: factoryBranch(runOptions.ticketId, options.policy?.branchPrefix),
             title,
             structuredOutputMode: request2.structuredOutputMode ?? effectiveConfig.registry.harnesses[assignment.harness].structuredOutput,
             env: request2.env ?? {}
@@ -93633,7 +93613,7 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
     const line = await firstParentLine(`${baseTip}..${publishedTip}`);
     const records = line.flatMap((commit, index) => {
       const record = parseBaseRecord(commit.message);
-      return record?.issue === request2.issue ? [{ commit, index, record }] : [];
+      return record?.ticketId === request2.ticketId ? [{ commit, index, record }] : [];
     });
     const [found] = records;
     if (found === void 0 || records.length !== 1 || found.commit.parents.length !== 1 || found.commit.parents[0] !== found.record.sha) return null;
@@ -93699,7 +93679,7 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
   const ownCommits = async (request2, tip, baseTip) => {
     const range = `${baseTip}..${tip}`;
     const line = await firstParentLine(range);
-    const recordIndexes = line.flatMap((commit, index) => parseBaseRecord(commit.message)?.issue === request2.issue ? [index] : []);
+    const recordIndexes = line.flatMap((commit, index) => parseBaseRecord(commit.message)?.ticketId === request2.ticketId ? [index] : []);
     const [recordIndex] = recordIndexes;
     let commits;
     let recordedBase = null;
@@ -93737,7 +93717,7 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
     return { ok: true, commits, recordedBase };
   };
   const restack = async (request2) => {
-    const { branch, baseBranch, issue } = request2;
+    const { branch, baseBranch, ticketId } = request2;
     await run6(["fetch", "--quiet", "--prune", "origin"]);
     const tip = await tipOf2(`refs/remotes/origin/${branch}`);
     const baseTip = await tipOf2(`refs/remotes/origin/${baseBranch}`);
@@ -93756,7 +93736,7 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
     if (readOnly) return { status: "failed", detail: `${branch} has to be restacked onto ${baseBranch} first` };
     let newTip = await git([...ORCHESTRATOR_IDENTITY, "commit-tree", `${baseTip}^{tree}`, "-p", baseTip], {
       ...inRepo,
-      stdin: baseRecordMessage({ issue, branch: baseBranch, sha: baseTip })
+      stdin: baseRecordMessage({ ticketId, branch: baseBranch, sha: baseTip })
     });
     for (const commit of own.commits) {
       const replayed = await replay(commit, newTip);
@@ -93837,7 +93817,7 @@ var planStackWork = async (options) => {
         return outcome;
       }
     },
-    branchExists: (issue) => remoteHasBranch(cwd, branchForTicket(String(issue), policy.branchPrefix), gitEnv)
+    branchExists: (ticketId) => remoteHasBranch(cwd, branchForTicket(ticketId, policy.branchPrefix), gitEnv)
   });
   const steps = await cascadeRestack({
     snapshot,
@@ -93960,7 +93940,7 @@ var runDrain2 = async (options) => {
       repairStates,
       changeRequests: createGitHubChangeRequestReader(api),
       restacker: createGitRestacker({ repoDir, gitEnv }),
-      branchExists: (issue) => remoteHasBranch(repoDir, branchForTicket(String(issue), policy.branchPrefix), gitEnv),
+      branchExists: (ticketId) => remoteHasBranch(repoDir, branchForTicket(ticketId, policy.branchPrefix), gitEnv),
       tracker,
       target: tracker,
       registrar: createGitHubStackRegistrar(api),
@@ -94057,7 +94037,7 @@ import { join as join24, resolve as resolve10 } from "node:path";
 
 // src/core/stack-automation.ts
 var chargingFixes = (workspace, charge) => ({
-  inspect: (issue, base) => workspace.inspect(issue, base),
+  inspect: (ticketId, base) => workspace.inspect(ticketId, base),
   open: async (plan) => {
     const session2 = await workspace.open(plan);
     return {
@@ -94660,7 +94640,6 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   const runId = env.GITHUB_RUN_ID ?? `plan-${String(Date.now())}`;
   if (mode === "simulated") {
     const ticketId = ticketInput ?? SIMULATED_ISSUE_ID;
-    const numericId2 = /^\d+$/.test(ticketId) ? Number(ticketId) : 1;
     const baseSha2 = await readHeadSha(cwd);
     const plan2 = {
       schemaVersion: DELIVERY_PLAN_SCHEMA_VERSION,
@@ -94670,8 +94649,8 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       runId,
       shouldRun: true,
       ticketId,
-      displayId: /^\d+$/.test(ticketId) ? `#${ticketId}` : ticketId,
-      branch: factoryBranch(numericId2),
+      displayId: formatTicketId(ticketId),
+      branch: factoryBranch(ticketId),
       baseBranch: defaultBranch,
       baseSha: baseSha2,
       policyDigest,
@@ -94790,15 +94769,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     loadedParent = parent;
   }
   const comments = await tracker.readComments(selected.id);
-  const numericId = parseNumericIssueId(selected.id);
-  if (selected.action.kind !== "repair" && numericId === null) {
-    return {
-      exitCode: 1,
-      stdout: errorCommand(`Refused Plan & Claim: ticket ID "${selected.id}" does not contain a valid positive numeric issue identifier.`),
-      stderr: ""
-    };
-  }
-  const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(numericId, policy.branchPrefix);
+  const branch = selected.action.kind === "repair" ? selected.action.branch : factoryBranch(selected.id, policy.branchPrefix);
   const defaultBranchRef = snapshot.defaultBranch.status === "loaded" ? snapshot.defaultBranch.value : { name: defaultBranch, sha: await readHeadSha(cwd) };
   const baseBranch = selected.action.kind === "start" ? selected.action.base.branch : defaultBranchRef.name;
   const baseSha = selected.action.kind === "start" ? selected.action.base.sha : defaultBranchRef.sha;
@@ -95382,7 +95353,7 @@ var runStackStage = async ({ cwd, env, fetchFn }) => {
       number: num,
       state: "open",
       merged: false,
-      headRef: factoryBranch(num),
+      headRef: factoryBranch(String(num)),
       headSha: "0".repeat(40)
     });
     const registrar2 = {
