@@ -37,7 +37,9 @@ import {
   normalizeLinearTeamKey,
   planLinearStageLabelTransition,
   resolveLinearTicketState,
+  resolveSingleLinearTeam,
   truncateParentDescription,
+  type LinearTeamSummary,
 } from "../core/linear-tracker.ts";
 import {
   loaded,
@@ -54,6 +56,7 @@ import {
   fetchLinearIssueRelations,
   fetchLinearTeamId,
   fetchLinearTeamIssues,
+  fetchLinearTeams,
   setLinearIssueLabelIds,
   type LinearGraphQLRequest,
   type LinearIssueRecord,
@@ -66,7 +69,7 @@ export interface DefaultBranchRef {
 }
 
 export interface ReadOnlyLinearTrackerOptions {
-  /** Linear team key (e.g. `"ENG"`). Required for queue discovery mode; optional for targeted mode. */
+  /** Linear team key (e.g. `"ENG"`). Optional for single-team workspaces and explicit/targeted lookups. */
   readonly teamKey?: string;
   /** GraphQL transport (use `createLinearReadOnlyTransport` for strictly read-only preview). */
   readonly request: LinearGraphQLRequest;
@@ -127,15 +130,32 @@ const inferDoneLabel = (explicitDoneLabel: string | undefined, policy: QueuePoli
   return resolveDoneLabel();
 };
 
-/**
- * Creates a strictly read-only Linear `IssueTracker` suitable for `preview`
- * and pre-claim inspection.
- */
-export const createReadOnlyLinearIssueTracker = (options: ReadOnlyLinearTrackerOptions): ReadOnlyIssueTracker => {
+interface LinearTeamCache {
+  readonly teamIdByKey: Map<string, string>;
+  discoveredTeam?: LinearTeamSummary;
+}
+
+const buildReadOnlyLinearIssueTracker = (
+  options: ReadOnlyLinearTrackerOptions,
+  cache: LinearTeamCache,
+): ReadOnlyIssueTracker => {
   const configuredTeamKey = options.teamKey !== undefined ? normalizeLinearTeamKey(options.teamKey) : undefined;
   const defaultPolicy = options.policy ?? DEFAULT_QUEUE_POLICY;
   const maxParentChars = options.maxParentDescriptionChars ?? MAX_PARENT_DESCRIPTION_CHARS;
   const { request } = options;
+
+  const resolveDiscoveryTeamKey = async (explicitId: TicketId | null): Promise<string> => {
+    if (configuredTeamKey !== undefined) return configuredTeamKey;
+    if (explicitId !== null) {
+      const inferred = inferTeamKeyFromTicketId(explicitId);
+      if (inferred !== null) return normalizeLinearTeamKey(inferred);
+    }
+    if (cache.discoveredTeam !== undefined) return cache.discoveredTeam.key;
+    const discovered = resolveSingleLinearTeam(await fetchLinearTeams(request));
+    cache.discoveredTeam = discovered;
+    cache.teamIdByKey.set(discovered.key, discovered.id);
+    return discovered.key;
+  };
 
   return {
     trackerType: "linear",
@@ -143,10 +163,8 @@ export const createReadOnlyLinearIssueTracker = (options: ReadOnlyLinearTrackerO
     async readQueueSnapshot(readOptions: ReadQueueSnapshotOptions = {}): Promise<QueueSnapshot> {
       const policy = readOptions.policy ?? defaultPolicy;
       const doneLabel = inferDoneLabel(options.doneLabel, policy);
-      const explicitId =
-        readOptions.explicitTicketId !== undefined && readOptions.explicitTicketId !== null
-          ? readOptions.explicitTicketId.trim()
-          : null;
+      const trimmedExplicit = readOptions.explicitTicketId?.trim() ?? "";
+      const explicitId = trimmedExplicit === "" ? null : trimmedExplicit;
       const targets = (readOptions.targetTicketIds ?? [])
         .map((id) => id.trim())
         .filter((id) => id !== "");
@@ -230,13 +248,9 @@ export const createReadOnlyLinearIssueTracker = (options: ReadOnlyLinearTrackerO
           scope = firstIssue?.teamKey ?? inferTeamKeyFromTicketId(targets[0] ?? "") ?? "linear";
         }
       } else {
-        if (configuredTeamKey === undefined) {
-          throw new Error(
-            "Linear queue discovery mode requires a teamKey (set tracker.teamKey or pass --team / targetTicketIds).",
-          );
-        }
-        scope = configuredTeamKey;
-        const teamIssues = await fetchLinearTeamIssues(request, configuredTeamKey);
+        const teamKey = await resolveDiscoveryTeamKey(explicitId);
+        scope = teamKey;
+        const teamIssues = await fetchLinearTeamIssues(request, teamKey);
         for (const issue of teamIssues) {
           recordIssue(issue);
         }
@@ -369,6 +383,13 @@ export const createReadOnlyLinearIssueTracker = (options: ReadOnlyLinearTrackerO
 };
 
 /**
+ * Creates a strictly read-only Linear `IssueTracker` suitable for `preview`
+ * and pre-claim inspection.
+ */
+export const createReadOnlyLinearIssueTracker = (options: ReadOnlyLinearTrackerOptions): ReadOnlyIssueTracker =>
+  buildReadOnlyLinearIssueTracker(options, { teamIdByKey: new Map() });
+
+/**
  * Creates a full read-write Linear `IssueTracker` adapter with instance-scoped
  * team ID caching, UUID-only mutations, race-safe label creation, and
  * fail-closed `"done"` protection.
@@ -381,25 +402,28 @@ export const createLinearIssueTracker = (options: LinearTrackerOptions): IssueTr
   const { request } = options;
 
   // Instance-scoped cache (no module-level global state).
-  const teamIdCache = new Map<string, string>();
+  const cache: LinearTeamCache = { teamIdByKey: new Map() };
   const resolveTeamId = async (issueTeamKey: string | null, ticketId: string): Promise<string> => {
-    const rawKey = issueTeamKey ?? configuredTeamKey ?? inferTeamKeyFromTicketId(ticketId);
+    const rawKey = issueTeamKey ?? configuredTeamKey ?? cache.discoveredTeam?.key ?? inferTeamKeyFromTicketId(ticketId);
     if (rawKey === null) {
       throw new Error(`Cannot determine Linear team key for "${ticketId}". Configure tracker.teamKey.`);
     }
     const key = normalizeLinearTeamKey(rawKey);
-    const cached = teamIdCache.get(key);
+    const cached = cache.teamIdByKey.get(key);
     if (cached !== undefined) return cached;
     const fetched = await fetchLinearTeamId(request, key);
-    teamIdCache.set(key, fetched);
+    cache.teamIdByKey.set(key, fetched);
     return fetched;
   };
 
-  const reader = createReadOnlyLinearIssueTracker({
-    ...options,
-    policy,
-    doneLabel,
-  });
+  const reader = buildReadOnlyLinearIssueTracker(
+    {
+      ...options,
+      policy,
+      doneLabel,
+    },
+    cache,
+  );
 
   return {
     ...reader,

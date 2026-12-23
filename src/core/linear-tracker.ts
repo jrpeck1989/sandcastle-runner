@@ -44,6 +44,49 @@ export const inferTeamKeyFromTicketId = (ticketId: TicketId): string | null => {
   return match?.[1] ?? null;
 };
 
+export interface LinearTeamSummary {
+  readonly id: string;
+  readonly key: string;
+}
+
+/**
+ * Resolves the sole team of a single-team Linear workspace, or fails closed
+ * when zero or multiple teams exist so queue discovery never scans the wrong team.
+ */
+export const resolveSingleLinearTeam = (
+  teams: readonly LinearTeamSummary[],
+): LinearTeamSummary => {
+  const unique: LinearTeamSummary[] = [];
+  const seenIds = new Set<string>();
+  for (const team of teams) {
+    const id = team.id.trim();
+    const key = team.key.trim();
+    if (id !== "" && seenIds.has(id)) continue;
+    if (id !== "") seenIds.add(id);
+    unique.push({ id, key });
+  }
+
+  if (unique.length === 0) {
+    throw new Error(
+      "No Linear teams were found in this workspace. Verify LINEAR_API_KEY permissions or set tracker.teamKey.",
+    );
+  }
+
+  if (unique.length > 1) {
+    const availableKeys = [...new Set(unique.map((team) => team.key).filter((key) => key !== ""))].sort();
+    const keyList = availableKeys.length > 0 ? ` (${availableKeys.join(", ")})` : "";
+    throw new Error(
+      `Multiple Linear teams found in this workspace${keyList}. Set tracker.teamKey to choose which team to discover.`,
+    );
+  }
+
+  const [only] = unique;
+  if (only === undefined || only.id === "") {
+    throw new Error(`Linear team "${only?.key ?? ""}" returned an empty team ID.`);
+  }
+  return { id: only.id, key: normalizeLinearTeamKey(only.key) };
+};
+
 /** Truncates a parent spec description when it exceeds `maxChars`. */
 export const truncateParentDescription = (
   description: string,

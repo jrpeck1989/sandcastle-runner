@@ -5,6 +5,7 @@ import {
   ensureLinearLabel,
   fetchLinearBlockerRefs,
   fetchLinearIssue,
+  fetchLinearTeams,
 } from "../src/adapters/linear-http.ts";
 import {
   createLinearIssueTracker,
@@ -103,6 +104,24 @@ describe("Linear GraphQL client quirks", () => {
         "#5e6ad2",
       ),
     ).rejects.toThrow(/Label limit reached/);
+  });
+
+  it("paginates workspace teams via ListTeams", async () => {
+    const server = createFakeLinearServer([], {
+      apiKey: API_KEY,
+      pageSize: 1,
+      teams: [
+        { id: "team-uuid-eng", key: "ENG" },
+        { id: "team-uuid-ops", key: "OPS" },
+      ],
+    });
+    const transport = createLinearReadOnlyTransport(API_KEY, { fetchFn: server.fetchFn });
+    const teams = await fetchLinearTeams(transport);
+    expect(teams).toEqual([
+      { id: "team-uuid-eng", key: "ENG" },
+      { id: "team-uuid-ops", key: "OPS" },
+    ]);
+    expect(server.requests.filter((r) => r.operation === "ListTeams")).toHaveLength(2);
   });
 });
 
@@ -347,5 +366,136 @@ describe("Linear IssueTracker adapter", () => {
     await expect(
       tracker.linkPullRequest("ENG-999", { url: "https://github.com/example-org/example-repo/pull/99" }),
     ).rejects.toThrow(/not found/i);
+  });
+
+  it("auto-discovers a single-team workspace during queue discovery and caches the team ID for subsequent reads and writes", async () => {
+    const server = createFakeLinearServer(
+      [
+        {
+          id: "OPS-10",
+          uuid: "uuid-ops-10",
+          title: "Deliver feature",
+          teamKey: "OPS",
+          labels: ["ready-for-agent", "factory:run"],
+        },
+      ],
+      {
+        apiKey: API_KEY,
+        teams: [{ id: "team-uuid-ops", key: "OPS" }],
+      },
+    );
+
+    const tracker = createLinearIssueTracker({
+      request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
+      defaultBranch: { name: "main", sha: MAIN_SHA },
+    });
+
+    const firstSnapshot = await tracker.readQueueSnapshot();
+    expect(firstSnapshot.scope).toBe("OPS");
+    expect(firstSnapshot.tickets.map((t) => t.id)).toEqual(["OPS-10"]);
+    expect(server.mutations).toHaveLength(0);
+    expect(server.requests.filter((r) => r.operation === "ListTeams")).toHaveLength(1);
+
+    // Subsequent queue discovery on the same instance reuses the discovered team without re-querying ListTeams.
+    const secondSnapshot = await tracker.readQueueSnapshot();
+    expect(secondSnapshot.scope).toBe("OPS");
+    expect(server.requests.filter((r) => r.operation === "ListTeams")).toHaveLength(1);
+
+    // Subsequent stage transition reuses the cached team ID without querying GetTeam.
+    const claimed = await tracker.setStage("OPS-10", "implementing");
+    expect(claimed.changed).toBe(true);
+    expect(server.requests.filter((r) => r.operation === "GetTeam")).toHaveLength(0);
+    const findLabelCall = server.requests.find((r) => r.operation === "FindLabel");
+    expect(findLabelCall?.variables.teamId).toBe("team-uuid-ops");
+  });
+
+  it("fails closed when teamKey is omitted in multi-team or zero-team workspaces", async () => {
+    const multiServer = createFakeLinearServer(
+      [
+        { id: "OPS-1", title: "OPS task", teamKey: "OPS", labels: ["ready-for-agent", "factory:run"] },
+        { id: "ENG-1", title: "ENG task", teamKey: "ENG", labels: ["ready-for-agent", "factory:run"] },
+      ],
+      {
+        apiKey: API_KEY,
+        teams: [
+          { id: "team-uuid-ops", key: "OPS" },
+          { id: "team-uuid-eng", key: "ENG" },
+        ],
+      },
+    );
+    const multiTracker = createReadOnlyLinearIssueTracker({
+      request: createLinearReadOnlyTransport(API_KEY, { fetchFn: multiServer.fetchFn }),
+      defaultBranch: { name: "main", sha: MAIN_SHA },
+    });
+    await expect(multiTracker.readQueueSnapshot()).rejects.toThrow(/ENG, OPS[\s\S]*tracker\.teamKey/);
+    expect(multiServer.mutations).toHaveLength(0);
+
+    const emptyServer = createFakeLinearServer([], {
+      apiKey: API_KEY,
+      teams: [],
+    });
+    const emptyTracker = createReadOnlyLinearIssueTracker({
+      request: createLinearReadOnlyTransport(API_KEY, { fetchFn: emptyServer.fetchFn }),
+      defaultBranch: { name: "main", sha: MAIN_SHA },
+    });
+    await expect(emptyTracker.readQueueSnapshot()).rejects.toThrow(/no linear teams/i);
+    expect(emptyServer.mutations).toHaveLength(0);
+  });
+
+  it("infers the team key from explicit and targeted ticket IDs in multi-team workspaces without teamKey", async () => {
+    const server = createFakeLinearServer(
+      [
+        { id: "ENG-10", title: "Other team task", teamKey: "ENG", labels: ["ready-for-agent", "factory:run"] },
+        {
+          id: "OPS-249",
+          title: "Completed blocker",
+          teamKey: "OPS",
+          state: "closed",
+          labels: ["ready-for-agent", "factory:run", "factory:done"],
+        },
+        {
+          id: "OPS-250",
+          uuid: "uuid-ops-250",
+          title: "Explicit target",
+          teamKey: "OPS",
+          labels: ["ready-for-agent", "factory:run"],
+          blockedBy: ["OPS-249"],
+        },
+      ],
+      {
+        apiKey: API_KEY,
+        teams: [
+          { id: "team-uuid-eng", key: "ENG" },
+          { id: "team-uuid-ops", key: "OPS" },
+        ],
+      },
+    );
+
+    const tracker = createLinearIssueTracker({
+      request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
+      defaultBranch: { name: "main", sha: MAIN_SHA },
+    });
+
+    // Explicit ticket lookup infers OPS without querying ListTeams.
+    const explicitSnapshot = await tracker.readQueueSnapshot({ explicitTicketId: "OPS-250" });
+    expect(explicitSnapshot.scope).toBe("OPS");
+    expect(explicitSnapshot.explicit).toEqual({ id: "OPS-250", displayId: "OPS-250", status: "found" });
+    expect(explicitSnapshot.tickets.map((t) => t.id).sort()).toEqual(["OPS-249", "OPS-250"]);
+    expect(server.requests.filter((r) => r.operation === "ListTeams")).toHaveLength(0);
+
+    // Targeted ticket lookup also infers OPS without querying ListTeams.
+    const targetedSnapshot = await tracker.readQueueSnapshot({ targetTicketIds: ["OPS-250"] });
+    expect(targetedSnapshot.scope).toBe("OPS");
+    expect(targetedSnapshot.tickets.map((t) => t.id).sort()).toEqual(["OPS-249", "OPS-250"]);
+    expect(server.requests.filter((r) => r.operation === "ListTeams")).toHaveLength(0);
+
+    // Stage transition resolves OPS's team ID in a multi-team workspace without configured teamKey.
+    const transitioned = await tracker.setStage("OPS-250", "implementing");
+    expect(transitioned.changed).toBe(true);
+    const findLabelCall = server.requests.find((r) => r.operation === "FindLabel");
+    expect(findLabelCall?.variables.teamId).toBe("team-uuid-ops");
+
+    // Un-targeted queue discovery afterwards still fails closed because the workspace has multiple teams.
+    await expect(tracker.readQueueSnapshot()).rejects.toThrow(/ENG, OPS[\s\S]*tracker\.teamKey/);
   });
 });
