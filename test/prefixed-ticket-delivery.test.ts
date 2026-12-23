@@ -14,7 +14,7 @@ import { createGitRestacker } from "../src/adapters/git-restack.ts";
 import { createSimulatedFactory } from "../src/adapters/simulated-factory.ts";
 import { createTempProject, type TempProject } from "../src/adapters/temp-project.ts";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
-import { simulatedQueue } from "../src/core/implement-scenarios.ts";
+import { SIMULATED_REPO, simulatedQueue } from "../src/core/implement-scenarios.ts";
 import { baseRecordMessage } from "../src/core/issue-branch.ts";
 import { queuePolicyFromConfig, resolveLabelVocabulary, type TrackedTicket } from "../src/core/issue-tracker.ts";
 import { loaded, type PullRequestRecord } from "../src/core/pull-evidence.ts";
@@ -133,6 +133,23 @@ describe("the delivery engine", { timeout: 60_000 }, () => {
     expect(commits.at(-1)?.message).toContain("\nFactory-Issue: ENG-250\n");
     expect(await factory.project.remoteHas("factory/issue-250")).toBe(false);
     expect(factory.simulatedGitHost?.pulls()[0]?.body).toContain("git checkout factory/issue-ENG-250`");
+  });
+
+  it("starts again instead of publishing a checkpoint saved under the old numeric-only branch", async () => {
+    const { factory, run } = await deliver("ENG-250");
+    expect(await factory.run({ ticketId: "ENG-250", stopAfterPrCopy: true })).toMatchObject({ outcome: "approved" });
+    // Leave what a runner from before full ticket IDs left: the branch and the checkpoint without the team key.
+    const tip = await factory.project.remoteTip("factory/issue-ENG-250");
+    await factory.project.gitAsPerson(["fetch", "--quiet", "origin"]);
+    await factory.project.gitAsPerson(["push", "--quiet", "origin", `${tip}:refs/heads/factory/issue-250`, ":refs/heads/factory/issue-ENG-250"]);
+    const saved = await factory.checkpoints.load(SIMULATED_REPO, "ENG-250");
+    if (saved === null) throw new Error("expected a checkpoint");
+    await factory.checkpoints.save({ ...saved, branch: "factory/issue-250" });
+    await factory.tracker.setStage("ENG-250", null);
+
+    expect(await run()).toMatchObject({ outcome: "published", branch: "factory/issue-ENG-250", resumedFromCheckpoint: false });
+    expect(factory.simulatedGitHost?.pulls().map((pr) => pr.headRef)).toEqual(["factory/issue-ENG-250"]);
+    expect(await factory.project.remoteTip("factory/issue-250")).toBe(tip);
   });
 
   it.each(["ENG/250", "ENG..250"])("refuses the malformed ID %j before it claims anything", async (id) => {

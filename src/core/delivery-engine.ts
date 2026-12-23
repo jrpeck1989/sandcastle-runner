@@ -95,6 +95,7 @@ import {
   reportIndependentReviewCheck,
   type ReportCheckRefusalCode,
 } from "./publish-report.ts";
+import { branchForTicket } from "./pull-evidence.ts";
 import { previewQueue } from "./queue-preview.ts";
 import { collectRedactableValues } from "./redaction.ts";
 import {
@@ -512,8 +513,11 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
 
   // 0. Fast-path checkpoint resume for post-approval stages (`pr-copied`, `published`, `reported`):
   // retries only missing publication or check-reporting steps with ZERO model/preflight spend and ZERO duplicate PRs.
-  const preloadedCheckpoint =
+  const savedCheckpoint =
     deps.checkpoints === undefined ? null : await deps.checkpoints.load(deps.repositoryId, deps.ticketId);
+  // A checkpoint for another branch, such as an old numeric-only one, is not progress on this ticket's branch.
+  const preloadedCheckpoint =
+    savedCheckpoint?.branch === branchForTicket(deps.ticketId, policy.branchPrefix) ? savedCheckpoint : null;
   if (
     activePublisher !== undefined &&
     preloadedCheckpoint !== null &&

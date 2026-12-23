@@ -86626,7 +86626,8 @@ var runTicket = async (deps) => {
     }
     return lastError;
   };
-  const preloadedCheckpoint = deps.checkpoints === void 0 ? null : await deps.checkpoints.load(deps.repositoryId, deps.ticketId);
+  const savedCheckpoint = deps.checkpoints === void 0 ? null : await deps.checkpoints.load(deps.repositoryId, deps.ticketId);
+  const preloadedCheckpoint = savedCheckpoint?.branch === branchForTicket(deps.ticketId, policy.branchPrefix) ? savedCheckpoint : null;
   if (activePublisher !== void 0 && preloadedCheckpoint !== null && (preloadedCheckpoint.stage === "pr-copied" || preloadedCheckpoint.stage === "published" || preloadedCheckpoint.stage === "reported") && preloadedCheckpoint.headSha !== null && preloadedCheckpoint.reviewState?.approvedEvidence !== void 0 && preloadedCheckpoint.prCopyState !== void 0) {
     if (isValidTicketId(deps.ticketId)) {
       const quickSnapshot = await deps.tracker.readQueueSnapshot({ explicitTicketId: deps.ticketId, policy });
