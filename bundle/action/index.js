@@ -93626,8 +93626,9 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
   };
   const firstParentLine = async (range) => parseCommitLog(`${await run6(["log", "--first-parent", "--reverse", "--format=%H%x1f%P%x1f%B%x00", range])}
 `);
-  const contentOf = async (sha) => (await run6(["log", "-1", "--date=raw", "--format=%T%x1f%an%x1f%ae%x1f%ad%x1f%B", sha])).trimEnd();
+  const authorshipOf = async (sha) => (await run6(["log", "-1", "--date=raw", "--format=%an%x1f%ae%x1f%ad%x1f%B", sha])).trimEnd();
   const treeOf = (commit) => run6(["rev-parse", "--verify", `${commit}^{tree}`]);
+  const contentOf = async (sha) => `${await treeOf(sha)}${await authorshipOf(sha)}`;
   const publishedCommits = async (request2, publishedTip, baseTip) => {
     const line = await firstParentLine(`${baseTip}..${publishedTip}`);
     const records = line.flatMap((commit, index) => {
@@ -93637,7 +93638,22 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
     const [found] = records;
     if (found === void 0 || records.length !== 1 || found.commit.parents.length !== 1 || found.commit.parents[0] !== found.record.sha) return null;
     const commits = line.slice(found.index + 1);
-    return commits.length > 0 && commits.every((commit) => commit.parents.length === 1) ? commits : null;
+    return commits.length > 0 && commits.every((commit) => commit.parents.length === 1) ? { commits, baseSha: found.record.sha } : null;
+  };
+  const withoutMergeCopies = async (commits, start3, publishedBase) => {
+    const startTree = await treeOf(start3);
+    let copies = 0;
+    let merges = null;
+    for (const commit of commits) {
+      if (await treeOf(commit.sha) !== startTree) break;
+      if (merges === null) {
+        const landed = (await firstParentLine(`${publishedBase}..${start3}`)).filter(({ parents }) => parents.length > 1);
+        merges = new Set(await Promise.all(landed.map(({ sha }) => authorshipOf(sha))));
+      }
+      if (!merges.has(await authorshipOf(commit.sha))) break;
+      copies += 1;
+    }
+    return commits.slice(copies);
   };
   const startsOf = async (baseBranch, baseTip, tip) => {
     const anyRestack = buildRecoveryBranchName(baseBranch, "restack", "0").replace(/0$/, "*");
@@ -93659,9 +93675,10 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
     const starts = await startsOf(baseBranch, baseTip, tip);
     if (starts.length === 0) return no(`it is not based on the current ${baseBranch}`);
     for (const start3 of starts) {
-      const commits = await firstParentLine(`${start3}..${tip}`);
-      if (commits.length === 0 || commits[0]?.parents[0] !== start3 || commits.some((commit) => commit.parents.length !== 1)) continue;
-      if (await sameAsReplayed(commits, published, start3)) return { ok: true, commits, recordedBase: null, publishedTip };
+      const line = await firstParentLine(`${start3}..${tip}`);
+      if (line[0]?.parents[0] !== start3 || line.some((commit) => commit.parents.length !== 1)) continue;
+      const commits = await withoutMergeCopies(line, start3, published.baseSha);
+      if (commits.length > 0 && await sameAsReplayed(commits, published.commits, start3)) return { ok: true, commits, recordedBase: null, publishedTip };
     }
     return no(`they are not the commits the runner last published at ${shortSha(publishedTip)}`);
   };

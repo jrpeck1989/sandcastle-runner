@@ -36,3 +36,23 @@ export const rebaseLikeGitHub = async (project: TempProject, branch: string, old
   await person(["push", "--quiet", "--force", "origin", `HEAD:refs/heads/${branch}`]);
   return project.remoteTip(branch);
 };
+
+/**
+ * What the "Rebase stack" button gives: like `rebaseLikeGitHub`, but the branch
+ * first gets an empty, single-parent copy of the merge commit `merge`. Returns the new tip.
+ */
+export const rebaseStackButton = async (
+  project: TempProject,
+  branch: string,
+  oldBase: string,
+  newBase: string,
+  merge: string,
+): Promise<string> => {
+  const person = project.gitAsPerson;
+  await rebaseLikeGitHub(project, branch, oldBase, newBase);
+  await person(["checkout", "--quiet", "-B", "stack-button", `origin/${newBase}`]);
+  await person(["commit", "--quiet", "--allow-empty", `--reuse-message=${merge}`]);
+  await person(["cherry-pick", `origin/${newBase}..server-rebase`]);
+  await person(["push", "--quiet", "--force", "origin", `HEAD:refs/heads/${branch}`]);
+  return project.remoteTip(branch);
+};

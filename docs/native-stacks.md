@@ -131,9 +131,11 @@ When you merge the bottom PR of a stack, GitHub points the next PR at the merged
 
 Each time the runner publishes or restacks a branch, it saves that head under `refs/sandcastle/published/<branch>`. When a branch has no base record, the runner replays the saved commits onto the branch's base and compares the result with what is there now. The files, author, author date and message of every commit must be the same. If they are, it restores the base record, saves GitHub's version on a recovery branch, and has the PR reviewed again. The old approval is never reused.
 
+GitHub does not always rebase the next PR by itself. If it did not, the base record is still there and the next drain restacks the branch as usual. You can also press **Rebase stack** on the PR. That drops the base record too, and can put an empty copy of the merge commit in front of the ticket's commits. The runner leaves such a copy out, but only if it changes no file and has the same author, author date and message as a merge commit that reached the base after the ticket was last published.
+
 The ticket gets `factory:blocked`, and nothing is pushed, when:
 
-- anybody added, removed or edited a commit, even an empty one or only its message
+- anybody added, removed or edited a commit, even an empty one or only its message. GitHub's copy of a merge commit, described above, is the only exception
 - the branch still holds commits of the PR below it
 - the branch does not sit on the current commit of its base, for example because something else was merged after GitHub's rebase. In a taller stack, sitting on the commit that the runner itself just moved the PR below away from is fine
 - there is no saved head, because the PR was last published by a runner version that did not save one

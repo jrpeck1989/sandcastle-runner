@@ -12,7 +12,7 @@ import { savePublishedHead } from "../src/adapters/published-head.ts";
 import { baseRecordMessage, parseBaseRecord } from "../src/core/issue-branch.ts";
 import { keptRef } from "../src/core/kept-commits.ts";
 import type { BranchRestacker } from "../src/core/restack.ts";
-import { mergeOnGitHub, rebaseLikeGitHub } from "./helpers/github-merge.ts";
+import { mergeOnGitHub, rebaseLikeGitHub, rebaseStackButton } from "./helpers/github-merge.ts";
 
 let project: TempProject;
 let restacker: BranchRestacker;
@@ -341,6 +341,125 @@ describe("a branch GitHub rebased after its parent merged, which drops the base 
     await project.gitAsPerson(["commit", "--quiet", "--all", "--amend", "--no-edit"]);
     await project.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:${branchOf(2)}`]);
     await expectRefused(await restack(2, "main"), 2, await project.remoteTip(branchOf(2)), /not the commits/);
+  });
+
+  describe("with the empty copy of a merge commit that \"Rebase stack\" adds", () => {
+    /** Puts one more commit between main and issue 2's own commit. `args` go to `git commit`. */
+    const withLeadingCommit = async (args: readonly string[], file?: string): Promise<string> => {
+      const own = await project.remoteTip(branchOf(2));
+      await project.gitAsPerson(["checkout", "--quiet", "-B", "lead", "origin/main"]);
+      if (file !== undefined) {
+        writeFileSync(join(project.personDir, file), "extra\n");
+        await project.gitAsPerson(["add", file]);
+      }
+      await project.gitAsPerson(["commit", "--quiet", "--allow-empty", ...args]);
+      await project.gitAsPerson(["cherry-pick", own]);
+      await project.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:${branchOf(2)}`]);
+      return project.remoteTip(branchOf(2));
+    };
+
+    it("accepts it, and leaves the copy out of the restored branch", async () => {
+      await publishedStack();
+      const trunk = await mergeOnGitHub(project, branchOf(1), "merge");
+      const rebased = await rebaseStackButton(project, branchOf(2), branchOf(1), "main", trunk);
+      expect(await subjectsAfter(2, trunk)).toEqual(["Change two.txt by hand", `Merge ${branchOf(1)}`]);
+
+      const result = await restack(2, "main");
+
+      expect(result).toMatchObject({ status: "restacked", oldTip: rebased, baseSha: trunk });
+      expect(await subjectsAfter(2, trunk)).toEqual(["Change two.txt by hand", "Start factory work on #2"]);
+      if (result.status !== "restacked") throw new Error("expected a restack");
+      expect(await project.remoteTip(result.recoveryBranch)).toBe(rebased);
+    });
+
+    it("accepts copies of two merges, when main moved on before the button was pressed", async () => {
+      await publishedStack();
+      const first = await mergeOnGitHub(project, branchOf(1), "merge");
+      await project.gitAsPerson(["push", "--quiet", "origin", `${first}:refs/heads/unrelated`]);
+      await project.pushAsPerson("unrelated", "other.txt", "other\n");
+      const second = await mergeOnGitHub(project, "unrelated", "merge");
+      await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+      const own = await project.remoteTip(branchOf(2));
+      await project.gitAsPerson(["checkout", "--quiet", "-B", "copies", "origin/main"]);
+      for (const merge of [first, second]) await project.gitAsPerson(["commit", "--quiet", "--allow-empty", `--reuse-message=${merge}`]);
+      await project.gitAsPerson(["cherry-pick", own]);
+      await project.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:${branchOf(2)}`]);
+
+      expect(await restack(2, "main")).toMatchObject({ status: "restacked", baseSha: second });
+    });
+
+    it("carries a stack of three on when both upper branches got a copy", async () => {
+      await stackOfTwo();
+      await startBranch(3, branchOf(2));
+      await project.pushAsPerson(branchOf(3), "three.txt", "three\n");
+      for (const issue of [1, 2, 3]) await publish(issue);
+      const oldMiddle = await project.remoteTip(branchOf(2));
+      const trunk = await mergeOnGitHub(project, branchOf(1), "merge");
+      await rebaseStackButton(project, branchOf(2), branchOf(1), "main", trunk);
+      await rebaseStackButton(project, branchOf(3), oldMiddle, branchOf(2), trunk);
+
+      expect(await restack(2, "main")).toMatchObject({ status: "restacked", baseSha: trunk });
+      expect(await restack(3, branchOf(2))).toMatchObject({ status: "restacked" });
+      expect(await subjectsAfter(3, trunk)).toEqual([
+        "Change three.txt by hand", "Start factory work on #3", "Change two.txt by hand", "Start factory work on #2",
+      ]);
+    });
+
+    it("refuses a copy that changes a file", async () => {
+      await publishedStack();
+      const trunk = await mergeOnGitHub(project, branchOf(1), "merge");
+      await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+      const tip = await withLeadingCommit([`--reuse-message=${trunk}`], "extra.txt");
+      await expectRefused(await restack(2, "main"), 2, tip, /not the commits/);
+    });
+
+    it.each([
+      ["message", ["-m", "Merge something else"]],
+      ["author", ["--author=Someone <someone@example.invalid>"]],
+      ["date", ["--date=2001-02-03T04:05:06Z"]],
+    ] as const)("refuses an empty commit whose %s is not that of the merge", async (_what, change) => {
+      await publishedStack();
+      const trunk = await mergeOnGitHub(project, branchOf(1), "merge");
+      await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+      await project.gitAsPerson(["checkout", "--quiet", "-B", "copy", "origin/main"]);
+      await project.gitAsPerson(["commit", "--quiet", "--allow-empty", `--reuse-message=${trunk}`]);
+      await project.gitAsPerson(["commit", "--quiet", "--amend", "--allow-empty", "--no-edit", ...change]);
+      const tip = await withLeadingCommit([`--reuse-message=${await project.gitAsPerson(["rev-parse", "copy"])}`]);
+      await expectRefused(await restack(2, "main"), 2, tip, /not the commits/);
+    });
+
+    it("refuses an empty copy of a commit on main that is not a merge", async () => {
+      await publishedStack();
+      const trunk = await mergeOnGitHub(project, branchOf(1), "squash");
+      await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+      const tip = await withLeadingCommit([`--reuse-message=${trunk}`]);
+      await expectRefused(await restack(2, "main"), 2, tip, /not the commits/);
+    });
+
+    it("refuses a copy of a merge that main does not hold", async () => {
+      await publishedStack();
+      await mergeOnGitHub(project, branchOf(1), "squash");
+      await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+      const start = (await project.gitAsPerson(["rev-parse", "origin/main~1"])).trim();
+      await project.gitAsPerson(["checkout", "--quiet", "-B", "elsewhere", start]);
+      await project.gitAsPerson(["merge", "--quiet", "--no-ff", "-m", "Merge elsewhere", `origin/${branchOf(1)}`]);
+      const tip = await withLeadingCommit(["--reuse-message=elsewhere"]);
+      await expectRefused(await restack(2, "main"), 2, tip, /not the commits/);
+    });
+
+    it("refuses a copy placed after the ticket's own commit, or one with no other commit", async () => {
+      await publishedStack();
+      const trunk = await mergeOnGitHub(project, branchOf(1), "merge");
+      await rebaseLikeGitHub(project, branchOf(2), branchOf(1), "main");
+      await project.gitAsPerson(["commit", "--quiet", "--allow-empty", `--reuse-message=${trunk}`]);
+      await project.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:${branchOf(2)}`]);
+      await expectRefused(await restack(2, "main"), 2, await project.remoteTip(branchOf(2)), /not the commits/);
+
+      await project.gitAsPerson(["checkout", "--quiet", "-B", "only", "origin/main"]);
+      await project.gitAsPerson(["commit", "--quiet", "--allow-empty", `--reuse-message=${trunk}`]);
+      await project.gitAsPerson(["push", "--quiet", "--force", "origin", `HEAD:${branchOf(2)}`]);
+      await expectRefused(await restack(2, "main"), 2, await project.remoteTip(branchOf(2)), /not the commits/);
+    });
   });
 
   it("refuses a branch that still holds its parent's commits", async () => {
