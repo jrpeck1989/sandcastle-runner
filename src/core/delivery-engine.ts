@@ -512,6 +512,12 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     return lastError;
   };
 
+  type AwaitingHumanOutcome = {
+    readonly stageUpdated: boolean;
+    readonly stageUpdateError?: string;
+    readonly pullLinkWarning?: string;
+  };
+
   /**
    * Moves the ticket to `awaiting-human` and idempotently links the published PR
    * URL onto trackers that require explicit linking (such as Linear). A transient
@@ -520,11 +526,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
   const moveToAwaitingHuman = async (
     pull: PublishedPullRequest,
     redactValues: readonly string[],
-  ): Promise<{
-    readonly stageUpdated: boolean;
-    readonly stageUpdateError?: string;
-    readonly pullLinkWarning?: string;
-  }> => {
+  ): Promise<AwaitingHumanOutcome> => {
     const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
     if (stageErr !== null) {
       return { stageUpdated: false, stageUpdateError: stageErr };
@@ -720,19 +722,14 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           });
 
           let checkReport: CheckReportOutcome;
-          let stageUpdated = false;
-          let stageUpdateError: string | undefined;
-          let pullLinkWarning: string | undefined;
+          let stageResult: AwaitingHumanOutcome = { stageUpdated: false };
           let finalCheckpoint: CheckpointRecord;
 
           if (effectiveCheckReporter === undefined) {
             checkReport = skippedCheckReport;
             finalCheckpoint = await saveFastCheckpoint("published", basePubState);
             if (deps.withoutIndependentCheck === true) {
-              const moved = await moveToAwaitingHuman(pubRes.pull, secrets);
-              stageUpdated = moved.stageUpdated;
-              stageUpdateError = moved.stageUpdateError;
-              pullLinkWarning = moved.pullLinkWarning;
+              stageResult = await moveToAwaitingHuman(pubRes.pull, secrets);
             }
           } else {
             const reportRes = await reportIndependentReviewCheck({
@@ -752,10 +749,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
                 externalId: reportRes.externalId,
                 checkName: reportRes.checkName,
               };
-              const moved = await moveToAwaitingHuman(pubRes.pull, secrets);
-              stageUpdated = moved.stageUpdated;
-              stageUpdateError = moved.stageUpdateError;
-              pullLinkWarning = moved.pullLinkWarning;
+              stageResult = await moveToAwaitingHuman(pubRes.pull, secrets);
               finalCheckpoint = await saveFastCheckpoint("reported", {
                 ...basePubState,
                 checkReported: true,
@@ -816,9 +810,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             publishAction: pubRes.action,
             autoMerge: false,
             checkReport,
-            stageUpdated,
-            ...(stageUpdateError === undefined ? {} : { stageUpdateError }),
-            ...(pullLinkWarning === undefined ? {} : { pullLinkWarning }),
+            ...stageResult,
             checkpoint: finalCheckpoint,
             next:
               checkReport.status === "reported" || (checkReport.status === "skipped" && deps.withoutIndependentCheck === true)
@@ -2010,17 +2002,12 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
 
       // 14. Separate Report stage (Checks-write-only authority; binds external_id to pr-<number>:<baseSha>).
       let checkReport: CheckReportOutcome;
-      let stageUpdated = false;
-      let stageUpdateError: string | undefined;
-      let pullLinkWarning: string | undefined;
+      let stageResult: AwaitingHumanOutcome = { stageUpdated: false };
 
       if (effectiveCheckReporter === undefined) {
         checkReport = skippedCheckReport;
         if (deps.withoutIndependentCheck === true) {
-          const moved = await moveToAwaitingHuman(pubResult.pull, allSecrets);
-          stageUpdated = moved.stageUpdated;
-          stageUpdateError = moved.stageUpdateError;
-          pullLinkWarning = moved.pullLinkWarning;
+          stageResult = await moveToAwaitingHuman(pubResult.pull, allSecrets);
         }
       } else {
         const reportRes = await reportIndependentReviewCheck({
@@ -2040,10 +2027,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             externalId: reportRes.externalId,
             checkName: reportRes.checkName,
           };
-          const moved = await moveToAwaitingHuman(pubResult.pull, allSecrets);
-          stageUpdated = moved.stageUpdated;
-          stageUpdateError = moved.stageUpdateError;
-          pullLinkWarning = moved.pullLinkWarning;
+          stageResult = await moveToAwaitingHuman(pubResult.pull, allSecrets);
           finalCheckpoint = await saveCheckpoint("reported", {
             base: plan.base,
             headSha: currentHead,
@@ -2122,9 +2106,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         publishAction: pubResult.action,
         autoMerge: false,
         checkReport,
-        stageUpdated,
-        ...(stageUpdateError === undefined ? {} : { stageUpdateError }),
-        ...(pullLinkWarning === undefined ? {} : { pullLinkWarning }),
+        ...stageResult,
         checkpoint: finalCheckpoint,
         next:
           checkReport.status === "reported" || (checkReport.status === "skipped" && deps.withoutIndependentCheck === true)

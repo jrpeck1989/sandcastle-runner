@@ -350,7 +350,7 @@ export interface ReadOnlyIssueTracker {
   readParentSpec(parentId: TicketId): Promise<ParentSpec | null>;
 }
 
-/** Mutation surface of an `IssueTracker` (claim/stage transitions, PR links, and handover comments). */
+/** Mutation surface of an `IssueTracker` (claim/stage transitions, PR links, and handoff comments). */
 export interface IssueTrackerWriter {
   setStage(ticketId: TicketId, stage: TicketStage | null): Promise<StageTransitionResult>;
   postHandover(ticketId: TicketId, body: string): Promise<HandoverPostResult>;

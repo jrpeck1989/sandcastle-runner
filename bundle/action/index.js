@@ -86781,18 +86781,13 @@ var runTicket = async (deps) => {
             timestamp: clock3.nowIso()
           });
           let checkReport;
-          let stageUpdated = false;
-          let stageUpdateError;
-          let pullLinkWarning;
+          let stageResult = { stageUpdated: false };
           let finalCheckpoint;
           if (effectiveCheckReporter === void 0) {
             checkReport = skippedCheckReport;
             finalCheckpoint = await saveFastCheckpoint("published", basePubState);
             if (deps.withoutIndependentCheck === true) {
-              const moved = await moveToAwaitingHuman(pubRes.pull, secrets);
-              stageUpdated = moved.stageUpdated;
-              stageUpdateError = moved.stageUpdateError;
-              pullLinkWarning = moved.pullLinkWarning;
+              stageResult = await moveToAwaitingHuman(pubRes.pull, secrets);
             }
           } else {
             const reportRes = await reportIndependentReviewCheck({
@@ -86812,10 +86807,7 @@ var runTicket = async (deps) => {
                 externalId: reportRes.externalId,
                 checkName: reportRes.checkName
               };
-              const moved = await moveToAwaitingHuman(pubRes.pull, secrets);
-              stageUpdated = moved.stageUpdated;
-              stageUpdateError = moved.stageUpdateError;
-              pullLinkWarning = moved.pullLinkWarning;
+              stageResult = await moveToAwaitingHuman(pubRes.pull, secrets);
               finalCheckpoint = await saveFastCheckpoint("reported", {
                 ...basePubState,
                 checkReported: true,
@@ -86875,9 +86867,7 @@ var runTicket = async (deps) => {
             publishAction: pubRes.action,
             autoMerge: false,
             checkReport,
-            stageUpdated,
-            ...stageUpdateError === void 0 ? {} : { stageUpdateError },
-            ...pullLinkWarning === void 0 ? {} : { pullLinkWarning },
+            ...stageResult,
             checkpoint: finalCheckpoint,
             next: checkReport.status === "reported" || checkReport.status === "skipped" && deps.withoutIndependentCheck === true ? "human-review" : "retry-report"
           };
@@ -87857,16 +87847,11 @@ var runTicket = async (deps) => {
         timestamp: clock3.nowIso()
       });
       let checkReport;
-      let stageUpdated = false;
-      let stageUpdateError;
-      let pullLinkWarning;
+      let stageResult = { stageUpdated: false };
       if (effectiveCheckReporter === void 0) {
         checkReport = skippedCheckReport;
         if (deps.withoutIndependentCheck === true) {
-          const moved = await moveToAwaitingHuman(pubResult.pull, allSecrets);
-          stageUpdated = moved.stageUpdated;
-          stageUpdateError = moved.stageUpdateError;
-          pullLinkWarning = moved.pullLinkWarning;
+          stageResult = await moveToAwaitingHuman(pubResult.pull, allSecrets);
         }
       } else {
         const reportRes = await reportIndependentReviewCheck({
@@ -87886,10 +87871,7 @@ var runTicket = async (deps) => {
             externalId: reportRes.externalId,
             checkName: reportRes.checkName
           };
-          const moved = await moveToAwaitingHuman(pubResult.pull, allSecrets);
-          stageUpdated = moved.stageUpdated;
-          stageUpdateError = moved.stageUpdateError;
-          pullLinkWarning = moved.pullLinkWarning;
+          stageResult = await moveToAwaitingHuman(pubResult.pull, allSecrets);
           finalCheckpoint = await saveCheckpoint("reported", {
             base: plan.base,
             headSha: currentHead,
@@ -87967,9 +87949,7 @@ var runTicket = async (deps) => {
         publishAction: pubResult.action,
         autoMerge: false,
         checkReport,
-        stageUpdated,
-        ...stageUpdateError === void 0 ? {} : { stageUpdateError },
-        ...pullLinkWarning === void 0 ? {} : { pullLinkWarning },
+        ...stageResult,
         checkpoint: finalCheckpoint,
         next: checkReport.status === "reported" || checkReport.status === "skipped" && deps.withoutIndependentCheck === true ? "human-review" : "retry-report"
       };

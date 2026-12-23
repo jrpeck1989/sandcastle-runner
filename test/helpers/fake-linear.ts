@@ -457,35 +457,23 @@ export const createFakeLinearServer = (
       }
       // Linear's attachmentCreate is natively idempotent on (issueId, url): updating an existing attachment in place.
       const existingIdx = found.attachments.findIndex((item) => item.url === url);
-      if (existingIdx >= 0) {
-        const existing = found.attachments[existingIdx];
-        if (existing !== undefined) {
-          const updated: FakeLinearAttachment = { id: existing.id, url, title };
-          found.attachments[existingIdx] = updated;
-          return Promise.resolve(
-            jsonResponse({
-              data: {
-                attachmentCreate: {
-                  success: true,
-                  attachment: { id: updated.id, url: updated.url },
-                },
-              },
-            }),
-          );
-        }
-      }
-      const created: FakeLinearAttachment = {
-        id: `attachment-uuid-${String(nextAttachmentSeq++).padStart(4, "0")}`,
+      const existing = existingIdx >= 0 ? found.attachments[existingIdx] : undefined;
+      const saved: FakeLinearAttachment = {
+        id: existing?.id ?? `attachment-uuid-${String(nextAttachmentSeq++).padStart(4, "0")}`,
         url,
         title,
       };
-      found.attachments.push(created);
+      if (existing !== undefined) {
+        found.attachments[existingIdx] = saved;
+      } else {
+        found.attachments.push(saved);
+      }
       return Promise.resolve(
         jsonResponse({
           data: {
             attachmentCreate: {
               success: true,
-              attachment: { id: created.id, url: created.url },
+              attachment: { id: saved.id, url: saved.url },
             },
           },
         }),

@@ -1263,7 +1263,7 @@ describe("live Settle Ticket", () => {
       expect(linear.issuesById.get("ENG-8")?.comments).toEqual([]);
     });
 
-    it("keeps Blocked handover comments and fail-closed done-label protection unchanged", async () => {
+    it("keeps Blocked Handoff comments and fail-closed done-label protection unchanged", async () => {
       const linear = createFakeLinearServer(
         [
           {
@@ -1282,7 +1282,7 @@ describe("live Settle Ticket", () => {
         { apiKey: LINEAR_API_KEY, teamKey: "ENG" },
       );
 
-      // Blocked delivery (even when PR was published but Report failed) posts a handover comment and attaches nothing.
+      // Blocked delivery (even when PR was published but Report failed) posts a Handoff comment and attaches nothing.
       const blocked = await settleLinear(linear, "ENG-9", { publish: PUBLISHED, report: FAILED });
       expect(blocked.result.exitCode, blocked.result.stdout).toBe(0);
       expect(linear.issuesById.get("ENG-9")?.labels.map((l) => l.name)).toContain("factory:blocked");
