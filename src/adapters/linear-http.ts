@@ -495,6 +495,38 @@ export const fetchLinearComments = async (
   return comments;
 };
 
+export interface LinearTeamNode {
+  readonly id: string;
+  readonly key: string;
+}
+
+const LIST_TEAMS_QUERY = `query ListTeams($after: String) {
+  teams(first: 50, after: $after) {
+    nodes { id key }
+    pageInfo { hasNextPage endCursor }
+  }
+}`;
+
+/** Paginates all teams visible in the Linear workspace. */
+export const fetchLinearTeams = async (request: LinearGraphQLRequest): Promise<readonly LinearTeamNode[]> => {
+  const results: LinearTeamNode[] = [];
+  let after: string | null = null;
+  for (let page = 0; page < MAX_LINEAR_PAGES; page += 1) {
+    const data: { teams: { nodes: readonly LinearTeamNode[]; pageInfo?: RawPageInfo } } = await request<{
+      teams: { nodes: readonly LinearTeamNode[]; pageInfo?: RawPageInfo };
+    }>(LIST_TEAMS_QUERY, { after });
+    for (const node of data.teams.nodes) {
+      results.push({ id: node.id, key: node.key });
+    }
+    const pageInfo: RawPageInfo | undefined = data.teams.pageInfo;
+    if (pageInfo?.hasNextPage !== true || typeof pageInfo.endCursor !== "string" || pageInfo.endCursor === "") {
+      break;
+    }
+    after = pageInfo.endCursor;
+  }
+  return results;
+};
+
 const GET_TEAM_QUERY = `query GetTeam($key: String!) {
   teams(filter: { key: { eq: $key } }) {
     nodes { id }

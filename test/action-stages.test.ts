@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runActionStage } from "../src/action/stages.ts";
 import { runPreflightCommand } from "../src/adapters/preflight-runner.ts";
+import { createTempProject } from "../src/adapters/temp-project.ts";
+import { createFakeLinearServer } from "./helpers/fake-linear.ts";
 import {
   ACTION_STAGES,
   DELIVERY_PLAN_SCHEMA_VERSION,
@@ -555,6 +557,104 @@ describe("action-stages pure core", () => {
       expect(result.stdout).toContain("Confirmation mismatch");
       expect(result.stdout).not.toContain("ACTIONS_RUNTIME_TOKEN");
       expect("ACTIONS_RUNTIME_TOKEN" in env).toBe(false);
+    });
+
+    it("auto-discovers a single-team Linear workspace in live Plan & Claim without teamKey, caches team ID, and refuses multi-team workspaces unless an explicit ticket is provided", async () => {
+      const project = await createTempProject();
+      tempDirs.push(project.root);
+      writeFileSync(
+        join(project.repoDir, "sandcastle-runner.config.json"),
+        JSON.stringify({
+          schemaVersion: 1,
+          tracker: { type: "linear" },
+        }),
+      );
+
+      const apiKey = "dummy-linear-plan-claim-key";
+      const baseEnv: Record<string, string> = {
+        INPUT_STAGE: "plan-claim",
+        INPUT_MODE: "live",
+        GITHUB_ACTIONS: "true",
+        GITHUB_EVENT_NAME: "workflow_dispatch",
+        GITHUB_REPOSITORY: "example-org/example-repo",
+        GITHUB_ACTOR: "maintainer",
+        GITHUB_REF: "refs/heads/main",
+        GITHUB_REF_PROTECTED: "true",
+        LINEAR_API_KEY: apiKey,
+      };
+
+      const singleTeam = createFakeLinearServer(
+        [
+          {
+            id: "OPS-250",
+            uuid: "uuid-ops-250",
+            title: "Ship single-team Linear discovery",
+            teamKey: "OPS",
+            labels: ["ready-for-agent", "factory:run"],
+          },
+        ],
+        {
+          apiKey,
+          teams: [{ id: "team-uuid-ops", key: "OPS" }],
+        },
+      );
+
+      const claimed = await runActionStage({
+        cwd: project.repoDir,
+        env: baseEnv,
+        fetchFn: singleTeam.fetchFn,
+      });
+      expect(claimed.exitCode).toBe(0);
+      expect(JSON.parse(claimed.stdout)).toMatchObject({
+        shouldRun: true,
+        ticketId: "OPS-250",
+        displayId: "OPS-250",
+      });
+      expect(singleTeam.requests.filter((r) => r.operation === "ListTeams")).toHaveLength(1);
+      expect(singleTeam.requests.filter((r) => r.operation === "GetTeam")).toHaveLength(0);
+      expect(singleTeam.issuesById.get("OPS-250")?.labels.map((l) => l.name)).toContain("factory:implementing");
+
+      const multiTeam = createFakeLinearServer(
+        [
+          { id: "ENG-10", title: "ENG task", teamKey: "ENG", labels: ["ready-for-agent", "factory:run"] },
+          {
+            id: "OPS-250",
+            uuid: "uuid-ops-250",
+            title: "OPS task",
+            teamKey: "OPS",
+            labels: ["ready-for-agent", "factory:run"],
+          },
+        ],
+        {
+          apiKey,
+          teams: [
+            { id: "team-uuid-eng", key: "ENG" },
+            { id: "team-uuid-ops", key: "OPS" },
+          ],
+        },
+      );
+
+      const multiRefused = await runActionStage({
+        cwd: project.repoDir,
+        env: baseEnv,
+        fetchFn: multiTeam.fetchFn,
+      });
+      expect(multiRefused.exitCode).toBe(1);
+      expect(multiRefused.stdout).toContain("ENG, OPS");
+      expect(multiRefused.stdout).toContain("tracker.teamKey");
+      expect(multiTeam.mutations).toHaveLength(0);
+
+      const multiExplicit = await runActionStage({
+        cwd: project.repoDir,
+        env: { ...baseEnv, INPUT_TICKET: "OPS-250" },
+        fetchFn: multiTeam.fetchFn,
+      });
+      expect(multiExplicit.exitCode).toBe(0);
+      expect(JSON.parse(multiExplicit.stdout)).toMatchObject({
+        shouldRun: true,
+        ticketId: "OPS-250",
+      });
+      expect(multiTeam.issuesById.get("OPS-250")?.labels.map((l) => l.name)).toContain("factory:implementing");
     });
   });
 });

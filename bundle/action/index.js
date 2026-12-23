@@ -90395,6 +90395,28 @@ var fetchLinearComments = async (request2, identifier2) => {
   }
   return comments;
 };
+var LIST_TEAMS_QUERY = `query ListTeams($after: String) {
+  teams(first: 50, after: $after) {
+    nodes { id key }
+    pageInfo { hasNextPage endCursor }
+  }
+}`;
+var fetchLinearTeams = async (request2) => {
+  const results = [];
+  let after3 = null;
+  for (let page = 0; page < MAX_LINEAR_PAGES; page += 1) {
+    const data = await request2(LIST_TEAMS_QUERY, { after: after3 });
+    for (const node of data.teams.nodes) {
+      results.push({ id: node.id, key: node.key });
+    }
+    const pageInfo = data.teams.pageInfo;
+    if (pageInfo?.hasNextPage !== true || typeof pageInfo.endCursor !== "string" || pageInfo.endCursor === "") {
+      break;
+    }
+    after3 = pageInfo.endCursor;
+  }
+  return results;
+};
 var GET_TEAM_QUERY = `query GetTeam($key: String!) {
   teams(filter: { key: { eq: $key } }) {
     nodes { id }
@@ -90531,6 +90553,34 @@ var inferTeamKeyFromTicketId = (ticketId) => {
   const match6 = PREFIXED_IDENTIFIER_PATTERN.exec(ticketId.trim());
   return match6?.[1] ?? null;
 };
+var resolveSingleLinearTeam = (teams) => {
+  const unique5 = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  for (const team of teams) {
+    const id3 = team.id.trim();
+    const key = team.key.trim();
+    if (id3 !== "" && seenIds.has(id3)) continue;
+    if (id3 !== "") seenIds.add(id3);
+    unique5.push({ id: id3, key });
+  }
+  if (unique5.length === 0) {
+    throw new Error(
+      "No Linear teams were found in this workspace. Verify LINEAR_API_KEY permissions or set tracker.teamKey."
+    );
+  }
+  if (unique5.length > 1) {
+    const availableKeys = [...new Set(unique5.map((team) => team.key).filter((key) => key !== ""))].sort();
+    const keyList = availableKeys.length > 0 ? ` (${availableKeys.join(", ")})` : "";
+    throw new Error(
+      `Multiple Linear teams found in this workspace${keyList}. Set tracker.teamKey to choose which team to discover.`
+    );
+  }
+  const [only] = unique5;
+  if (only === void 0 || only.id === "") {
+    throw new Error(`Linear team "${only?.key ?? ""}" returned an empty team ID.`);
+  }
+  return { id: only.id, key: normalizeLinearTeamKey(only.key) };
+};
 var truncateParentDescription = (description, maxChars = MAX_PARENT_DESCRIPTION_CHARS) => {
   if (description.length <= maxChars) return description;
   return `${description.slice(0, maxChars)}
@@ -90588,17 +90638,30 @@ var inferDoneLabel = (explicitDoneLabel, policy) => {
   }
   return resolveDoneLabel();
 };
-var createReadOnlyLinearIssueTracker = (options) => {
+var buildReadOnlyLinearIssueTracker = (options, cache) => {
   const configuredTeamKey = options.teamKey !== void 0 ? normalizeLinearTeamKey(options.teamKey) : void 0;
   const defaultPolicy = options.policy ?? DEFAULT_QUEUE_POLICY;
   const maxParentChars = options.maxParentDescriptionChars ?? MAX_PARENT_DESCRIPTION_CHARS;
   const { request: request2 } = options;
+  const resolveDiscoveryTeamKey = async (explicitId) => {
+    if (configuredTeamKey !== void 0) return configuredTeamKey;
+    if (explicitId !== null) {
+      const inferred = inferTeamKeyFromTicketId(explicitId);
+      if (inferred !== null) return normalizeLinearTeamKey(inferred);
+    }
+    if (cache.discoveredTeam !== void 0) return cache.discoveredTeam.key;
+    const discovered = resolveSingleLinearTeam(await fetchLinearTeams(request2));
+    cache.discoveredTeam = discovered;
+    cache.teamIdByKey.set(discovered.key, discovered.id);
+    return discovered.key;
+  };
   return {
     trackerType: "linear",
     async readQueueSnapshot(readOptions = {}) {
       const policy = readOptions.policy ?? defaultPolicy;
       const doneLabel = inferDoneLabel(options.doneLabel, policy);
-      const explicitId = readOptions.explicitTicketId !== void 0 && readOptions.explicitTicketId !== null ? readOptions.explicitTicketId.trim() : null;
+      const trimmedExplicit = readOptions.explicitTicketId?.trim() ?? "";
+      const explicitId = trimmedExplicit === "" ? null : trimmedExplicit;
       const targets = (readOptions.targetTicketIds ?? []).map((id3) => id3.trim()).filter((id3) => id3 !== "");
       const issuesById = /* @__PURE__ */ new Map();
       const blockersById = /* @__PURE__ */ new Map();
@@ -90670,13 +90733,9 @@ var createReadOnlyLinearIssueTracker = (options) => {
           scope5 = firstIssue?.teamKey ?? inferTeamKeyFromTicketId(targets[0] ?? "") ?? "linear";
         }
       } else {
-        if (configuredTeamKey === void 0) {
-          throw new Error(
-            "Linear queue discovery mode requires a teamKey (set tracker.teamKey or pass --team / targetTicketIds)."
-          );
-        }
-        scope5 = configuredTeamKey;
-        const teamIssues = await fetchLinearTeamIssues(request2, configuredTeamKey);
+        const teamKey = await resolveDiscoveryTeamKey(explicitId);
+        scope5 = teamKey;
+        const teamIssues = await fetchLinearTeamIssues(request2, teamKey);
         for (const issue of teamIssues) {
           recordIssue(issue);
         }
@@ -90794,24 +90853,27 @@ var createLinearIssueTracker = (options) => {
   const doneLabel = inferDoneLabel(options.doneLabel, policy);
   const labelColor = options.labelColor ?? DEFAULT_LINEAR_LABEL_COLOR;
   const { request: request2 } = options;
-  const teamIdCache = /* @__PURE__ */ new Map();
+  const cache = { teamIdByKey: /* @__PURE__ */ new Map() };
   const resolveTeamId = async (issueTeamKey, ticketId) => {
-    const rawKey = issueTeamKey ?? configuredTeamKey ?? inferTeamKeyFromTicketId(ticketId);
+    const rawKey = issueTeamKey ?? configuredTeamKey ?? cache.discoveredTeam?.key ?? inferTeamKeyFromTicketId(ticketId);
     if (rawKey === null) {
       throw new Error(`Cannot determine Linear team key for "${ticketId}". Configure tracker.teamKey.`);
     }
     const key = normalizeLinearTeamKey(rawKey);
-    const cached4 = teamIdCache.get(key);
+    const cached4 = cache.teamIdByKey.get(key);
     if (cached4 !== void 0) return cached4;
     const fetched = await fetchLinearTeamId(request2, key);
-    teamIdCache.set(key, fetched);
+    cache.teamIdByKey.set(key, fetched);
     return fetched;
   };
-  const reader = createReadOnlyLinearIssueTracker({
-    ...options,
-    policy,
-    doneLabel
-  });
+  const reader = buildReadOnlyLinearIssueTracker(
+    {
+      ...options,
+      policy,
+      doneLabel
+    },
+    cache
+  );
   return {
     ...reader,
     async setStage(ticketId, stage) {

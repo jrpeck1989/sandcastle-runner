@@ -44,3 +44,37 @@ runIssueTrackerContractTests("linear", {
     };
   },
 });
+
+runIssueTrackerContractTests("linear (single-team auto-discovery)", {
+  supportsDirectionMismatch: true,
+  supportsPullStacks: true,
+  setup: (seed) => {
+    const policy = {
+      ...DEFAULT_QUEUE_POLICY,
+      ...seed.policy,
+      approval: {
+        ...DEFAULT_QUEUE_POLICY.approval,
+        ...seed.policy?.approval,
+      },
+    };
+    const fake = createFakeLinearServer(seedTicketsToFakeLinear(seed.tickets, "OPS"), {
+      apiKey: API_KEY,
+      teams: [{ id: "team-uuid-ops", key: "OPS" }],
+      pageSize: 2,
+    });
+    const pulls = buildContractPulls(seed.pulls, policy, "main", MAIN_SHA);
+    const tracker = createLinearIssueTracker({
+      request: createLinearTransport(API_KEY, { fetchFn: fake.fetchFn }),
+      policy,
+      defaultBranch: { name: "main", sha: MAIN_SHA },
+      pulls: () => Promise.resolve(loaded(pulls)),
+    });
+
+    return {
+      tracker,
+      mutationCount: () => fake.mutations.length,
+      defaultBranchName: "main",
+      defaultBranchSha: MAIN_SHA,
+    };
+  },
+});

@@ -289,6 +289,100 @@ describe("CLI preview subcommand", () => {
     expect(missingKey.stderr).toContain("LINEAR_API_KEY");
   });
 
+  it("auto-discovers a single-team Linear workspace when teamKey is omitted, refuses multi-team/zero-team workspaces, and infers explicit/targeted ticket IDs", async () => {
+    const dir = makeTempDir();
+    const apiKey = "test-linear-autodiscover-secret-67890";
+    writeFileSync(
+      join(dir, "sandcastle-runner.config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        tracker: { type: "linear" },
+      }),
+    );
+
+    const singleTeamFake = createFakeLinearServer(
+      [
+        {
+          id: "OPS-250",
+          title: "Single-team task",
+          teamKey: "OPS",
+          labels: ["ready-for-agent", "factory:run"],
+        },
+      ],
+      {
+        apiKey,
+        teams: [{ id: "team-uuid-ops", key: "OPS" }],
+      },
+    );
+
+    const singleRes = await runCliAsync(["preview", "--json"], {
+      cwd: dir,
+      env: { LINEAR_API_KEY: apiKey },
+      fetchFn: singleTeamFake.fetchFn,
+    });
+    expect(singleRes.exitCode).toBe(0);
+    expect(singleRes.stderr).toBe("");
+    expect(singleTeamFake.mutations).toEqual([]);
+    const singleParsed = JSON.parse(singleRes.stdout) as QueuePreview;
+    expect(singleParsed.next?.id).toBe("OPS-250");
+
+    const multiTeamFake = createFakeLinearServer(
+      [
+        { id: "ENG-10", title: "ENG task", teamKey: "ENG", labels: ["ready-for-agent", "factory:run"] },
+        { id: "OPS-250", title: "OPS task", teamKey: "OPS", labels: ["ready-for-agent", "factory:run"] },
+      ],
+      {
+        apiKey,
+        teams: [
+          { id: "team-uuid-ops", key: "OPS" },
+          { id: "team-uuid-eng", key: "ENG" },
+        ],
+      },
+    );
+
+    const multiFail = await runCliAsync(["preview", "--json"], {
+      cwd: dir,
+      env: { LINEAR_API_KEY: apiKey },
+      fetchFn: multiTeamFake.fetchFn,
+    });
+    expect(multiFail.exitCode).toBe(1);
+    expect(multiFail.stderr).toContain("ENG, OPS");
+    expect(multiFail.stderr).toContain("tracker.teamKey");
+    expect(multiFail.stderr).not.toContain(apiKey);
+    expect(multiTeamFake.mutations).toEqual([]);
+
+    // Explicit --issue lookup still infers OPS in a multi-team workspace without teamKey.
+    const explicitRes = await runCliAsync(["preview", "--issue", "OPS-250", "--json"], {
+      cwd: dir,
+      env: { LINEAR_API_KEY: apiKey },
+      fetchFn: multiTeamFake.fetchFn,
+    });
+    expect(explicitRes.exitCode).toBe(0);
+    expect(multiTeamFake.mutations).toEqual([]);
+    const explicitParsed = JSON.parse(explicitRes.stdout) as QueuePreview;
+    expect(explicitParsed.next?.id).toBe("OPS-250");
+    expect(explicitParsed.explicit?.id).toBe("OPS-250");
+
+    // Targeted --tickets lookup also infers OPS without teamKey.
+    const targetedRes = await runCliAsync(["preview", "--tickets", "OPS-250", "--json"], {
+      cwd: dir,
+      env: { LINEAR_API_KEY: apiKey },
+      fetchFn: multiTeamFake.fetchFn,
+    });
+    expect(targetedRes.exitCode).toBe(0);
+    expect((JSON.parse(targetedRes.stdout) as QueuePreview).next?.id).toBe("OPS-250");
+
+    const zeroTeamFake = createFakeLinearServer([], { apiKey, teams: [] });
+    const zeroFail = await runCliAsync(["preview"], {
+      cwd: dir,
+      env: { LINEAR_API_KEY: apiKey },
+      fetchFn: zeroTeamFake.fetchFn,
+    });
+    expect(zeroFail.exitCode).toBe(1);
+    expect(zeroFail.stderr).toMatch(/no linear teams/i);
+    expect(zeroTeamFake.mutations).toEqual([]);
+  });
+
   it("runs read-only preview against local-markdown ticket files without modifying disk", async () => {
     const dir = makeTempDir();
     const ticketsDir = join(dir, "tickets");

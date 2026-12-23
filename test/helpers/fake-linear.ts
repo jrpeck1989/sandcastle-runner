@@ -52,10 +52,17 @@ export interface FakeLinearRequestLog {
   readonly variables: Record<string, unknown>;
 }
 
+export interface FakeLinearTeam {
+  readonly id: string;
+  readonly key: string;
+}
+
 export interface FakeLinearOptions {
   readonly apiKey?: string;
   readonly teamKey?: string;
   readonly teamId?: string;
+  /** Explicit list of teams in the workspace (overrides single-team `teamKey`/`teamId` default). */
+  readonly teams?: readonly FakeLinearTeam[];
   readonly pageSize?: number;
   readonly failParentFor?: readonly string[];
   readonly labelCreateRaceMode?: "throw-then-exists" | "null-then-exists" | "always-fail";
@@ -100,8 +107,10 @@ export const createFakeLinearServer = (
   options: FakeLinearOptions = {},
 ): FakeLinearServer => {
   const expectedApiKey = options.apiKey ?? DEFAULT_API_KEY;
-  const defaultTeamKey = options.teamKey ?? "ENG";
-  const teamId = options.teamId ?? "team-uuid-0001";
+  const defaultTeamKey = options.teamKey ?? options.teams?.[0]?.key ?? "ENG";
+  const teamId = options.teamId ?? options.teams?.[0]?.id ?? "team-uuid-0001";
+  const workspaceTeams: readonly FakeLinearTeam[] =
+    options.teams !== undefined ? options.teams : [{ id: teamId, key: defaultTeamKey }];
   const pageSize = options.pageSize ?? 50;
   const failParentSet = new Set(options.failParentFor ?? []);
   const failMutationSet = new Set(options.failMutationFor ?? []);
@@ -345,13 +354,31 @@ export const createFakeLinearServer = (
       );
     }
 
-    if (operation === "GetTeam") {
-      const key = varStr("key");
+    if (operation === "ListTeams") {
+      const after = typeof variables.after === "string" ? Number(variables.after) : 0;
+      const slice = workspaceTeams.slice(after, after + pageSize);
+      const nextOffset = after + slice.length;
+      const hasNextPage = nextOffset < workspaceTeams.length;
       return Promise.resolve(
         jsonResponse({
           data: {
             teams: {
-              nodes: key === defaultTeamKey ? [{ id: teamId }] : [],
+              nodes: slice.map((team) => ({ id: team.id, key: team.key })),
+              pageInfo: { hasNextPage, endCursor: hasNextPage ? String(nextOffset) : null },
+            },
+          },
+        }),
+      );
+    }
+
+    if (operation === "GetTeam") {
+      const key = varStr("key");
+      const matching = workspaceTeams.filter((team) => team.key === key);
+      return Promise.resolve(
+        jsonResponse({
+          data: {
+            teams: {
+              nodes: matching.map((team) => ({ id: team.id })),
             },
           },
         }),

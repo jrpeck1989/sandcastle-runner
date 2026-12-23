@@ -15,6 +15,7 @@ import {
   normalizeLinearTeamKey,
   planLinearStageLabelTransition,
   resolveLinearTicketState,
+  resolveSingleLinearTeam,
   truncateParentDescription,
 } from "../src/core/linear-tracker.ts";
 import {
@@ -125,6 +126,29 @@ describe("pure Linear tracker domain helpers", () => {
         title: "a".repeat(MAX_LINEAR_ATTACHMENT_TITLE_CHARS + 25),
       }).length,
     ).toBe(MAX_LINEAR_ATTACHMENT_TITLE_CHARS);
+  });
+
+  it("resolves a single Linear team and fails closed on zero or multiple teams", () => {
+    expect(resolveSingleLinearTeam([{ id: " team-1 ", key: " OPS " }])).toEqual({
+      id: "team-1",
+      key: "OPS",
+    });
+
+    expect(
+      resolveSingleLinearTeam([
+        { id: "team-1", key: "OPS" },
+        { id: "team-1", key: "OPS" },
+      ]),
+    ).toEqual({ id: "team-1", key: "OPS" });
+
+    expect(() => resolveSingleLinearTeam([])).toThrow(/no linear teams/i);
+    expect(() =>
+      resolveSingleLinearTeam([
+        { id: "team-2", key: "OPS" },
+        { id: "team-1", key: "ENG" },
+      ]),
+    ).toThrow(/ENG, OPS[\s\S]*tracker\.teamKey/);
+    expect(() => resolveSingleLinearTeam([{ id: "   ", key: "OPS" }])).toThrow(/empty/i);
   });
 });
 
