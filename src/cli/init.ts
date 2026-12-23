@@ -2,7 +2,8 @@
  * `init` CLI subcommand.
  *
  * Scaffolds a minimal schema-valid `sandcastle-runner.config.json` (outside
- * `.factory/`), an optional commit-SHA-pinned caller workflow, and an optional
+ * `.factory/`), an optional commit-SHA-pinned caller workflow, an optional
+ * workflow that starts a stack drain after a merge, and an optional
  * project Dockerfile snippet referencing `harness-binaries`. Refuses to
  * overwrite existing files unless `--force` is passed.
  */
@@ -58,6 +59,7 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
   let runnerRepo: string | undefined;
   let runnerRef: string | undefined;
   let reviewApp: string | undefined;
+  let drainAfterMerge = false;
   let includeDockerfile = false;
   let dockerfilePath: string | undefined;
   let baseImage: string | undefined;
@@ -78,6 +80,8 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
       includeWorkflow = true;
     } else if (arg === "--dockerfile") {
       includeDockerfile = true;
+    } else if (arg === "--drain-after-merge") {
+      drainAfterMerge = true;
     } else if (arg === "--no-detect") {
       detectCheckCommand = false;
     } else if (arg === "--config") {
@@ -166,6 +170,7 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
       ...(runnerRepo !== undefined ? { runnerRepo } : {}),
       ...(runnerRef !== undefined ? { runnerRef } : {}),
       ...(reviewApp !== undefined ? { reviewApp } : {}),
+      ...(drainAfterMerge ? { drainAfterMerge } : {}),
       ...(includeDockerfile ? { includeDockerfile } : {}),
       ...(dockerfilePath !== undefined ? { dockerfilePath } : {}),
       ...(baseImage !== undefined ? { baseImage } : {}),

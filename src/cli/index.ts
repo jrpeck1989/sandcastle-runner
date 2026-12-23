@@ -34,6 +34,7 @@ const USAGE = [
   "                         [--check-command <cmd>] [--runtime <docker|podman>] [--image <ref>]",
   "                         [--config <path>] [--workflow-path <path> | --no-workflow]",
   "                         [--runner-repo <owner/name>] [--runner-ref <40-hex-sha>] [--review-app <slug>]",
+  "                         [--drain-after-merge]",
   "                         [--dockerfile] [--dockerfile-path <path>] [--base-image <ref>]",
   "                         [--force] [--json]",
   "  sandcastle-runner doctor [--config <path>] [--repo <owner/name>] [--profile <ci|local>]",

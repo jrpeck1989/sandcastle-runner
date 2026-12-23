@@ -3,7 +3,8 @@
  *
  * Produces a minimal, schema-valid `sandcastle-runner.config.json` (kept
  * outside `.factory/`), an optional commit-SHA-pinned GitHub Actions caller
- * workflow tailored to the chosen tracker and harnesses, and an optional
+ * workflow tailored to the chosen tracker and harnesses, an optional workflow
+ * that starts a stack drain when a runner pull request merges, and an optional
  * language-agnostic project Dockerfile snippet copying pinned CLIs from the
  * `harness-binaries` image.
  */
@@ -26,9 +27,11 @@ import {
   type HarnessRegistry,
   type ModelPreset,
 } from "./harness-registry.ts";
+import { DEFAULT_BRANCH_PREFIX } from "./pull-evidence.ts";
 
 export const DEFAULT_CONFIG_PATH = "sandcastle-runner.config.json";
 export const DEFAULT_WORKFLOW_PATH = ".github/workflows/sandcastle-delivery.yml";
+export const DRAIN_TRIGGER_PATH = ".github/workflows/drain-after-merge.yml";
 export const DEFAULT_DOCKERFILE_PATH = ".sandcastle/Dockerfile";
 export const DEFAULT_RUNNER_REPO = "jrpeck1989/sandcastle-runner";
 export const DEFAULT_BASE_IMAGE = "debian:bookworm-slim";
@@ -39,6 +42,8 @@ export const PLACEHOLDER_HARNESS_IMAGE =
 const COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const APP_SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
+/** GitHub runs workflows only from this directory, and the drain trigger names the file in a script variable. */
+const WORKFLOW_FILE_PATTERN = /^\.github\/workflows\/([A-Za-z0-9_][A-Za-z0-9_.-]*\.ya?ml)$/;
 
 export interface InitScaffoldOptions {
   readonly configPath?: string;
@@ -55,6 +60,8 @@ export interface InitScaffoldOptions {
   readonly runnerRepo?: string;
   readonly runnerRef?: string;
   readonly reviewApp?: string;
+  /** Turns stack draining on, and adds a workflow that starts a drain when a runner pull request merges. */
+  readonly drainAfterMerge?: boolean;
   readonly includeDockerfile?: boolean;
   readonly dockerfilePath?: string;
   readonly baseImage?: string;
@@ -148,6 +155,7 @@ const buildCallerWorkflow = (params: {
   readonly runnerRepo: string;
   readonly runnerRef: string;
   readonly reviewApp?: string;
+  readonly stackDrain: boolean;
   readonly registry: HarnessRegistry;
 }): string => {
   const isPlaceholder = params.runnerRef === PLACEHOLDER_RELEASE_SHA;
@@ -218,6 +226,15 @@ const buildCallerWorkflow = (params: {
     "# Deny all default workflow permissions; grant only minimum required scopes explicitly.",
     "permissions: {}",
     "",
+    ...(params.stackDrain
+      ? [
+          "# One delivery at a time, so a drain's follow-up run waits for the run that started it.",
+          "concurrency:",
+          "  group: sandcastle-delivery",
+          "  cancel-in-progress: false",
+          "",
+        ]
+      : []),
     "jobs:",
     "  deliver:",
     `    uses: ${usesLine}`,
@@ -227,9 +244,61 @@ const buildCallerWorkflow = (params: {
     `      config-path: ${params.configPath}`,
     "      issue: ${{ inputs.issue }}",
     "      mode: ${{ inputs.mode }}",
+    ...(params.stackDrain ? ["      stack-drain: true"] : []),
     reviewAppLine,
     "    secrets:",
     ...secretLines,
+    "",
+  ].join("\n");
+};
+
+const buildDrainTrigger = (deliveryWorkflow: string): string => {
+  const conditions = [
+    "github.event.pull_request.merged",
+    `startsWith(github.head_ref, '${DEFAULT_BRANCH_PREFIX}')`,
+    "github.event.pull_request.base.ref == github.event.repository.default_branch",
+    "github.event.pull_request.head.repo.full_name == github.repository",
+  ];
+  return [
+    "name: Drain After Merge",
+    "",
+    "# Starts a stack drain when a runner pull request merges into the default branch, so the pull",
+    "# requests above it move on by themselves. GitHub does not always rebase them.",
+    "# Every merge can use your model providers. To stop that, disable this workflow on the Actions page.",
+    "on:",
+    "  pull_request:",
+    "    types: [closed]",
+    "",
+    "permissions: {}",
+    "",
+    "# Several pull requests of a stack can merge at once, and only the last one has to start a drain.",
+    "# Any other pull request gets a group of its own, so closing it never cancels a waiting drain.",
+    "concurrency:",
+    "  group: >-",
+    "    drain-after-merge-${{",
+    ...conditions.map((condition) => `    ${condition} &&`),
+    "    'stack' || github.run_id }}",
+    "  cancel-in-progress: true",
+    "",
+    "jobs:",
+    "  start:",
+    "    name: Start a drain",
+    "    if: >-",
+    ...conditions.map((condition, index) => `      ${condition}${index === conditions.length - 1 ? "" : " &&"}`),
+    "    runs-on: ubuntu-24.04",
+    "    timeout-minutes: 5",
+    "    permissions:",
+    "      actions: write # Start the delivery workflow. This job has no other access and checks out no code.",
+    "    steps:",
+    "      - name: Give GitHub time to finish its own rebase",
+    "        run: sleep 60",
+    "      - name: Start the delivery workflow",
+    "        env:",
+    "          GH_TOKEN: ${{ github.token }}",
+    "          GH_REPO: ${{ github.repository }}",
+    `          DELIVERY_WORKFLOW: ${deliveryWorkflow}`,
+    "          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}",
+    '        run: gh workflow run "$DELIVERY_WORKFLOW" --ref "$DEFAULT_BRANCH" -f mode=live',
     "",
   ].join("\n");
 };
@@ -355,6 +424,18 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
     );
   }
 
+  const drainAfterMerge = options.drainAfterMerge === true;
+  const deliveryWorkflow = WORKFLOW_FILE_PATTERN.exec(workflowPath)?.[1];
+  if (drainAfterMerge) {
+    if (tracker !== "github-issues") errors.push(`Draining after a merge works only with the github-issues tracker, not "${tracker}".`);
+    if (!includeWorkflow) errors.push("Draining after a merge needs the delivery workflow, so it cannot be combined with --no-workflow.");
+    else if (deliveryWorkflow === undefined) {
+      errors.push(`To drain after a merge, the delivery workflow must be a .yml or .yaml file directly in .github/workflows, not "${workflowPath}".`);
+    } else if (workflowPath === DRAIN_TRIGGER_PATH) {
+      errors.push(`The delivery workflow needs a different file name: ${DRAIN_TRIGGER_PATH} is the workflow that starts it after a merge.`);
+    }
+  }
+
   const includeDockerfile = options.includeDockerfile === true;
   const dockerfilePath = normalizeRelativePath(options.dockerfilePath ?? DEFAULT_DOCKERFILE_PATH);
   if (includeDockerfile && !isSafeRelativePath(dockerfilePath)) {
@@ -438,6 +519,7 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
         }
       : {}),
     container: containerConfig,
+    ...(drainAfterMerge ? { stack: { mode: "github-native", autoDrain: true } } : {}),
   };
 
   const validation = parseRunnerConfig(rawConfig, registry);
@@ -468,9 +550,17 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
         runnerRepo,
         runnerRef,
         ...(reviewApp !== undefined ? { reviewApp } : {}),
+        stackDrain: drainAfterMerge,
         registry,
       }),
     });
+    if (drainAfterMerge && deliveryWorkflow !== undefined) {
+      files.push({ path: DRAIN_TRIGGER_PATH, kind: "workflow", content: buildDrainTrigger(deliveryWorkflow) });
+      notes.push(
+        "Give the delivery GitHub App the repository permission Actions: Read and write, and accept the change on its installation. Without it, a drain stops after one ticket.",
+        `Merging a runner pull request now starts a live drain, which uses your model providers. To switch that off, delete ${DRAIN_TRIGGER_PATH} or disable it on the Actions page.`,
+      );
+    }
     if (runnerRef === PLACEHOLDER_RELEASE_SHA) {
       notes.push(
         `Replace the placeholder commit SHA (${PLACEHOLDER_RELEASE_SHA}) in ${workflowPath} with a verified release commit SHA before running in CI.`,

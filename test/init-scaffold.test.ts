@@ -166,4 +166,86 @@ describe("buildInitScaffold", () => {
     expect(uppercaseReviewApp.ok).toBe(false);
     if (!uppercaseReviewApp.ok) expect(uppercaseReviewApp.errors.some((e) => e.includes("lowercase"))).toBe(true);
   });
+
+  describe("with drainAfterMerge", () => {
+    const scaffold = (options: Parameters<typeof buildInitScaffold>[0] = {}) =>
+      buildInitScaffold({ checkCommand: "npm test", reviewApp: "my-review-app", drainAfterMerge: true, ...options });
+    const workflowsOf = (result: ReturnType<typeof buildInitScaffold>) => {
+      if (!result.ok) throw new Error(result.errors.join("; "));
+      return result.files.filter((file) => file.kind === "workflow");
+    };
+
+    it("is off by default, and then sets up no draining at all", () => {
+      const result = buildInitScaffold({ checkCommand: "npm test" });
+      expect(workflowsOf(result).map((file) => file.path)).toEqual([DEFAULT_WORKFLOW_PATH]);
+      expect(workflowsOf(result)[0]?.content).not.toContain("stack-drain");
+      if (result.ok) expect(result.files[0]?.content).not.toContain("autoDrain");
+    });
+
+    it("turns draining on in the config and the delivery workflow", () => {
+      const result = scaffold();
+      if (!result.ok) throw new Error(result.errors.join("; "));
+      const config = parseRunnerConfig(JSON.parse(result.files.find((file) => file.kind === "config")?.content ?? ""));
+      expect(config).toMatchObject({ ok: true, config: { stack: { mode: "github-native", autoDrain: true } } });
+      const delivery = parseYaml(workflowsOf(result)[0]?.content ?? "") as {
+        on: Record<string, unknown>;
+        concurrency: unknown;
+        jobs: { deliver: { permissions: unknown; with: Record<string, unknown> } };
+      };
+      expect(Object.keys(delivery.on)).toEqual(["workflow_dispatch"]);
+      expect(delivery.concurrency).toEqual({ group: "sandcastle-delivery", "cancel-in-progress": false });
+      expect(delivery.jobs.deliver.with["stack-drain"]).toBe(true);
+      expect(delivery.jobs.deliver.permissions).toEqual({ contents: "read" });
+      expect(result.notes.some((note) => note.includes("Actions: Read and write"))).toBe(true);
+      expect(result.notes.some((note) => note.includes("uses your model providers"))).toBe(true);
+    });
+
+    it("adds a trigger that can only start workflows, for merged runner pull requests of this repository", () => {
+      const [, trigger] = workflowsOf(scaffold());
+      expect(trigger?.path).toBe(".github/workflows/drain-after-merge.yml");
+      const parsed = parseYaml(trigger?.content ?? "") as {
+        on: unknown;
+        permissions: unknown;
+        concurrency: { group: string; "cancel-in-progress": boolean };
+        jobs: Record<string, { if: string; permissions: unknown; steps: { uses?: string; run?: string; env?: Record<string, string> }[] }>;
+      };
+      expect(parsed.on).toEqual({ pull_request: { types: ["closed"] } });
+      expect(parsed.permissions).toEqual({});
+      expect(Object.keys(parsed.jobs)).toEqual(["start"]);
+      const job = parsed.jobs.start;
+      expect(job?.permissions).toEqual({ actions: "write" });
+      for (const condition of [
+        "github.event.pull_request.merged",
+        "startsWith(github.head_ref, 'factory/issue-')",
+        "github.event.pull_request.base.ref == github.event.repository.default_branch",
+        "github.event.pull_request.head.repo.full_name == github.repository",
+      ]) {
+        expect(job?.if).toContain(condition);
+        // Closing any other pull request must not cancel a drain that is waiting to start.
+        expect(parsed.concurrency.group).toContain(condition);
+      }
+      expect(parsed.concurrency["cancel-in-progress"]).toBe(true);
+      // No action, no checkout, and no expression inside a script.
+      expect(job?.steps.every((step) => step.uses === undefined && !(step.run ?? "").includes("${{"))).toBe(true);
+      expect(job?.steps.at(-1)?.run).toContain("mode=live");
+      expect(job?.steps.at(-1)?.env?.DELIVERY_WORKFLOW).toBe("sandcastle-delivery.yml");
+    });
+
+    it("starts the delivery workflow under its own file name", () => {
+      const [, trigger] = workflowsOf(scaffold({ workflowPath: ".github/workflows/deliver.yml" }));
+      expect(trigger?.path).toBe(".github/workflows/drain-after-merge.yml");
+      expect(trigger?.content).toContain("DELIVERY_WORKFLOW: deliver.yml");
+    });
+
+    it.each([
+      [{ tracker: "linear" }, /github-issues/],
+      [{ includeWorkflow: false }, /needs the delivery workflow/],
+      [{ workflowPath: "ci/deliver.yml" }, /\.github\/workflows/],
+      [{ workflowPath: ".github/workflows/a b.yml" }, /\.github\/workflows/],
+      [{ workflowPath: ".github/workflows/drain-after-merge.yml" }, /different file name/],
+    ] as const)("refuses %o", (options, reason) => {
+      const result = scaffold(options);
+      expect(result.ok ? "" : result.errors.join("; ")).toMatch(reason);
+    });
+  });
 });
