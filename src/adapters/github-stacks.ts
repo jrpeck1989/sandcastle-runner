@@ -15,7 +15,7 @@ import { parseRepositorySlug } from "../core/queue-preview.ts";
 import type { PullBaseEditor } from "../core/restack.ts";
 import type { GitHubHostAdapterOptions } from "./github-host.ts";
 import { asRecord, GITHUB_API_BASE, GITHUB_PER_PAGE, HttpError, numberField, readAllPages, readOne, stringField } from "./github-http.ts";
-import { parseStack } from "./github-issues-tracker.ts";
+import { parseStack } from "./github-pull-evidence.ts";
 
 const apiBaseOf = (options: GitHubHostAdapterOptions): string => (options.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");
 const repoUrlOf = (options: GitHubHostAdapterOptions): string => `${apiBaseOf(options)}/repos/${parseRepositorySlug(options.repo)}`;

@@ -14,6 +14,7 @@ export * from "./local-profile.ts";
 export * from "./temp-project.ts";
 export * from "./github-http.ts";
 export * from "./github-host.ts";
+export * from "./github-pull-evidence.ts";
 export * from "./github-issues-tracker.ts";
 export * from "./linear-http.ts";
 export * from "./linear-tracker.ts";

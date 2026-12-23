@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createReadOnlyGitHubIssueTracker } from "../src/adapters/github-issues-tracker.ts";
+import { createGitHubPullEvidenceReader } from "../src/adapters/github-pull-evidence.ts";
 import { createGitHubStackRegistrar } from "../src/adapters/github-stacks.ts";
 import { DEFAULT_QUEUE_POLICY, type QueuePolicy } from "../src/core/issue-tracker.ts";
 import { syncNativeStacks } from "../src/core/native-stacks.ts";
@@ -95,6 +96,23 @@ describe("registering runner PRs as GitHub Native Stacks", () => {
 
     expect(await sync()).toMatchObject([{ status: "refused", code: "stack-mismatch" }]);
     expect(fake.stackMembers()).toEqual([{ number: 1, pulls: [101, 50] }]);
+  });
+
+  it("registers PRs for a tracker whose scope is a team key, but none from a fork", async () => {
+    const layers = chain(1, 3).map((layer) => ({ ...layer, branchPrefix: "factory/issue-ENG-" }));
+    const pulls = layers.map((layer, index) => ({
+      ...layer,
+      ...(index === 0 ? {} : { baseRef: `factory/issue-ENG-${String(index)}` }),
+      ...(index === 2 ? { headRepo: "somebody/example-repo" } : {}),
+    }));
+    const fake = createFakeGitHub([], { pulls });
+    const policy: QueuePolicy = { ...DEFAULT_QUEUE_POLICY, stackMode: "github-native" };
+    const evidence = await createGitHubPullEvidenceReader({ repo: TEST_REPO, get: fake.client.get })(policy);
+    const registrar = createGitHubStackRegistrar({ repo: TEST_REPO, client: fake.client });
+
+    expect(await syncNativeStacks({ registrar, snapshot: { scope: "ENG", policy, ...evidence } })).toEqual([
+      { status: "created", stackNumber: 1, pulls: [101, 102] },
+    ]);
   });
 
   it("re-reads and retries when another request is modifying the stack", async () => {

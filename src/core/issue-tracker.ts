@@ -293,17 +293,30 @@ export const queuePolicyFromConfig = (
   };
 };
 
-export interface QueueSnapshot {
+/** What the code host reports about runner PRs, whichever tracker holds the tickets. */
+export interface PullEvidence {
+  /** Repository (`owner/name`) that `pulls` were read from. Omit it when the tracker's `scope` is that repository. */
+  readonly repository?: string;
+  readonly defaultBranch: Evidence<{ readonly name: string; readonly sha: string }>;
+  readonly pulls: Evidence<readonly PullRequestRecord[]>;
+  readonly stacks: Evidence<readonly NativeStack[]>;
+}
+
+export interface QueueSnapshot extends PullEvidence {
   readonly trackerType: TrackerType;
   /** Repository slug (`owner/name`), team key, or local directory scope. */
   readonly scope: string;
   readonly tickets: readonly TrackedTicket[];
   readonly explicit: ExplicitTicketLookup | null;
-  readonly defaultBranch: Evidence<{ readonly name: string; readonly sha: string }>;
-  readonly pulls: Evidence<readonly PullRequestRecord[]>;
-  readonly stacks: Evidence<readonly NativeStack[]>;
   readonly policy: QueuePolicy;
 }
+
+/** The part of a snapshot that describes pull requests. It needs no tracker. */
+export type PullSnapshot = PullEvidence & Pick<QueueSnapshot, "scope" | "policy">;
+
+/** The repository a runner PR must come from, in lower case. Any other PR is a fork's and is ignored. */
+export const pullRepositoryOf = (snapshot: Pick<PullSnapshot, "scope" | "repository">): string =>
+  (snapshot.repository ?? snapshot.scope).toLowerCase();
 
 export interface ReadQueueSnapshotOptions {
   /** Optional single ticket ID to explain (for example `"42"`, `"#42"`, or `"PROJ-42"`). */

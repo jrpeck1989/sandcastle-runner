@@ -18,6 +18,7 @@ import {
   type HandoverPostResult,
   type IssueTracker,
   type ParentSpec,
+  type PullEvidence,
   type PullRequestLinkInput,
   type PullRequestLinkResult,
   type QueuePolicy,
@@ -41,12 +42,8 @@ import {
   truncateParentDescription,
   type LinearTeamSummary,
 } from "../core/linear-tracker.ts";
-import {
-  loaded,
-  type Evidence,
-  type NativeStack,
-  type PullRequestRecord,
-} from "../core/pull-evidence.ts";
+import { loaded, type Evidence } from "../core/pull-evidence.ts";
+import type { PullEvidenceReader } from "./github-pull-evidence.ts";
 import {
   addLinearComment,
   createLinearAttachment,
@@ -76,11 +73,10 @@ export interface ReadOnlyLinearTrackerOptions {
   readonly policy?: QueuePolicy;
   /** Completion label that takes precedence over stuck stage labels (defaults to `<prefix>:done`). */
   readonly doneLabel?: string;
-  /** Default branch metadata used when evaluating queue base targets. */
+  /** Default branch metadata used when evaluating queue base targets. Unused with `readPullEvidence`, which reads its own. */
   readonly defaultBranch?: DefaultBranchRef | (() => Promise<Evidence<DefaultBranchRef>>);
-  /** Optional external pull request evidence provider (defaults to empty loaded list). */
-  readonly pulls?: () => Promise<Evidence<readonly PullRequestRecord[]>>;
-  readonly stacks?: () => Promise<Evidence<readonly NativeStack[]>>;
+  /** Reads runner PRs from the code host. Without it the tracker reports that there are none. */
+  readonly readPullEvidence?: PullEvidenceReader;
   readonly maxParentDescriptionChars?: number;
   readonly onWarning?: (message: string) => void;
 }
@@ -349,18 +345,17 @@ const buildReadOnlyLinearIssueTracker = (
         };
       });
 
-      const defaultBranch = await resolveDefaultBranch(options.defaultBranch);
-      const pulls = options.pulls !== undefined ? await options.pulls() : loaded<readonly PullRequestRecord[]>([]);
-      const stacks = options.stacks !== undefined ? await options.stacks() : loaded<readonly NativeStack[]>([]);
+      const evidence: PullEvidence =
+        options.readPullEvidence !== undefined
+          ? await options.readPullEvidence(policy)
+          : { defaultBranch: await resolveDefaultBranch(options.defaultBranch), pulls: loaded([]), stacks: loaded([]) };
 
       return {
         trackerType: "linear",
         scope,
         tickets,
         explicit: explicitLookup,
-        defaultBranch,
-        pulls,
-        stacks,
+        ...evidence,
         policy,
       };
     },

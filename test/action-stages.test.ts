@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runActionStage } from "../src/action/stages.ts";
 import { runPreflightCommand } from "../src/adapters/preflight-runner.ts";
 import { createTempProject } from "../src/adapters/temp-project.ts";
+import { createFakeGitHub } from "./helpers/fake-github.ts";
 import { createFakeLinearServer } from "./helpers/fake-linear.ts";
 import {
   ACTION_STAGES,
@@ -571,6 +572,11 @@ describe("action-stages pure core", () => {
       );
 
       const apiKey = "dummy-linear-plan-claim-key";
+      const github = createFakeGitHub([], { defaultBranchSha: await project.remoteTip("main") });
+      const routeFetch = (linearFetch: typeof fetch): typeof fetch => (input, init) => {
+        const url = input instanceof Request ? input.url : input.toString();
+        return url.includes("api.linear.app") ? linearFetch(input, init) : github.fetchFn(input, init);
+      };
       const baseEnv: Record<string, string> = {
         INPUT_STAGE: "plan-claim",
         INPUT_MODE: "live",
@@ -580,6 +586,7 @@ describe("action-stages pure core", () => {
         GITHUB_ACTOR: "maintainer",
         GITHUB_REF: "refs/heads/main",
         GITHUB_REF_PROTECTED: "true",
+        GITHUB_TOKEN: "dummy-github-plan-claim-token",
         LINEAR_API_KEY: apiKey,
       };
 
@@ -602,7 +609,7 @@ describe("action-stages pure core", () => {
       const claimed = await runActionStage({
         cwd: project.repoDir,
         env: baseEnv,
-        fetchFn: singleTeam.fetchFn,
+        fetchFn: routeFetch(singleTeam.fetchFn),
       });
       expect(claimed.exitCode).toBe(0);
       expect(JSON.parse(claimed.stdout)).toMatchObject({
@@ -637,7 +644,7 @@ describe("action-stages pure core", () => {
       const multiRefused = await runActionStage({
         cwd: project.repoDir,
         env: baseEnv,
-        fetchFn: multiTeam.fetchFn,
+        fetchFn: routeFetch(multiTeam.fetchFn),
       });
       expect(multiRefused.exitCode).toBe(1);
       expect(multiRefused.stdout).toContain("ENG, OPS");
@@ -647,7 +654,7 @@ describe("action-stages pure core", () => {
       const multiExplicit = await runActionStage({
         cwd: project.repoDir,
         env: { ...baseEnv, INPUT_TICKET: "OPS-250" },
-        fetchFn: multiTeam.fetchFn,
+        fetchFn: routeFetch(multiTeam.fetchFn),
       });
       expect(multiExplicit.exitCode).toBe(0);
       expect(JSON.parse(multiExplicit.stdout)).toMatchObject({

@@ -12364,6 +12364,7 @@ var queuePolicyFromConfig = (config2, overrides = {}) => {
     ...overrides.lightweightUnblockLabels !== void 0 ? { lightweightUnblockLabels: overrides.lightweightUnblockLabels } : {}
   };
 };
+var pullRepositoryOf = (snapshot) => (snapshot.repository ?? snapshot.scope).toLowerCase();
 
 // src/core/ticket-constraints.ts
 var HEADING = /^##\s+Factory constraints\s*$/i;
@@ -12463,7 +12464,7 @@ var reconcileLabels = (ticket, vocab, notes) => {
     notes.push(`${ticket.displayId} has ${stages.join(", ")} without the ${vocab.run} queue label.`);
   }
 };
-var indexPulls = (pulls, scope5, branchPrefix, notes) => {
+var indexPulls = (pulls, repository2, branchPrefix, notes) => {
   const all11 = /* @__PURE__ */ new Map();
   const conflictingPulls = /* @__PURE__ */ new Set();
   for (const pr of pulls) {
@@ -12478,18 +12479,17 @@ var indexPulls = (pulls, scope5, branchPrefix, notes) => {
   const mergedByTicket = /* @__PURE__ */ new Map();
   const factoryOpen = [];
   const conflictingTickets = /* @__PURE__ */ new Set();
-  const normalizedScope = scope5.toLowerCase();
-  const isRepoSlugScope = /^[a-z0-9-]+\/[a-z0-9._-]+$/.test(normalizedScope);
+  const isRepoSlug = /^[a-z0-9-]+\/[a-z0-9._-]+$/.test(repository2);
   for (const pr of [...all11.values()].sort((a2, b) => a2.number - b.number)) {
     const ticketId = ticketIdOfBranch(pr.headRef, branchPrefix);
     if (ticketId === null) continue;
-    if (pr.headRepo !== null && pr.headRepo.toLowerCase() !== normalizedScope) {
+    if (pr.headRepo !== null && pr.headRepo.toLowerCase() !== repository2) {
       if (pr.state === "open") {
         notes.push(`PR #${pr.number} uses the runner branch name ${pr.headRef} from another repository and is ignored.`);
       }
       continue;
     }
-    if (pr.headRepo === null && isRepoSlugScope) {
+    if (pr.headRepo === null && isRepoSlug) {
       if (pr.state === "open") {
         notes.push(`PR #${pr.number} uses the runner branch name ${pr.headRef} from an unknown repository and is ignored.`);
       }
@@ -12995,7 +12995,7 @@ var previewQueue = (snapshot) => {
       `Independent approvals: no review App is configured (${missingReviewAppHint(policy.approval)}), so no PR counts as approved and stacked work waits. New stacks from the default branch can still start.`
     );
   }
-  const pulls = snapshot.pulls.status === "loaded" ? indexPulls(snapshot.pulls.value, snapshot.scope, policy.branchPrefix, reconciliation) : null;
+  const pulls = snapshot.pulls.status === "loaded" ? indexPulls(snapshot.pulls.value, pullRepositoryOf(snapshot), policy.branchPrefix, reconciliation) : null;
   const defaultName = snapshot.defaultBranch.status === "loaded" ? snapshot.defaultBranch.value.name : null;
   const stacks = pulls === null ? null : buildStacks(pulls.factoryOpen, snapshot.stacks, defaultName, pulls.all, policy.stackMode);
   if (stacks !== null) reconciliation.push(...stacks.notes);
@@ -13080,70 +13080,7 @@ var parseRepositorySlug = (raw) => {
   return value2;
 };
 
-// src/adapters/github-issues-tracker.ts
-var parseGitHubIssueNumber = (ticketId) => {
-  const match6 = /^#?([1-9]\d{0,8})$/.exec(ticketId.trim());
-  if (match6?.[1] === void 0) {
-    throw new Error(`GitHub issue number must be a positive integer, got "${ticketId}"`);
-  }
-  return Number(match6[1]);
-};
-var repoOfUrl = (repositoryUrl, apiBase) => {
-  const prefix = `${apiBase}/repos/`;
-  return typeof repositoryUrl === "string" && repositoryUrl.startsWith(prefix) ? repositoryUrl.slice(prefix.length).toLowerCase() : null;
-};
-var parseRawIssue = (value2) => {
-  if (!isRecord(value2) || typeof value2.number !== "number") {
-    throw new Error("GitHub returned an issue without a number");
-  }
-  const labels = Array.isArray(value2.labels) ? value2.labels.map((label) => isRecord(label) && typeof label.name === "string" ? label.name : typeof label === "string" ? label : "").filter((label) => label !== "") : [];
-  const parentMatch = typeof value2.parent_issue_url === "string" ? /\/issues\/(\d+)$/.exec(value2.parent_issue_url) : null;
-  const subs = isRecord(value2.sub_issues_summary) ? numberField(value2.sub_issues_summary, "total") : null;
-  const deps = isRecord(value2.issue_dependencies_summary) ? value2.issue_dependencies_summary : null;
-  return {
-    number: value2.number,
-    title: typeof value2.title === "string" ? value2.title : "",
-    state: value2.state === "closed" ? "closed" : "open",
-    labels,
-    parent: parentMatch === null ? null : Number(parentMatch[1]),
-    subIssues: subs ?? 0,
-    body: typeof value2.body === "string" ? value2.body : "",
-    url: stringField(value2, "html_url"),
-    totalBlockedBy: deps === null ? null : numberField(deps, "total_blocked_by"),
-    totalBlocking: deps === null ? null : numberField(deps, "total_blocking"),
-    isPullRequest: value2.pull_request !== void 0 && value2.pull_request !== null
-  };
-};
-var parseDependencyRef = (value2, repo, apiBase) => {
-  if (!isRecord(value2) || typeof value2.number !== "number") {
-    throw new Error("GitHub returned a dependency without a number");
-  }
-  const owner = repoOfUrl(value2.repository_url, apiBase);
-  const id3 = String(value2.number);
-  return {
-    id: id3,
-    displayId: `#${id3}`,
-    externalScope: owner === null || owner === repo.toLowerCase() ? null : owner,
-    state: value2.state === "closed" ? "closed" : "open"
-  };
-};
-var readDependencies = async (get15, apiBase, repo, issue, direction) => {
-  const expected = direction === "blocked_by" ? issue.totalBlockedBy : issue.totalBlocking;
-  if (expected === null) return { status: "missing", reason: "GitHub did not report a dependency summary" };
-  try {
-    const url3 = `${apiBase}/repos/${repo}/issues/${issue.number}/dependencies/${direction}?per_page=${GITHUB_PER_PAGE}`;
-    const items = (await readAllPages(get15, url3, (body) => body, apiBase)).items.map(
-      (item) => parseDependencyRef(item, repo, apiBase)
-    );
-    if (items.length !== expected) {
-      const noun = direction === "blocked_by" ? "blockers" : "dependants";
-      return { status: "missing", reason: `GitHub counted ${expected} ${noun} but returned ${items.length}` };
-    }
-    return { status: "loaded", items };
-  } catch (error3) {
-    return { status: "missing", reason: reasonFor(error3) };
-  }
-};
+// src/adapters/github-pull-evidence.ts
 var parseRef = (value2) => {
   const r2 = asRecord(value2);
   return {
@@ -13221,19 +13158,6 @@ var parseCheckRun = (value2) => {
     conclusion: stringField(run6, "conclusion")
   };
 };
-var parseComment = (value2) => {
-  const comment = asRecord(value2);
-  const user = isRecord(comment.user) ? comment.user : null;
-  const id3 = numberField(comment, "id");
-  return {
-    ...id3 !== null ? { id: String(id3) } : {},
-    author: (user === null ? null : stringField(user, "login")) ?? "ghost",
-    authorIsBot: user === null || user.type !== "User",
-    association: stringField(comment, "author_association") ?? "NONE",
-    body: stringField(comment, "body") ?? "",
-    createdAt: stringField(comment, "created_at") ?? ""
-  };
-};
 var attempt = async (read2) => {
   try {
     return loaded(await read2());
@@ -13266,260 +13190,67 @@ var readCombinedStatus = async (get15, apiBase, repo, sha) => {
   }
   return { state, total };
 };
-var readPullEvidence = async (get15, apiBase, repo, policy) => {
-  const defaultBranch = await softly(async () => {
-    const repoBody = asRecord(await readOne(get15, `${apiBase}/repos/${repo}`, apiBase));
-    const name = stringField(repoBody, "default_branch");
-    if (name === null) throw new Error("GitHub did not report a default branch");
-    const branchBody = asRecord(
-      await readOne(get15, `${apiBase}/repos/${repo}/branches/${encodeURIComponent(name)}`, apiBase)
-    );
-    const sha = stringField(asRecord(branchBody.commit), "sha");
-    if (sha === null) throw new Error(`GitHub did not report the head of ${name}`);
-    return { name, sha };
-  });
-  let stacksEvidence;
-  if (policy.stackMode === "github-native") {
-    const stacks = await attempt(
-      async () => (await readAllPages(get15, `${apiBase}/repos/${repo}/stacks?per_page=${GITHUB_PER_PAGE}`, (body) => body, apiBase)).items.map(
-        parseStack2
+var createGitHubPullEvidenceReader = (options) => {
+  const repo = parseRepositorySlug(options.repo);
+  const repository2 = repo.toLowerCase();
+  const apiBase = (options.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");
+  const { get: get15 } = options;
+  return async (policy) => {
+    const defaultBranch = await softly(async () => {
+      const repoBody = asRecord(await readOne(get15, `${apiBase}/repos/${repo}`, apiBase));
+      const name = stringField(repoBody, "default_branch");
+      if (name === null) throw new Error("GitHub did not report a default branch");
+      const branchBody = asRecord(
+        await readOne(get15, `${apiBase}/repos/${repo}/branches/${encodeURIComponent(name)}`, apiBase)
+      );
+      const sha = stringField(asRecord(branchBody.commit), "sha");
+      if (sha === null) throw new Error(`GitHub did not report the head of ${name}`);
+      return { name, sha };
+    });
+    let stacksEvidence;
+    if (policy.stackMode === "github-native") {
+      const stacks = await attempt(
+        async () => (await readAllPages(get15, `${apiBase}/repos/${repo}/stacks?per_page=${GITHUB_PER_PAGE}`, (body) => body, apiBase)).items.map(
+          parseStack2
+        )
+      );
+      stacksEvidence = stacks.status === "missing" && stacks.reason.includes("HTTP 404") ? missing(`${stacks.reason}; stacked pull requests are not enabled or not visible to this token`) : stacks;
+    } else {
+      stacksEvidence = loaded([]);
+    }
+    const listed = await attempt(
+      async () => (await readAllPages(get15, `${apiBase}/repos/${repo}/pulls?state=all&per_page=${GITHUB_PER_PAGE}`, (body) => body, apiBase)).items.map(
+        parsePull
       )
     );
-    stacksEvidence = stacks.status === "missing" && stacks.reason.includes("HTTP 404") ? missing(`${stacks.reason}; stacked pull requests are not enabled or not visible to this token`) : stacks;
-  } else {
-    stacksEvidence = loaded([]);
-  }
-  const listed = await attempt(
-    async () => (await readAllPages(get15, `${apiBase}/repos/${repo}/pulls?state=all&per_page=${GITHUB_PER_PAGE}`, (body) => body, apiBase)).items.map(
-      parsePull
-    )
-  );
-  if (listed.status === "missing") return { defaultBranch, pulls: listed, stacks: stacksEvidence };
-  const sameRepo = repo.toLowerCase();
-  const pulls = [];
-  const evidenceCache = /* @__PURE__ */ new Map();
-  for (const pr of listed.value) {
-    const runnerOpen = pr.state === "open" && ticketIdOfBranch(pr.headRef, policy.branchPrefix) !== null && pr.headRepo === sameRepo;
-    if (!runnerOpen) {
-      pulls.push({ ...pr, checkRuns: null, statuses: null, reviews: null });
-      continue;
-    }
-    let evidence = evidenceCache.get(pr.number);
-    if (evidence === void 0) {
-      evidence = {
-        reviews: await attempt(
-          async () => (await readAllPages(
-            get15,
-            `${apiBase}/repos/${repo}/pulls/${pr.number}/reviews?per_page=${GITHUB_PER_PAGE}`,
-            (body) => body,
-            apiBase
-          )).items.map(parseReview)
-        ),
-        checkRuns: await softly(() => readCheckRuns(get15, apiBase, repo, pr.headSha)),
-        statuses: await softly(() => readCombinedStatus(get15, apiBase, repo, pr.headSha))
-      };
-      evidenceCache.set(pr.number, evidence);
-    }
-    pulls.push({ ...pr, ...evidence });
-  }
-  return { defaultBranch, pulls: loaded(pulls), stacks: stacksEvidence };
-};
-var resolveExplicitIssue = async (get15, apiBase, repo, issueNumber, listed) => {
-  const id3 = String(issueNumber);
-  const displayId = `#${id3}`;
-  const known = listed.get(issueNumber);
-  if (known !== void 0) {
-    return known.isPullRequest ? {
-      lookup: { id: id3, displayId, status: "not-a-ticket", detail: `${displayId} is a pull request, not an issue` },
-      issue: null
-    } : { lookup: { id: id3, displayId, status: "found" }, issue: known };
-  }
-  const url3 = `${apiBase}/repos/${repo}/issues/${issueNumber}`;
-  const response = await get15(url3);
-  if (response.status === 404 || response.status === 410) {
-    return {
-      lookup: { id: id3, displayId, status: "not-found", detail: `issue ${displayId} does not exist in ${repo}` },
-      issue: null
-    };
-  }
-  if (response.status !== 200) throw new HttpError(response.status, url3, apiBase);
-  const issue = parseRawIssue(response.body);
-  return issue.isPullRequest ? {
-    lookup: { id: id3, displayId, status: "not-a-ticket", detail: `${displayId} is a pull request, not an issue` },
-    issue: null
-  } : { lookup: { id: id3, displayId, status: "found" }, issue };
-};
-var createReadOnlyGitHubIssueTracker = (options) => {
-  const repo = parseRepositorySlug(options.repo);
-  const apiBase = (options.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");
-  const defaultPolicy = options.policy ?? DEFAULT_QUEUE_POLICY;
-  const { get: get15 } = options;
-  return {
-    trackerType: "github-issues",
-    async readQueueSnapshot(readOptions = {}) {
-      const policy = readOptions.policy ?? defaultPolicy;
-      const evidence = await readPullEvidence(get15, apiBase, repo, policy);
-      const withRunnerPulls = /* @__PURE__ */ new Set();
-      if (evidence.pulls.status === "loaded") {
-        for (const pr of evidence.pulls.value) {
-          const ticketId = ticketIdOfBranch(pr.headRef, policy.branchPrefix);
-          if (pr.state === "open" && ticketId !== null && /^[1-9]\d{0,8}$/.test(ticketId) && pr.headRepo === repo.toLowerCase()) {
-            withRunnerPulls.add(Number(ticketId));
-          }
-        }
+    if (listed.status === "missing") return { repository: repository2, defaultBranch, pulls: listed, stacks: stacksEvidence };
+    const pulls = [];
+    const evidenceCache = /* @__PURE__ */ new Map();
+    for (const pr of listed.value) {
+      const runnerOpen = pr.state === "open" && ticketIdOfBranch(pr.headRef, policy.branchPrefix) !== null && pr.headRepo === repository2;
+      if (!runnerOpen) {
+        pulls.push({ ...pr, checkRuns: null, statuses: null, reviews: null });
+        continue;
       }
-      const listing = (await readAllPages(get15, `${apiBase}/repos/${repo}/issues?state=all&per_page=${GITHUB_PER_PAGE}`, (body) => body, apiBase)).items.map(parseRawIssue);
-      const firstCopy = /* @__PURE__ */ new Map();
-      for (const issue of listing) {
-        if (!firstCopy.has(issue.number)) firstCopy.set(issue.number, issue);
-      }
-      const explicitNumber = readOptions.explicitTicketId !== void 0 && readOptions.explicitTicketId !== null ? parseGitHubIssueNumber(readOptions.explicitTicketId) : null;
-      const explicitResolved = explicitNumber === null ? null : await resolveExplicitIssue(get15, apiBase, repo, explicitNumber, firstCopy);
-      const issues = listing.filter((issue) => !issue.isPullRequest);
-      if (explicitResolved?.issue !== null && explicitResolved?.issue !== void 0 && !firstCopy.has(explicitResolved.issue.number)) {
-        issues.push(explicitResolved.issue);
-        firstCopy.set(explicitResolved.issue.number, explicitResolved.issue);
-      }
-      const trackedLabelSet = new Set(trackedLabelsOf(policy.labels));
-      const targetedNumbers = new Set(
-        (readOptions.targetTicketIds ?? []).map((id3) => parseGitHubIssueNumber(id3))
-      );
-      const isTrackedIssue = (issue) => issue.state === "open" && (issue.labels.some((label) => trackedLabelSet.has(label)) || issue.number === explicitResolved?.issue?.number || withRunnerPulls.has(issue.number) || targetedNumbers.has(issue.number));
-      const pending3 = [...firstCopy.values()].filter((issue) => !issue.isPullRequest && isTrackedIssue(issue)).map((issue) => issue.number).sort((a2, b) => a2 - b);
-      const dependencies = /* @__PURE__ */ new Map();
-      while (pending3.length > 0) {
-        const number6 = pending3.shift();
-        if (number6 === void 0 || dependencies.has(number6)) continue;
-        const issue = firstCopy.get(number6);
-        if (issue === void 0 || issue.isPullRequest || issue.state !== "open") continue;
-        const blockedBy = await readDependencies(get15, apiBase, repo, issue, "blocked_by");
-        const blocking = await readDependencies(get15, apiBase, repo, issue, "blocking");
-        dependencies.set(number6, { blockedBy, blocking });
-        if (blockedBy.status === "loaded") {
-          for (const blocker of blockedBy.items) {
-            if (blocker.externalScope === null && blocker.state === "open" && /^[1-9]\d{0,8}$/.test(blocker.id)) {
-              pending3.push(Number(blocker.id));
-            }
-          }
-        }
-      }
-      const notRead = { status: "missing", reason: "not read because the runner does not track this ticket" };
-      const tickets = issues.map((issue) => ({
-        id: String(issue.number),
-        displayId: `#${issue.number}`,
-        title: issue.title,
-        state: issue.state,
-        labels: issue.labels,
-        parentId: issue.parent === null ? null : String(issue.parent),
-        subIssueCount: issue.subIssues,
-        body: issue.body,
-        blockedBy: dependencies.get(issue.number)?.blockedBy ?? notRead,
-        blocking: dependencies.get(issue.number)?.blocking ?? notRead,
-        ...issue.url !== null ? { url: issue.url } : {}
-      }));
-      return {
-        trackerType: "github-issues",
-        scope: repo.toLowerCase(),
-        tickets,
-        explicit: explicitResolved?.lookup ?? null,
-        ...evidence,
-        policy
-      };
-    },
-    async readComments(ticketId) {
-      const issueNumber = parseGitHubIssueNumber(ticketId);
-      const { items } = await readAllPages(
-        get15,
-        `${apiBase}/repos/${repo}/issues/${issueNumber}/comments?per_page=${GITHUB_PER_PAGE}`,
-        (body) => body,
-        apiBase
-      );
-      return items.map(parseComment);
-    },
-    async readParentSpec(parentId) {
-      const issueNumber = parseGitHubIssueNumber(parentId);
-      const url3 = `${apiBase}/repos/${repo}/issues/${issueNumber}`;
-      const response = await get15(url3);
-      if (response.status === 404 || response.status === 410) return null;
-      if (response.status !== 200) throw new HttpError(response.status, url3, apiBase);
-      const raw = parseRawIssue(response.body);
-      if (raw.isPullRequest) return null;
-      return {
-        id: String(raw.number),
-        displayId: `#${raw.number}`,
-        title: raw.title,
-        body: raw.body
-      };
-    }
-  };
-};
-var createGitHubIssueTracker = (options) => {
-  const repo = parseRepositorySlug(options.repo);
-  const apiBase = (options.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");
-  const policy = options.policy ?? DEFAULT_QUEUE_POLICY;
-  const reader = createReadOnlyGitHubIssueTracker({
-    repo,
-    get: options.client.get,
-    policy,
-    apiBase
-  });
-  return {
-    ...reader,
-    async setStage(ticketId, stage) {
-      const issueNumber = parseGitHubIssueNumber(ticketId);
-      const issueUrl = `${apiBase}/repos/${repo}/issues/${issueNumber}`;
-      const raw = parseRawIssue(await readOne(options.client.get, issueUrl, apiBase));
-      const plan = planStageLabelTransition(raw.labels, stage, policy.labels);
-      if (!plan.changed) {
-        return {
-          ticketId: String(issueNumber),
-          stage,
-          changed: false,
-          addedLabels: [],
-          removedLabels: []
+      let evidence = evidenceCache.get(pr.number);
+      if (evidence === void 0) {
+        evidence = {
+          reviews: await attempt(
+            async () => (await readAllPages(
+              get15,
+              `${apiBase}/repos/${repo}/pulls/${pr.number}/reviews?per_page=${GITHUB_PER_PAGE}`,
+              (body) => body,
+              apiBase
+            )).items.map(parseReview)
+          ),
+          checkRuns: await softly(() => readCheckRuns(get15, apiBase, repo, pr.headSha)),
+          statuses: await softly(() => readCombinedStatus(get15, apiBase, repo, pr.headSha))
         };
+        evidenceCache.set(pr.number, evidence);
       }
-      for (const label of plan.removedLabels) {
-        const deleteUrl = `${apiBase}/repos/${repo}/issues/${issueNumber}/labels/${encodeURIComponent(label)}`;
-        const response = await options.client.request("DELETE", deleteUrl);
-        if (response.status !== 200 && response.status !== 204 && response.status !== 404) {
-          throw new HttpError(response.status, deleteUrl, apiBase);
-        }
-      }
-      if (plan.addedLabels.length > 0) {
-        const addUrl = `${apiBase}/repos/${repo}/issues/${issueNumber}/labels`;
-        const response = await options.client.request("POST", addUrl, { labels: plan.addedLabels });
-        if (response.status !== 200 && response.status !== 201) {
-          throw new HttpError(response.status, addUrl, apiBase);
-        }
-      }
-      return {
-        ticketId: String(issueNumber),
-        stage,
-        changed: true,
-        addedLabels: plan.addedLabels,
-        removedLabels: plan.removedLabels
-      };
-    },
-    async postHandover(ticketId, body) {
-      const issueNumber = parseGitHubIssueNumber(ticketId);
-      const commentUrl = `${apiBase}/repos/${repo}/issues/${issueNumber}/comments`;
-      const response = await options.client.request("POST", commentUrl, { body });
-      if (response.status !== 200 && response.status !== 201) {
-        throw new HttpError(response.status, commentUrl, apiBase);
-      }
-      const record = asRecord(response.body);
-      const id3 = numberField(record, "id");
-      const url3 = stringField(record, "html_url");
-      return {
-        ticketId: String(issueNumber),
-        ...id3 !== null ? { commentId: String(id3) } : {},
-        ...url3 !== null ? { url: url3 } : {}
-      };
-    },
-    linkPullRequest(ticketId) {
-      return Promise.resolve({ ticketId: String(parseGitHubIssueNumber(ticketId)), linked: false });
+      pulls.push({ ...pr, ...evidence });
     }
+    return { repository: repository2, defaultBranch, pulls: loaded(pulls), stacks: stacksEvidence };
   };
 };
 
@@ -84061,9 +83792,10 @@ var evaluateCheckpointResume = (checkpoint, expected) => {
 // src/core/native-stacks.ts
 var openRunnerPulls = (snapshot) => {
   if (snapshot.pulls.status === "missing") return [];
+  const repository2 = pullRepositoryOf(snapshot);
   const unique5 = new Map(snapshot.pulls.value.map((pr) => [pr.number, pr]));
   return [...unique5.values()].filter(
-    (pr) => pr.state === "open" && pr.headRepo?.toLowerCase() === snapshot.scope.toLowerCase() && ticketIdOfBranch(pr.headRef, snapshot.policy.branchPrefix) !== null
+    (pr) => pr.state === "open" && pr.headRepo?.toLowerCase() === repository2 && ticketIdOfBranch(pr.headRef, snapshot.policy.branchPrefix) !== null
   );
 };
 var listPulls = (pulls) => pulls.map((pull) => `#${pull}`).join(", ");
@@ -84134,9 +83866,9 @@ var syncNativeStacks = async (input) => {
 var planCascade = (snapshot, defaultBranch) => {
   const open3 = openRunnerPulls(snapshot);
   const openByHead = new Map(open3.map((pr) => [pr.headRef, pr]));
-  const scope5 = snapshot.scope.toLowerCase();
+  const repository2 = pullRepositoryOf(snapshot);
   const mergedByHead = new Map(
-    (snapshot.pulls.status === "loaded" ? [...snapshot.pulls.value] : []).filter((pr) => pr.merged && pr.headRepo?.toLowerCase() === scope5).sort((a2, b) => a2.number - b.number).map((pr) => [pr.headRef, pr])
+    (snapshot.pulls.status === "loaded" ? [...snapshot.pulls.value] : []).filter((pr) => pr.merged && pr.headRepo?.toLowerCase() === repository2).sort((a2, b) => a2.number - b.number).map((pr) => [pr.headRef, pr])
   );
   const resolve12 = (branch, seen) => {
     if (branch === defaultBranch || openByHead.has(branch)) return { branch };
@@ -90124,6 +89856,283 @@ var runImplementScenario = async ({
 // src/adapters/tracker-factory.ts
 import { resolve as resolve7 } from "node:path";
 
+// src/adapters/github-issues-tracker.ts
+var parseGitHubIssueNumber = (ticketId) => {
+  const match6 = /^#?([1-9]\d{0,8})$/.exec(ticketId.trim());
+  if (match6?.[1] === void 0) {
+    throw new Error(`GitHub issue number must be a positive integer, got "${ticketId}"`);
+  }
+  return Number(match6[1]);
+};
+var repoOfUrl = (repositoryUrl, apiBase) => {
+  const prefix = `${apiBase}/repos/`;
+  return typeof repositoryUrl === "string" && repositoryUrl.startsWith(prefix) ? repositoryUrl.slice(prefix.length).toLowerCase() : null;
+};
+var parseRawIssue = (value2) => {
+  if (!isRecord(value2) || typeof value2.number !== "number") {
+    throw new Error("GitHub returned an issue without a number");
+  }
+  const labels = Array.isArray(value2.labels) ? value2.labels.map((label) => isRecord(label) && typeof label.name === "string" ? label.name : typeof label === "string" ? label : "").filter((label) => label !== "") : [];
+  const parentMatch = typeof value2.parent_issue_url === "string" ? /\/issues\/(\d+)$/.exec(value2.parent_issue_url) : null;
+  const subs = isRecord(value2.sub_issues_summary) ? numberField(value2.sub_issues_summary, "total") : null;
+  const deps = isRecord(value2.issue_dependencies_summary) ? value2.issue_dependencies_summary : null;
+  return {
+    number: value2.number,
+    title: typeof value2.title === "string" ? value2.title : "",
+    state: value2.state === "closed" ? "closed" : "open",
+    labels,
+    parent: parentMatch === null ? null : Number(parentMatch[1]),
+    subIssues: subs ?? 0,
+    body: typeof value2.body === "string" ? value2.body : "",
+    url: stringField(value2, "html_url"),
+    totalBlockedBy: deps === null ? null : numberField(deps, "total_blocked_by"),
+    totalBlocking: deps === null ? null : numberField(deps, "total_blocking"),
+    isPullRequest: value2.pull_request !== void 0 && value2.pull_request !== null
+  };
+};
+var parseDependencyRef = (value2, repo, apiBase) => {
+  if (!isRecord(value2) || typeof value2.number !== "number") {
+    throw new Error("GitHub returned a dependency without a number");
+  }
+  const owner = repoOfUrl(value2.repository_url, apiBase);
+  const id3 = String(value2.number);
+  return {
+    id: id3,
+    displayId: `#${id3}`,
+    externalScope: owner === null || owner === repo.toLowerCase() ? null : owner,
+    state: value2.state === "closed" ? "closed" : "open"
+  };
+};
+var readDependencies = async (get15, apiBase, repo, issue, direction) => {
+  const expected = direction === "blocked_by" ? issue.totalBlockedBy : issue.totalBlocking;
+  if (expected === null) return { status: "missing", reason: "GitHub did not report a dependency summary" };
+  try {
+    const url3 = `${apiBase}/repos/${repo}/issues/${issue.number}/dependencies/${direction}?per_page=${GITHUB_PER_PAGE}`;
+    const items = (await readAllPages(get15, url3, (body) => body, apiBase)).items.map(
+      (item) => parseDependencyRef(item, repo, apiBase)
+    );
+    if (items.length !== expected) {
+      const noun = direction === "blocked_by" ? "blockers" : "dependants";
+      return { status: "missing", reason: `GitHub counted ${expected} ${noun} but returned ${items.length}` };
+    }
+    return { status: "loaded", items };
+  } catch (error3) {
+    return { status: "missing", reason: reasonFor(error3) };
+  }
+};
+var parseComment = (value2) => {
+  const comment = asRecord(value2);
+  const user = isRecord(comment.user) ? comment.user : null;
+  const id3 = numberField(comment, "id");
+  return {
+    ...id3 !== null ? { id: String(id3) } : {},
+    author: (user === null ? null : stringField(user, "login")) ?? "ghost",
+    authorIsBot: user === null || user.type !== "User",
+    association: stringField(comment, "author_association") ?? "NONE",
+    body: stringField(comment, "body") ?? "",
+    createdAt: stringField(comment, "created_at") ?? ""
+  };
+};
+var resolveExplicitIssue = async (get15, apiBase, repo, issueNumber, listed) => {
+  const id3 = String(issueNumber);
+  const displayId = `#${id3}`;
+  const known = listed.get(issueNumber);
+  if (known !== void 0) {
+    return known.isPullRequest ? {
+      lookup: { id: id3, displayId, status: "not-a-ticket", detail: `${displayId} is a pull request, not an issue` },
+      issue: null
+    } : { lookup: { id: id3, displayId, status: "found" }, issue: known };
+  }
+  const url3 = `${apiBase}/repos/${repo}/issues/${issueNumber}`;
+  const response = await get15(url3);
+  if (response.status === 404 || response.status === 410) {
+    return {
+      lookup: { id: id3, displayId, status: "not-found", detail: `issue ${displayId} does not exist in ${repo}` },
+      issue: null
+    };
+  }
+  if (response.status !== 200) throw new HttpError(response.status, url3, apiBase);
+  const issue = parseRawIssue(response.body);
+  return issue.isPullRequest ? {
+    lookup: { id: id3, displayId, status: "not-a-ticket", detail: `${displayId} is a pull request, not an issue` },
+    issue: null
+  } : { lookup: { id: id3, displayId, status: "found" }, issue };
+};
+var createReadOnlyGitHubIssueTracker = (options) => {
+  const repo = parseRepositorySlug(options.repo);
+  const apiBase = (options.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");
+  const defaultPolicy = options.policy ?? DEFAULT_QUEUE_POLICY;
+  const { get: get15 } = options;
+  const readPullEvidence = createGitHubPullEvidenceReader({ repo, get: get15, apiBase });
+  return {
+    trackerType: "github-issues",
+    async readQueueSnapshot(readOptions = {}) {
+      const policy = readOptions.policy ?? defaultPolicy;
+      const evidence = await readPullEvidence(policy);
+      const withRunnerPulls = /* @__PURE__ */ new Set();
+      if (evidence.pulls.status === "loaded") {
+        for (const pr of evidence.pulls.value) {
+          const ticketId = ticketIdOfBranch(pr.headRef, policy.branchPrefix);
+          if (pr.state === "open" && ticketId !== null && /^[1-9]\d{0,8}$/.test(ticketId) && pr.headRepo === repo.toLowerCase()) {
+            withRunnerPulls.add(Number(ticketId));
+          }
+        }
+      }
+      const listing = (await readAllPages(get15, `${apiBase}/repos/${repo}/issues?state=all&per_page=${GITHUB_PER_PAGE}`, (body) => body, apiBase)).items.map(parseRawIssue);
+      const firstCopy = /* @__PURE__ */ new Map();
+      for (const issue of listing) {
+        if (!firstCopy.has(issue.number)) firstCopy.set(issue.number, issue);
+      }
+      const explicitNumber = readOptions.explicitTicketId !== void 0 && readOptions.explicitTicketId !== null ? parseGitHubIssueNumber(readOptions.explicitTicketId) : null;
+      const explicitResolved = explicitNumber === null ? null : await resolveExplicitIssue(get15, apiBase, repo, explicitNumber, firstCopy);
+      const issues = listing.filter((issue) => !issue.isPullRequest);
+      if (explicitResolved?.issue !== null && explicitResolved?.issue !== void 0 && !firstCopy.has(explicitResolved.issue.number)) {
+        issues.push(explicitResolved.issue);
+        firstCopy.set(explicitResolved.issue.number, explicitResolved.issue);
+      }
+      const trackedLabelSet = new Set(trackedLabelsOf(policy.labels));
+      const targetedNumbers = new Set(
+        (readOptions.targetTicketIds ?? []).map((id3) => parseGitHubIssueNumber(id3))
+      );
+      const isTrackedIssue = (issue) => issue.state === "open" && (issue.labels.some((label) => trackedLabelSet.has(label)) || issue.number === explicitResolved?.issue?.number || withRunnerPulls.has(issue.number) || targetedNumbers.has(issue.number));
+      const pending3 = [...firstCopy.values()].filter((issue) => !issue.isPullRequest && isTrackedIssue(issue)).map((issue) => issue.number).sort((a2, b) => a2 - b);
+      const dependencies = /* @__PURE__ */ new Map();
+      while (pending3.length > 0) {
+        const number6 = pending3.shift();
+        if (number6 === void 0 || dependencies.has(number6)) continue;
+        const issue = firstCopy.get(number6);
+        if (issue === void 0 || issue.isPullRequest || issue.state !== "open") continue;
+        const blockedBy = await readDependencies(get15, apiBase, repo, issue, "blocked_by");
+        const blocking = await readDependencies(get15, apiBase, repo, issue, "blocking");
+        dependencies.set(number6, { blockedBy, blocking });
+        if (blockedBy.status === "loaded") {
+          for (const blocker of blockedBy.items) {
+            if (blocker.externalScope === null && blocker.state === "open" && /^[1-9]\d{0,8}$/.test(blocker.id)) {
+              pending3.push(Number(blocker.id));
+            }
+          }
+        }
+      }
+      const notRead = { status: "missing", reason: "not read because the runner does not track this ticket" };
+      const tickets = issues.map((issue) => ({
+        id: String(issue.number),
+        displayId: `#${issue.number}`,
+        title: issue.title,
+        state: issue.state,
+        labels: issue.labels,
+        parentId: issue.parent === null ? null : String(issue.parent),
+        subIssueCount: issue.subIssues,
+        body: issue.body,
+        blockedBy: dependencies.get(issue.number)?.blockedBy ?? notRead,
+        blocking: dependencies.get(issue.number)?.blocking ?? notRead,
+        ...issue.url !== null ? { url: issue.url } : {}
+      }));
+      return {
+        trackerType: "github-issues",
+        scope: repo.toLowerCase(),
+        tickets,
+        explicit: explicitResolved?.lookup ?? null,
+        ...evidence,
+        policy
+      };
+    },
+    async readComments(ticketId) {
+      const issueNumber = parseGitHubIssueNumber(ticketId);
+      const { items } = await readAllPages(
+        get15,
+        `${apiBase}/repos/${repo}/issues/${issueNumber}/comments?per_page=${GITHUB_PER_PAGE}`,
+        (body) => body,
+        apiBase
+      );
+      return items.map(parseComment);
+    },
+    async readParentSpec(parentId) {
+      const issueNumber = parseGitHubIssueNumber(parentId);
+      const url3 = `${apiBase}/repos/${repo}/issues/${issueNumber}`;
+      const response = await get15(url3);
+      if (response.status === 404 || response.status === 410) return null;
+      if (response.status !== 200) throw new HttpError(response.status, url3, apiBase);
+      const raw = parseRawIssue(response.body);
+      if (raw.isPullRequest) return null;
+      return {
+        id: String(raw.number),
+        displayId: `#${raw.number}`,
+        title: raw.title,
+        body: raw.body
+      };
+    }
+  };
+};
+var createGitHubIssueTracker = (options) => {
+  const repo = parseRepositorySlug(options.repo);
+  const apiBase = (options.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");
+  const policy = options.policy ?? DEFAULT_QUEUE_POLICY;
+  const reader = createReadOnlyGitHubIssueTracker({
+    repo,
+    get: options.client.get,
+    policy,
+    apiBase
+  });
+  return {
+    ...reader,
+    async setStage(ticketId, stage) {
+      const issueNumber = parseGitHubIssueNumber(ticketId);
+      const issueUrl = `${apiBase}/repos/${repo}/issues/${issueNumber}`;
+      const raw = parseRawIssue(await readOne(options.client.get, issueUrl, apiBase));
+      const plan = planStageLabelTransition(raw.labels, stage, policy.labels);
+      if (!plan.changed) {
+        return {
+          ticketId: String(issueNumber),
+          stage,
+          changed: false,
+          addedLabels: [],
+          removedLabels: []
+        };
+      }
+      for (const label of plan.removedLabels) {
+        const deleteUrl = `${apiBase}/repos/${repo}/issues/${issueNumber}/labels/${encodeURIComponent(label)}`;
+        const response = await options.client.request("DELETE", deleteUrl);
+        if (response.status !== 200 && response.status !== 204 && response.status !== 404) {
+          throw new HttpError(response.status, deleteUrl, apiBase);
+        }
+      }
+      if (plan.addedLabels.length > 0) {
+        const addUrl = `${apiBase}/repos/${repo}/issues/${issueNumber}/labels`;
+        const response = await options.client.request("POST", addUrl, { labels: plan.addedLabels });
+        if (response.status !== 200 && response.status !== 201) {
+          throw new HttpError(response.status, addUrl, apiBase);
+        }
+      }
+      return {
+        ticketId: String(issueNumber),
+        stage,
+        changed: true,
+        addedLabels: plan.addedLabels,
+        removedLabels: plan.removedLabels
+      };
+    },
+    async postHandover(ticketId, body) {
+      const issueNumber = parseGitHubIssueNumber(ticketId);
+      const commentUrl = `${apiBase}/repos/${repo}/issues/${issueNumber}/comments`;
+      const response = await options.client.request("POST", commentUrl, { body });
+      if (response.status !== 200 && response.status !== 201) {
+        throw new HttpError(response.status, commentUrl, apiBase);
+      }
+      const record = asRecord(response.body);
+      const id3 = numberField(record, "id");
+      const url3 = stringField(record, "html_url");
+      return {
+        ticketId: String(issueNumber),
+        ...id3 !== null ? { commentId: String(id3) } : {},
+        ...url3 !== null ? { url: url3 } : {}
+      };
+    },
+    linkPullRequest(ticketId) {
+      return Promise.resolve({ ticketId: String(parseGitHubIssueNumber(ticketId)), linked: false });
+    }
+  };
+};
+
 // src/adapters/linear-http.ts
 var LINEAR_API_URL = "https://api.linear.app/graphql";
 var MAX_LINEAR_PAGES = 50;
@@ -90818,17 +90827,13 @@ var buildReadOnlyLinearIssueTracker = (options, cache) => {
           ...issue.url !== "" ? { url: issue.url } : {}
         };
       });
-      const defaultBranch = await resolveDefaultBranch(options.defaultBranch);
-      const pulls = options.pulls !== void 0 ? await options.pulls() : loaded([]);
-      const stacks = options.stacks !== void 0 ? await options.stacks() : loaded([]);
+      const evidence = options.readPullEvidence !== void 0 ? await options.readPullEvidence(policy) : { defaultBranch: await resolveDefaultBranch(options.defaultBranch), pulls: loaded([]), stacks: loaded([]) };
       return {
         trackerType: "linear",
         scope: scope5,
         tickets,
         explicit: explicitLookup,
-        defaultBranch,
-        pulls,
-        stacks,
+        ...evidence,
         policy
       };
     },
@@ -91489,6 +91494,18 @@ var createLocalMarkdownTracker = (options) => {
 };
 
 // src/adapters/tracker-factory.ts
+var gitHubEvidenceAccess = (options) => {
+  const token = (options.env.GITHUB_TOKEN ?? options.env.GH_TOKEN ?? "").trim();
+  const repo = options.repo?.trim() ?? "";
+  if (token !== "" && repo !== "") {
+    return { ok: true, read: createGitHubPullEvidenceReader({ repo, get: createGitHubReadOnlyTransport(token, options.fetchFn) }) };
+  }
+  const lacks = [
+    ...token === "" ? ["GITHUB_TOKEN or GH_TOKEN is not set"] : [],
+    ...repo === "" ? ["no GitHub repository is known (pass --repo <owner/name> or set GITHUB_REPOSITORY)"] : []
+  ];
+  return { ok: false, reason: `not read from GitHub: ${lacks.join(" and ")}` };
+};
 var createTrackerFromConfig = (options) => {
   const { config: config2, cwd, env, defaultBranch } = options;
   const policy = options.policy ?? queuePolicyFromConfig(config2);
@@ -91504,8 +91521,10 @@ var createTrackerFromConfig = (options) => {
       const apiKey = (env.LINEAR_API_KEY ?? "").trim();
       if (apiKey === "") throw new Error("Set LINEAR_API_KEY in the host environment.");
       const teamKey = (config2.tracker.teamKey ?? env.LINEAR_TEAM_KEY ?? "").trim();
+      const gitHub = gitHubEvidenceAccess({ env, repo: options.repo, fetchFn: options.fetchFn });
       return createLinearIssueTracker({
         ...teamKey === "" ? {} : { teamKey },
+        ...gitHub.ok ? { readPullEvidence: gitHub.read } : {},
         request: createLinearTransport(apiKey, options.fetchFn === void 0 ? {} : { fetchFn: options.fetchFn }),
         policy,
         doneLabel: resolveDoneLabel(config2.tracker),
@@ -94794,7 +94813,8 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     checkCommand: config2.checks.command ?? "true",
     skillsCommit: skills.commit
   });
-  const repositoryId = repoOverride ?? env.GITHUB_REPOSITORY ?? "example-org/example-repo";
+  const knownRepo = repoOverride ?? env.GITHUB_REPOSITORY ?? "";
+  const repositoryId = knownRepo === "" ? "example-org/example-repo" : knownRepo;
   const runId = env.GITHUB_RUN_ID ?? `plan-${String(Date.now())}`;
   if (mode === "simulated") {
     const ticketId = ticketInput ?? SIMULATED_ISSUE_ID;
@@ -94828,10 +94848,11 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
 `, stderr: "" };
   }
   const token = (env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "").trim();
+  if (config2.tracker.type !== "local-markdown") {
+    if (token === "") return failStage("Missing short-lived GitHub App token for Plan & Claim.");
+    if (knownRepo === "") return failStage("Missing repository slug for Plan & Claim: set the repo input or GITHUB_REPOSITORY.");
+  }
   if (config2.tracker.type === "github-issues") {
-    if (token === "") {
-      return { exitCode: 1, stdout: errorCommand("Missing short-lived GitHub App token for Plan & Claim."), stderr: "" };
-    }
     const repo = parseRepositorySlug(repositoryId);
     const protection = await readGitHubBranchProtection({
       repo,
@@ -95528,7 +95549,7 @@ var runStackStage = async ({ cwd, env, fetchFn }) => {
       headRef: factoryBranch(String(num)),
       headSha: "0".repeat(40)
     });
-    const registrar2 = {
+    const registrar = {
       listStacks: () => Promise.resolve([...simulatedStacks]),
       createStack: (pulls) => {
         const created = {
@@ -95562,7 +95583,7 @@ var runStackStage = async ({ cwd, env, fetchFn }) => {
       policy: policy2
     };
     const synced2 = await syncNativeStacks({
-      registrar: registrar2,
+      registrar,
       snapshot: emptySnapshot
     });
     const summary = {
@@ -95585,21 +95606,10 @@ var runStackStage = async ({ cwd, env, fetchFn }) => {
   }
   const client = createGitHubHttpClient(token, fetchFn);
   const policy = queuePolicyFromConfig(config2);
-  const tracker = createTrackerFromConfig({
-    config: config2,
-    cwd,
-    // The tracker reads GITHUB_TOKEN; this job holds the publish token under its own name.
-    env: { ...env, GITHUB_TOKEN: token },
-    policy,
-    repo,
-    defaultBranch: () => Promise.resolve(missing("not used for github-issues")),
-    ...fetchFn !== void 0 ? { fetchFn } : {}
-  });
-  const snapshot = await tracker.readQueueSnapshot({ explicitTicketId: null, policy });
-  const registrar = createGitHubStackRegistrar({ repo, client });
+  const evidence = await createGitHubPullEvidenceReader({ repo, get: client.get })(policy);
   const synced = await syncNativeStacks({
-    registrar,
-    snapshot
+    registrar: createGitHubStackRegistrar({ repo, client }),
+    snapshot: { scope: repo, policy, ...evidence }
   });
   writeOutputs(env, { outcome: "synced", stack_mode: config2.stack.mode });
   return { exitCode: 0, stdout: `${JSON.stringify({ status: "synced", stacks: synced }, null, 2)}
@@ -95685,7 +95695,7 @@ var runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }) => {
       env: { ...env, GITHUB_TOKEN: token },
       policy,
       repo,
-      defaultBranch: () => Promise.resolve(missing("not used for github-issues")),
+      defaultBranch: () => Promise.resolve(missing("Drain reads the default branch from GitHub")),
       ...fetchFn !== void 0 ? { fetchFn } : {}
     }),
     priorCount: drainCount.count,

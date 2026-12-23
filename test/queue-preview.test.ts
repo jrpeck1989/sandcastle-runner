@@ -215,6 +215,35 @@ describe("previewQueue eligibility ladder and ticket filters", () => {
   });
 });
 
+describe("previewQueue when the tracker scope is not the repository", () => {
+  const teamScoped = (pulls: readonly PullRequestRecord[]): QueueSnapshot =>
+    snapshot(
+      linked([
+        ticket("ENG-40", { displayId: "ENG-40", labels: AWAITING }),
+        ticket("ENG-41", { displayId: "ENG-41", blockedBy: deps({ ...openRef("ENG-40"), displayId: "ENG-40" }) }),
+      ]),
+      { trackerType: "linear", scope: "ENG", repository: "Example-Org/Example-Repo", pulls: loaded(pulls), policy: { ...POLICY, stackMode: "branch" } },
+    );
+
+  it("stacks on a runner PR from the repository, whatever the letter case of its name", () => {
+    const preview = previewQueue(teamScoped([pull(80, "ENG-40")]));
+
+    expect(preview.next?.action).toEqual({ kind: "start", base: { branch: "factory/issue-ENG-40", sha: sha(80), stack: "PR #80" } });
+    expect(preview.reconciliation).toEqual([]);
+  });
+
+  it.each([
+    ["a fork", "somebody/example-repo", "from another repository"],
+    ["a deleted fork", null, "from an unknown repository"],
+  ])("ignores a PR from %s that uses a runner branch name", (_, headRepo, note) => {
+    const preview = previewQueue(teamScoped([pull(80, "ENG-40", { headRepo })]));
+
+    expect(preview.next).toBeNull();
+    expect(preview.stacks).toEqual([]);
+    expect(preview.reconciliation.join("\n")).toContain(note);
+  });
+});
+
 describe("previewQueue dependencies, cycles, constraints, and stacking", () => {
   it("skips dependency cycles and direction mismatches with exact skip codes", () => {
     const cyc1 = ticket("1", { blockedBy: deps(openRef("2")), blocking: deps(openRef("2")) });

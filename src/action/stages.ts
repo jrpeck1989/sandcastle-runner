@@ -28,6 +28,7 @@ import { loadRunnerConfig } from "../adapters/config-loader.ts";
 import { gitTry } from "../adapters/git.ts";
 import { readGitHubBranchProtection } from "../adapters/github-branch-protection.ts";
 import { createGitHubHttpClient, createGitHubReadOnlyTransport } from "../adapters/github-http.ts";
+import { createGitHubPullEvidenceReader } from "../adapters/github-pull-evidence.ts";
 import { createGitHubStackRegistrar } from "../adapters/github-stacks.ts";
 import { runPreflightCommand } from "../adapters/preflight-runner.ts";
 import { createSimulatedFactory, dummyHostEnvForConfig, type SimulatedFactory } from "../adapters/simulated-factory.ts";
@@ -382,7 +383,8 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     checkCommand: config.checks.command ?? "true",
     skillsCommit: skills.commit,
   });
-  const repositoryId = repoOverride ?? env.GITHUB_REPOSITORY ?? "example-org/example-repo";
+  const knownRepo = repoOverride ?? env.GITHUB_REPOSITORY ?? "";
+  const repositoryId = knownRepo === "" ? "example-org/example-repo" : knownRepo;
   const runId = env.GITHUB_RUN_ID ?? `plan-${String(Date.now())}`;
 
   if (mode === "simulated") {
@@ -418,10 +420,12 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
 
   // Live Plan & Claim: verify protected default branch, queue eligibility, and claim ticket with read + issues:write token only.
   const token = (env.GITHUB_TOKEN ?? env.GH_TOKEN ?? "").trim();
+  if (config.tracker.type !== "local-markdown") {
+    // Without runner PRs a run could claim a ticket twice or build on the wrong base, so it must not start.
+    if (token === "") return failStage("Missing short-lived GitHub App token for Plan & Claim.");
+    if (knownRepo === "") return failStage("Missing repository slug for Plan & Claim: set the repo input or GITHUB_REPOSITORY.");
+  }
   if (config.tracker.type === "github-issues") {
-    if (token === "") {
-      return { exitCode: 1, stdout: errorCommand("Missing short-lived GitHub App token for Plan & Claim."), stderr: "" };
-    }
     const repo = parseRepositorySlug(repositoryId);
     const protection = await readGitHubBranchProtection({
       repo,
@@ -1295,21 +1299,11 @@ const runStackStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<CliR
 
   const client = createGitHubHttpClient(token, fetchFn);
   const policy = queuePolicyFromConfig(config);
-  const tracker = createTrackerFromConfig({
-    config,
-    cwd,
-    // The tracker reads GITHUB_TOKEN; this job holds the publish token under its own name.
-    env: { ...env, GITHUB_TOKEN: token },
-    policy,
-    repo,
-    defaultBranch: () => Promise.resolve(missing("not used for github-issues")),
-    ...(fetchFn !== undefined ? { fetchFn } : {}),
-  });
-  const snapshot = await tracker.readQueueSnapshot({ explicitTicketId: null, policy });
-  const registrar = createGitHubStackRegistrar({ repo, client });
+  // Stacks are planned from pull requests alone, so this job needs no tracker and no tracker credential.
+  const evidence = await createGitHubPullEvidenceReader({ repo, get: client.get })(policy);
   const synced = await syncNativeStacks({
-    registrar,
-    snapshot,
+    registrar: createGitHubStackRegistrar({ repo, client }),
+    snapshot: { scope: repo, policy, ...evidence },
   });
   writeOutputs(env, { outcome: "synced", stack_mode: config.stack.mode });
   return { exitCode: 0, stdout: `${JSON.stringify({ status: "synced", stacks: synced }, null, 2)}\n`, stderr: "" };
@@ -1410,7 +1404,7 @@ const runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContext)
       env: { ...env, GITHUB_TOKEN: token },
       policy,
       repo,
-      defaultBranch: () => Promise.resolve(missing("not used for github-issues")),
+      defaultBranch: () => Promise.resolve(missing("Drain reads the default branch from GitHub")),
       ...(fetchFn !== undefined ? { fetchFn } : {}),
     }),
     priorCount: drainCount.count,
