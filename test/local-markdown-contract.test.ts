@@ -67,6 +67,7 @@ const serializeSeedTicket = (seed: ContractTicketSeed): string => {
 runIssueTrackerContractTests("local-markdown", {
   supportsDirectionMismatch: true,
   supportsPullStacks: true,
+  supportsPullRequestLinks: false,
   setup: (seed) => {
     const dir = mkdtempSync(join(tmpdir(), "sandcastle-md-contract-"));
     tempDirs.push(dir);

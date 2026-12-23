@@ -621,3 +621,58 @@ export const addLinearComment = async (
     ...(url !== undefined && url !== "" ? { url } : {}),
   };
 };
+
+const CREATE_ATTACHMENT_MUTATION = `mutation CreateAttachment($issueId: String!, $url: String!, $title: String!) {
+  attachmentCreate(input: { issueId: $issueId, url: $url, title: $title }) {
+    success
+    attachment { id url }
+  }
+}`;
+
+export interface LinearAttachmentInput {
+  readonly url: string;
+  readonly title: string;
+}
+
+export interface LinearAttachmentResult {
+  readonly attachmentId?: string;
+  readonly url?: string;
+}
+
+/**
+ * Idempotently attaches a URL to a Linear issue using its internal UUID
+ * (never human identifier). Linear deduplicates attachments on `(issueId, url)`.
+ */
+export const createLinearAttachment = async (
+  request: LinearGraphQLRequest,
+  ref: LinearIssueRef,
+  input: LinearAttachmentInput,
+): Promise<LinearAttachmentResult> => {
+  const url = input.url.trim();
+  const title = input.title.trim();
+  if (url === "") {
+    throw new Error(`Linear attachmentCreate requires a non-empty URL for ${ref.id}`);
+  }
+  if (title === "") {
+    throw new Error(`Linear attachmentCreate requires a non-empty title for ${ref.id}`);
+  }
+  const result = await request<{
+    attachmentCreate: {
+      success: boolean;
+      attachment?: { readonly id?: string | null; readonly url?: string | null } | null;
+    };
+  }>(CREATE_ATTACHMENT_MUTATION, {
+    issueId: ref.uuid,
+    url,
+    title,
+  });
+  if (!result.attachmentCreate.success) {
+    throw new Error(`Linear attachmentCreate failed for ${ref.id}`);
+  }
+  const attachmentId = result.attachmentCreate.attachment?.id ?? undefined;
+  const attachedUrl = result.attachmentCreate.attachment?.url ?? undefined;
+  return {
+    ...(attachmentId !== undefined && attachmentId !== "" ? { attachmentId } : {}),
+    ...(attachedUrl !== undefined && attachedUrl !== "" ? { url: attachedUrl } : {}),
+  };
+};

@@ -15,6 +15,7 @@ import { runActionStage } from "../src/action/stages.ts";
 import { git, gitTry } from "../src/adapters/git.ts";
 import { createTempProject, type TempProject } from "../src/adapters/temp-project.ts";
 import { createFakeContainerRuntime } from "./helpers/fake-container-runtime.ts";
+import { createFakeLinearServer } from "./helpers/fake-linear.ts";
 
 const REPO = "example-org/example-repo";
 const CLAUDE_KEY = "dummy-live-claude-key";
@@ -1139,6 +1140,172 @@ describe("live Settle Ticket", () => {
     expect(result.exitCode).toBe(1);
     expect(github.labelsOf(7)).toEqual(["factory:run", "ready-for-agent"]);
   }, 60_000);
+
+  describe("Linear tracker PR attachment", () => {
+    const LINEAR_API_KEY = "dummy-linear-settle-api-key";
+    const LINEAR_TRACKER_CONFIG = JSON.stringify({ type: "linear", teamKey: "ENG" });
+    const PR_URL = `https://github.com/${REPO}/pull/41`;
+
+    const settleLinear = async (
+      linear: ReturnType<typeof createFakeLinearServer>,
+      ticketId: string,
+      jobResults: Record<string, unknown>,
+    ) => {
+      const outputDir = makeTempDir("sandcastle-linear-settle-");
+      const outputFile = join(outputDir, "github-output.txt");
+      writeFileSync(outputFile, "", "utf8");
+      const result = await runActionStage({
+        cwd: outputDir,
+        fetchFn: linear.fetchFn,
+        env: {
+          INPUT_STAGE: "settle",
+          INPUT_MODE: "live",
+          INPUT_TICKET: ticketId,
+          "INPUT_TRACKER-CONFIG": LINEAR_TRACKER_CONFIG,
+          "INPUT_JOB-RESULTS": JSON.stringify(
+            {
+              "plan-claim": {
+                result: "success",
+                outputs: { should_run: "true", ticket_id: ticketId, branch: `factory/issue-${ticketId}` },
+              },
+              ...jobResults,
+            },
+            null,
+            2,
+          ),
+          GITHUB_ACTIONS: "true",
+          GITHUB_REPOSITORY: REPO,
+          GITHUB_RUN_ID: "1001",
+          GITHUB_RUN_ATTEMPT: "1",
+          GITHUB_OUTPUT: outputFile,
+          LINEAR_API_KEY,
+        },
+      });
+      return { result, outputText: readFileSync(outputFile, "utf8") };
+    };
+
+    it("idempotently attaches the Runner PR URL via internal UUID on awaiting-human with zero comments", async () => {
+      const linear = createFakeLinearServer(
+        [
+          {
+            id: "ENG-7",
+            uuid: "uuid-linear-eng-7",
+            title: "Ship Linear parity",
+            labels: ["ready-for-agent", "factory:run", "factory:implementing"],
+          },
+        ],
+        { apiKey: LINEAR_API_KEY, teamKey: "ENG" },
+      );
+
+      const first = await settleLinear(linear, "ENG-7", {
+        publish: PUBLISHED,
+        report: { result: "success", outputs: {} },
+      });
+      expect(first.result.exitCode, first.result.stdout).toBe(0);
+      expect(first.result.stdout).toContain(`Attached pull request ${PR_URL} to ticket ENG-7.`);
+      expect(first.outputText).toContain("outcome<<SANDCASTLE_EOF\nawaiting-human\n");
+      expect(linear.issuesById.get("ENG-7")?.labels.map((l) => l.name)).toEqual([
+        "ready-for-agent",
+        "factory:run",
+        "factory:awaiting-human",
+      ]);
+      expect(linear.issuesById.get("ENG-7")?.attachments).toHaveLength(1);
+      expect(linear.issuesById.get("ENG-7")?.attachments[0]?.url).toBe(PR_URL);
+      expect(linear.issuesById.get("ENG-7")?.comments).toEqual([]);
+
+      const firstAttachmentId = linear.issuesById.get("ENG-7")?.attachments[0]?.id;
+      const createCalls = linear.mutations.filter((m) => m.operation === "CreateAttachment");
+      expect(createCalls).toHaveLength(1);
+      expect(createCalls[0]?.variables).toEqual({
+        issueId: "uuid-linear-eng-7",
+        url: PR_URL,
+        title: "Pull Request #41",
+      });
+
+      // Re-settling the same ticket (e.g. after Restack or Formal Change Request repair) creates no duplicate attachment or comment.
+      const second = await settleLinear(linear, "ENG-7", {
+        publish: PUBLISHED,
+        report: { result: "success", outputs: {} },
+      });
+      expect(second.result.exitCode, second.result.stdout).toBe(0);
+      expect(linear.issuesById.get("ENG-7")?.attachments).toHaveLength(1);
+      expect(linear.issuesById.get("ENG-7")?.attachments[0]?.id).toBe(firstAttachmentId);
+      expect(linear.issuesById.get("ENG-7")?.comments).toEqual([]);
+    });
+
+    it("warns and preserves awaiting-human without blocking or failing when attachmentCreate fails transiently", async () => {
+      const linear = createFakeLinearServer(
+        [
+          {
+            id: "ENG-8",
+            uuid: "uuid-linear-eng-8",
+            title: "Transient attachment failure",
+            labels: ["ready-for-agent", "factory:run", "factory:implementing"],
+          },
+        ],
+        { apiKey: LINEAR_API_KEY, teamKey: "ENG", failAttachmentFor: ["ENG-8"] },
+      );
+
+      const settled = await settleLinear(linear, "ENG-8", {
+        publish: PUBLISHED,
+        report: { result: "success", outputs: {} },
+      });
+      expect(settled.result.exitCode, settled.result.stdout).toBe(0);
+      expect(settled.result.stdout).toMatch(/::warning::.*ENG-8.*attaching pull request.*attachmentCreate failed/i);
+      expect(settled.outputText).toContain("stage<<SANDCASTLE_EOF\nawaiting-human\n");
+      expect(settled.outputText).toContain("outcome<<SANDCASTLE_EOF\nawaiting-human\n");
+      expect(linear.issuesById.get("ENG-8")?.labels.map((l) => l.name)).toEqual([
+        "ready-for-agent",
+        "factory:run",
+        "factory:awaiting-human",
+      ]);
+      expect(linear.issuesById.get("ENG-8")?.attachments).toEqual([]);
+      expect(linear.issuesById.get("ENG-8")?.comments).toEqual([]);
+    });
+
+    it("keeps Blocked handover comments and fail-closed done-label protection unchanged", async () => {
+      const linear = createFakeLinearServer(
+        [
+          {
+            id: "ENG-9",
+            uuid: "uuid-linear-eng-9",
+            title: "Blocked ticket",
+            labels: ["ready-for-agent", "factory:run", "factory:implementing"],
+          },
+          {
+            id: "ENG-10",
+            uuid: "uuid-linear-eng-10",
+            title: "Already done ticket",
+            labels: ["ready-for-agent", "factory:run", "factory:done"],
+          },
+        ],
+        { apiKey: LINEAR_API_KEY, teamKey: "ENG" },
+      );
+
+      // Blocked delivery (even when PR was published but Report failed) posts a handover comment and attaches nothing.
+      const blocked = await settleLinear(linear, "ENG-9", { publish: PUBLISHED, report: FAILED });
+      expect(blocked.result.exitCode, blocked.result.stdout).toBe(0);
+      expect(linear.issuesById.get("ENG-9")?.labels.map((l) => l.name)).toContain("factory:blocked");
+      expect(linear.issuesById.get("ENG-9")?.comments).toHaveLength(1);
+      expect(linear.issuesById.get("ENG-9")?.comments[0]?.body).toContain(PR_URL);
+      expect(linear.issuesById.get("ENG-9")?.attachments).toEqual([]);
+
+      // Fail-closed done-label mutation protection refuses stage change and skips attachment.
+      const done = await settleLinear(linear, "ENG-10", {
+        publish: PUBLISHED,
+        report: { result: "success", outputs: {} },
+      });
+      expect(done.result.exitCode).toBe(1);
+      expect(done.result.stdout).toMatch(/::error::.*ENG-10.*factory:done/);
+      expect(linear.issuesById.get("ENG-10")?.labels.map((l) => l.name)).toEqual([
+        "ready-for-agent",
+        "factory:run",
+        "factory:done",
+      ]);
+      expect(linear.issuesById.get("ENG-10")?.attachments).toEqual([]);
+      expect(linear.issuesById.get("ENG-10")?.comments).toEqual([]);
+    });
+  });
 });
 
 describe("live Plan & Claim run-page summary when no ticket starts", () => {

@@ -11,6 +11,7 @@ const MAIN_SHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 runIssueTrackerContractTests("linear", {
   supportsDirectionMismatch: true,
   supportsPullStacks: true,
+  supportsPullRequestLinks: true,
   setup: (seed) => {
     const policy = {
       ...DEFAULT_QUEUE_POLICY,
@@ -37,6 +38,7 @@ runIssueTrackerContractTests("linear", {
     return {
       tracker,
       mutationCount: () => fake.mutations.length,
+      attachmentCount: (ticketId) => fake.issuesById.get(ticketId)?.attachments.length ?? 0,
       defaultBranchName: "main",
       defaultBranchSha: MAIN_SHA,
     };

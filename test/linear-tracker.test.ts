@@ -274,4 +274,78 @@ describe("Linear IssueTracker adapter", () => {
     const commentCall = server.mutations.find((m) => m.operation === "AddComment");
     expect(commentCall?.variables.issueId).toBe("uuid-eng-2-real");
   });
+
+  it("idempotently attaches pull request URLs via attachmentCreate using internal UUID with zero comments", async () => {
+    const server = createFakeLinearServer(
+      [
+        {
+          id: "ENG-12",
+          uuid: "uuid-eng-12-real",
+          title: "Attach PR URL",
+          labels: ["ready-for-agent", "factory:run", "factory:awaiting-human"],
+        },
+      ],
+      { apiKey: API_KEY, teamKey: "ENG" },
+    );
+
+    const tracker = createLinearIssueTracker({
+      teamKey: "ENG",
+      request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
+    });
+
+    const prUrl = "https://github.com/example-org/example-repo/pull/41";
+    const first = await tracker.linkPullRequest("ENG-12", { url: prUrl });
+    expect(first).toMatchObject({
+      ticketId: "ENG-12",
+      linked: true,
+      url: prUrl,
+    });
+    expect(first.attachmentId).toBeDefined();
+
+    // Re-attaching the same PR URL (e.g. after Restack or Formal Change Request repair) is idempotent.
+    const second = await tracker.linkPullRequest("ENG-12", { url: prUrl, title: "PR #41 updated title" });
+    expect(second).toEqual({
+      ticketId: "ENG-12",
+      linked: true,
+      attachmentId: first.attachmentId,
+      url: prUrl,
+    });
+
+    const attachmentCalls = server.mutations.filter((m) => m.operation === "CreateAttachment");
+    expect(attachmentCalls).toHaveLength(2);
+    expect(attachmentCalls[0]?.variables).toEqual({
+      issueId: "uuid-eng-12-real",
+      url: prUrl,
+      title: "Pull Request #41",
+    });
+    expect(attachmentCalls[1]?.variables).toEqual({
+      issueId: "uuid-eng-12-real",
+      url: prUrl,
+      title: "PR #41 updated title",
+    });
+
+    // Only one attachment stored and zero comments posted.
+    expect(server.issuesById.get("ENG-12")?.attachments).toEqual([
+      { id: first.attachmentId, url: prUrl, title: "PR #41 updated title" },
+    ]);
+    expect(server.issuesById.get("ENG-12")?.comments).toEqual([]);
+  });
+
+  it("throws when attachmentCreate fails or when the issue does not exist", async () => {
+    const server = createFakeLinearServer(
+      [{ id: "ENG-13", uuid: "uuid-eng-13-real", title: "Failing attachment" }],
+      { apiKey: API_KEY, teamKey: "ENG", failAttachmentFor: ["ENG-13"] },
+    );
+    const tracker = createLinearIssueTracker({
+      teamKey: "ENG",
+      request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
+    });
+
+    await expect(
+      tracker.linkPullRequest("ENG-13", { url: "https://github.com/example-org/example-repo/pull/99" }),
+    ).rejects.toThrow(/attachmentCreate failed/i);
+    await expect(
+      tracker.linkPullRequest("ENG-999", { url: "https://github.com/example-org/example-repo/pull/99" }),
+    ).rejects.toThrow(/not found/i);
+  });
 });

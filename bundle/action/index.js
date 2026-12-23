@@ -13516,6 +13516,9 @@ var createGitHubIssueTracker = (options) => {
         ...id3 !== null ? { commentId: String(id3) } : {},
         ...url3 !== null ? { url: url3 } : {}
       };
+    },
+    linkPullRequest(ticketId) {
+      return Promise.resolve({ ticketId: String(parseGitHubIssueNumber(ticketId)), linked: false });
     }
   };
 };
@@ -86626,6 +86629,25 @@ var runTicket = async (deps) => {
     }
     return lastError;
   };
+  const moveToAwaitingHuman = async (pull, redactValues) => {
+    const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
+    if (stageErr !== null) {
+      return { stageUpdated: false, stageUpdateError: stageErr };
+    }
+    try {
+      await deps.writer.target.linkPullRequest(deps.ticketId, { url: pull.url, title: pull.title });
+      return { stageUpdated: true };
+    } catch (error3) {
+      return {
+        stageUpdated: true,
+        pullLinkWarning: sanitise(
+          `could not attach pull request ${pull.url} to ${displayId}: ${errorMessage(error3)}`,
+          redactValues,
+          1e3
+        )
+      };
+    }
+  };
   const savedCheckpoint = deps.checkpoints === void 0 ? null : await deps.checkpoints.load(deps.repositoryId, deps.ticketId);
   const preloadedCheckpoint = savedCheckpoint?.branch === branchForTicket(deps.ticketId, policy.branchPrefix) ? savedCheckpoint : null;
   if (activePublisher !== void 0 && preloadedCheckpoint !== null && (preloadedCheckpoint.stage === "pr-copied" || preloadedCheckpoint.stage === "published" || preloadedCheckpoint.stage === "reported") && preloadedCheckpoint.headSha !== null && preloadedCheckpoint.reviewState?.approvedEvidence !== void 0 && preloadedCheckpoint.prCopyState !== void 0) {
@@ -86761,14 +86783,16 @@ var runTicket = async (deps) => {
           let checkReport;
           let stageUpdated = false;
           let stageUpdateError;
+          let pullLinkWarning;
           let finalCheckpoint;
           if (effectiveCheckReporter === void 0) {
             checkReport = skippedCheckReport;
             finalCheckpoint = await saveFastCheckpoint("published", basePubState);
             if (deps.withoutIndependentCheck === true) {
-              const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
-              stageUpdated = stageErr === null;
-              if (stageErr !== null) stageUpdateError = stageErr;
+              const moved = await moveToAwaitingHuman(pubRes.pull, secrets);
+              stageUpdated = moved.stageUpdated;
+              stageUpdateError = moved.stageUpdateError;
+              pullLinkWarning = moved.pullLinkWarning;
             }
           } else {
             const reportRes = await reportIndependentReviewCheck({
@@ -86788,9 +86812,10 @@ var runTicket = async (deps) => {
                 externalId: reportRes.externalId,
                 checkName: reportRes.checkName
               };
-              const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
-              stageUpdated = stageErr === null;
-              if (stageErr !== null) stageUpdateError = stageErr;
+              const moved = await moveToAwaitingHuman(pubRes.pull, secrets);
+              stageUpdated = moved.stageUpdated;
+              stageUpdateError = moved.stageUpdateError;
+              pullLinkWarning = moved.pullLinkWarning;
               finalCheckpoint = await saveFastCheckpoint("reported", {
                 ...basePubState,
                 checkReported: true,
@@ -86852,6 +86877,7 @@ var runTicket = async (deps) => {
             checkReport,
             stageUpdated,
             ...stageUpdateError === void 0 ? {} : { stageUpdateError },
+            ...pullLinkWarning === void 0 ? {} : { pullLinkWarning },
             checkpoint: finalCheckpoint,
             next: checkReport.status === "reported" || checkReport.status === "skipped" && deps.withoutIndependentCheck === true ? "human-review" : "retry-report"
           };
@@ -87833,12 +87859,14 @@ var runTicket = async (deps) => {
       let checkReport;
       let stageUpdated = false;
       let stageUpdateError;
+      let pullLinkWarning;
       if (effectiveCheckReporter === void 0) {
         checkReport = skippedCheckReport;
         if (deps.withoutIndependentCheck === true) {
-          const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
-          stageUpdated = stageErr === null;
-          if (stageErr !== null) stageUpdateError = stageErr;
+          const moved = await moveToAwaitingHuman(pubResult.pull, allSecrets);
+          stageUpdated = moved.stageUpdated;
+          stageUpdateError = moved.stageUpdateError;
+          pullLinkWarning = moved.pullLinkWarning;
         }
       } else {
         const reportRes = await reportIndependentReviewCheck({
@@ -87858,9 +87886,10 @@ var runTicket = async (deps) => {
             externalId: reportRes.externalId,
             checkName: reportRes.checkName
           };
-          const stageErr = await attemptWrite(() => deps.writer.target.setStage(deps.ticketId, "awaiting-human"));
-          stageUpdated = stageErr === null;
-          if (stageErr !== null) stageUpdateError = stageErr;
+          const moved = await moveToAwaitingHuman(pubResult.pull, allSecrets);
+          stageUpdated = moved.stageUpdated;
+          stageUpdateError = moved.stageUpdateError;
+          pullLinkWarning = moved.pullLinkWarning;
           finalCheckpoint = await saveCheckpoint("reported", {
             base: plan.base,
             headSha: currentHead,
@@ -87940,6 +87969,7 @@ var runTicket = async (deps) => {
         checkReport,
         stageUpdated,
         ...stageUpdateError === void 0 ? {} : { stageUpdateError },
+        ...pullLinkWarning === void 0 ? {} : { pullLinkWarning },
         checkpoint: finalCheckpoint,
         next: checkReport.status === "reported" || checkReport.status === "skipped" && deps.withoutIndependentCheck === true ? "human-review" : "retry-report"
       };
@@ -88747,6 +88777,7 @@ var describeResult = (result2, secrets, labels = DEFAULT_LABELS) => {
       `- Base: \`${result2.base.branch}\` at \`${shortSha(result2.base.sha)}\`.`,
       `- PR copy: \`${result2.prCopy.mode}\` (auto-merge: disabled).`,
       `- Review check: ${checkSummary}.`,
+      ...result2.pullLinkWarning === void 0 ? [] : [`- Warning: ${fenceSafe(result2.pullLinkWarning, secrets)}`],
       `- Next: ${result2.next}.`
     ];
   }
@@ -89509,10 +89540,12 @@ var createSimulatedTracker = (options) => {
   const comments = new Map(
     Object.entries(options.comments ?? {}).map(([id3, list]) => [id3, [...list]])
   );
+  const links = /* @__PURE__ */ new Map();
   let pulls = [...options.pulls ?? []];
   let stacks = [...options.stacks ?? []];
   const writeLog = [];
   let clockTick = 0;
+  let linkSeq = 0;
   const mustFind = (id3) => {
     const found = tickets.get(id3);
     if (found === void 0) {
@@ -89554,7 +89587,24 @@ var createSimulatedTracker = (options) => {
     writeLog.push(`comment ${current.displayId}`);
     return Promise.resolve({ ticketId, commentId });
   };
-  const rawWriter = { setStage, postHandover };
+  const linkPullRequest = (ticketId, pull) => {
+    const current = mustFind(ticketId);
+    const url3 = pull.url.trim();
+    const list = links.get(ticketId) ?? [];
+    const existing = list.find((item) => item.url === url3);
+    if (existing !== void 0) {
+      if (pull.title !== void 0) existing.title = pull.title;
+      writeLog.push(`link ${current.displayId} ${url3}`);
+      return Promise.resolve({ ticketId, linked: true, attachmentId: existing.id, url: url3 });
+    }
+    linkSeq += 1;
+    const attachmentId = `sim-attachment-${String(linkSeq)}`;
+    list.push({ id: attachmentId, url: url3, ...pull.title === void 0 ? {} : { title: pull.title } });
+    links.set(ticketId, list);
+    writeLog.push(`link ${current.displayId} ${url3}`);
+    return Promise.resolve({ ticketId, linked: true, attachmentId, url: url3 });
+  };
+  const rawWriter = { setStage, postHandover, linkPullRequest };
   const writer = brandSimulatedWriter(rawWriter);
   const readQueueSnapshot = async (readOptions = {}) => {
     const effectivePolicy = readOptions.policy ?? policy;
@@ -89594,9 +89644,11 @@ var createSimulatedTracker = (options) => {
     readParentSpec,
     setStage,
     postHandover,
+    linkPullRequest,
     ticket: (id3) => tickets.get(id3),
     labels: (id3) => tickets.get(id3)?.labels ?? [],
     posted: (id3) => (comments.get(id3) ?? []).filter((c2) => c2.author === SIMULATED_BOT_AUTHOR).map((c2) => c2.body),
+    linkedPulls: (id3) => [...links.get(id3) ?? []],
     writeLog,
     update: (id3, change) => {
       tickets.set(id3, change(mustFind(id3)));
@@ -90451,9 +90503,40 @@ var addLinearComment = async (request2, ref, body) => {
     ...url3 !== void 0 && url3 !== "" ? { url: url3 } : {}
   };
 };
+var CREATE_ATTACHMENT_MUTATION = `mutation CreateAttachment($issueId: String!, $url: String!, $title: String!) {
+  attachmentCreate(input: { issueId: $issueId, url: $url, title: $title }) {
+    success
+    attachment { id url }
+  }
+}`;
+var createLinearAttachment = async (request2, ref, input) => {
+  const url3 = input.url.trim();
+  const title = input.title.trim();
+  if (url3 === "") {
+    throw new Error(`Linear attachmentCreate requires a non-empty URL for ${ref.id}`);
+  }
+  if (title === "") {
+    throw new Error(`Linear attachmentCreate requires a non-empty title for ${ref.id}`);
+  }
+  const result2 = await request2(CREATE_ATTACHMENT_MUTATION, {
+    issueId: ref.uuid,
+    url: url3,
+    title
+  });
+  if (!result2.attachmentCreate.success) {
+    throw new Error(`Linear attachmentCreate failed for ${ref.id}`);
+  }
+  const attachmentId = result2.attachmentCreate.attachment?.id ?? void 0;
+  const attachedUrl = result2.attachmentCreate.attachment?.url ?? void 0;
+  return {
+    ...attachmentId !== void 0 && attachmentId !== "" ? { attachmentId } : {},
+    ...attachedUrl !== void 0 && attachedUrl !== "" ? { url: attachedUrl } : {}
+  };
+};
 
 // src/core/linear-tracker.ts
 var MAX_PARENT_DESCRIPTION_CHARS = 2e4;
+var MAX_LINEAR_ATTACHMENT_TITLE_CHARS = 2048;
 var DEFAULT_LINEAR_LABEL_COLOR = "#5e6ad2";
 var TEAM_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,15}$/;
 var PREFIXED_IDENTIFIER_PATTERN = /^([A-Za-z][A-Za-z0-9_-]{0,15})-[0-9]+$/;
@@ -90473,6 +90556,14 @@ var truncateParentDescription = (description, maxChars = MAX_PARENT_DESCRIPTION_
   return `${description.slice(0, maxChars)}
 
 [Parent description truncated at ${maxChars} characters.]`;
+};
+var formatLinearAttachmentTitle = (pull) => {
+  const explicit = pull.title?.trim() ?? "";
+  if (explicit !== "") {
+    return explicit.length <= MAX_LINEAR_ATTACHMENT_TITLE_CHARS ? explicit : explicit.slice(0, MAX_LINEAR_ATTACHMENT_TITLE_CHARS);
+  }
+  const prNumber = /\/pull\/(\d+)(?:[/?#]|$)/.exec(pull.url.trim())?.[1];
+  return prNumber !== void 0 ? `Pull Request #${prNumber}` : "Pull Request";
 };
 var resolveLinearTicketState = (nativeStateType, labels, doneLabel) => {
   if (labels.includes(doneLabel)) return "closed";
@@ -90791,6 +90882,23 @@ var createLinearIssueTracker = (options) => {
         ticketId: issue.id,
         ...result2.commentId !== void 0 ? { commentId: result2.commentId } : {},
         ...result2.url !== void 0 ? { url: result2.url } : {}
+      };
+    },
+    async linkPullRequest(ticketId, pull) {
+      const issue = await fetchLinearIssue(request2, ticketId.trim());
+      if (issue === null) {
+        throw new Error(`Linear issue not found: ${ticketId}`);
+      }
+      const trimmedUrl = pull.url.trim();
+      const result2 = await createLinearAttachment(request2, { id: issue.id, uuid: issue.uuid }, {
+        url: trimmedUrl,
+        title: formatLinearAttachmentTitle(pull)
+      });
+      return {
+        ticketId: issue.id,
+        linked: true,
+        ...result2.attachmentId !== void 0 ? { attachmentId: result2.attachmentId } : {},
+        ...result2.url !== void 0 ? { url: result2.url } : { url: trimmedUrl }
       };
     }
   };
@@ -91331,6 +91439,9 @@ var createLocalMarkdownTracker = (options) => {
         commentId,
         url: found.filePath
       });
+    },
+    linkPullRequest(ticketId) {
+      return Promise.resolve({ ticketId: normalizeLookupId(ticketId), linked: false });
     }
   };
 };
@@ -91471,6 +91582,7 @@ var formatRunTicketJson = (result2) => {
     },
     checkReport: result2.checkReport,
     stageUpdated: result2.stageUpdated,
+    ...result2.pullLinkWarning === void 0 ? {} : { pullLinkWarning: result2.pullLinkWarning },
     next: result2.next
   };
 };
@@ -92494,6 +92606,9 @@ ${repoDir}`) : resolve9(options.cwd, options.stateDir);
       },
       deliver
     );
+    if (result2.outcome === "published" && result2.pullLinkWarning !== void 0) {
+      progress(`Warning: ${result2.pullLinkWarning}`);
+    }
     if (result2.outcome === "approved" || result2.outcome === "ready-for-review") {
       try {
         await trackerPort.setStage(ticketId, null);
@@ -94312,7 +94427,8 @@ var runLiveEngineer = async (options) => {
     const tracker = createOfflineTicketTracker(effectiveConfig.tracker.type, plan.repositoryId, ticketContext);
     const noopWriter = {
       setStage: (ticketId, stage) => Promise.resolve({ ticketId, stage, changed: false, addedLabels: [], removedLabels: [] }),
-      postHandover: (ticketId) => Promise.resolve({ ticketId })
+      postHandover: (ticketId) => Promise.resolve({ ticketId }),
+      linkPullRequest: (ticketId) => Promise.resolve({ ticketId, linked: false })
     };
     const checkpoints = createArtifactCheckpointStore(checkpointPath);
     const planBase = { branch: plan.baseBranch, sha: plan.baseSha };
@@ -95268,6 +95384,20 @@ ${comment2}`, stderr: "" };
   }
   let stdout2 = labelError === void 0 ? `Labelled ticket ${displayId} "${label}".
 ` : unsettled(labelError);
+  if (labelError === void 0 && settlement.stage === "awaiting-human" && settlement.prUrl !== void 0) {
+    try {
+      const linked = await tracker.linkPullRequest(ticketId, { url: settlement.prUrl });
+      if (linked.linked) {
+        stdout2 += `Attached pull request ${settlement.prUrl} to ticket ${displayId}.
+`;
+      }
+    } catch (error3) {
+      stdout2 += annotationCommand(
+        "warning",
+        `Ticket ${displayId} moved to "${label}", but attaching pull request ${settlement.prUrl} failed: ${errorMessage(error3)}`
+      );
+    }
+  }
   const comment = handover(labelError);
   if (comment !== void 0) {
     try {

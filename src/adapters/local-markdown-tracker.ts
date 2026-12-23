@@ -21,6 +21,7 @@ import {
   type HandoverPostResult,
   type IssueTracker,
   type ParentSpec,
+  type PullRequestLinkResult,
   type QueuePolicy,
   type QueueSnapshot,
   type ReadOnlyIssueTracker,
@@ -349,6 +350,10 @@ export const createLocalMarkdownTracker = (options: LocalMarkdownTrackerOptions)
         commentId,
         url: found.filePath,
       });
+    },
+
+    linkPullRequest(ticketId: TicketId): Promise<PullRequestLinkResult> {
+      return Promise.resolve({ ticketId: normalizeLookupId(ticketId), linked: false });
     },
   };
 };

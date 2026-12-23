@@ -60,6 +60,7 @@ export interface ContractScenarioSeed {
 export interface ContractHarnessInstance {
   readonly tracker: IssueTracker;
   readonly mutationCount: () => number;
+  readonly attachmentCount?: (ticketId: string) => number;
   readonly defaultBranchName: string;
   readonly defaultBranchSha: string;
 }
@@ -67,6 +68,7 @@ export interface ContractHarnessInstance {
 export interface IssueTrackerContractFactory {
   readonly supportsDirectionMismatch: boolean;
   readonly supportsPullStacks: boolean;
+  readonly supportsPullRequestLinks: boolean;
   readonly setup: (seed: ContractScenarioSeed) => ContractHarnessInstance;
 }
 
@@ -272,6 +274,26 @@ export const runIssueTrackerContractTests = (
       expect(posted.ticketId).toBe("50");
       const allComments = await instance.tracker.readComments("50");
       expect(allComments.some((c) => c.body === "Handover summary for human review.")).toBe(true);
+
+      // Linking a pull request is idempotent (or a zero-mutation no-op) and posts zero comments.
+      const commentsBeforeLink = allComments.length;
+      const mutationsBeforeLink = instance.mutationCount();
+      const prUrl = "https://github.com/example-org/example-repo/pull/41";
+      const firstLink = await instance.tracker.linkPullRequest("50", { url: prUrl, title: "PR #41" });
+      const secondLink = await instance.tracker.linkPullRequest("50", { url: prUrl, title: "PR #41" });
+      expect(firstLink.ticketId).toBe("50");
+      expect(firstLink.linked).toBe(factory.supportsPullRequestLinks);
+      expect(secondLink.linked).toBe(factory.supportsPullRequestLinks);
+      if (factory.supportsPullRequestLinks) {
+        expect(firstLink.attachmentId).toBeDefined();
+        expect(secondLink.attachmentId).toBe(firstLink.attachmentId);
+        if (instance.attachmentCount !== undefined) {
+          expect(instance.attachmentCount("50")).toBe(1);
+        }
+      } else {
+        expect(instance.mutationCount()).toBe(mutationsBeforeLink);
+      }
+      expect(await instance.tracker.readComments("50")).toHaveLength(commentsBeforeLink);
     });
   });
 };
