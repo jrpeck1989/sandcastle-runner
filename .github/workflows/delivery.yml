@@ -2747,7 +2747,6 @@ jobs:
           INPUT_PLAN-PATH: ${{ runner.temp }}/trusted-plan/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/publish-artifacts
           GITHUB_PUBLISH_TOKEN: ${{ steps.app-token.outputs.token }}
-          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
 
       - name: Sync opt-in GitHub Native Stacks (when enabled)
@@ -3109,6 +3108,7 @@ jobs:
           INPUT_SETTLE-STAGE: ${{ needs.settle.outputs.stage }}
           INPUT_SETTLE-REASON: ${{ needs.settle.outputs.reason }}
           GITHUB_PUBLISH_TOKEN: ${{ steps.app-token.outputs.token }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
 
   # ============================================================================

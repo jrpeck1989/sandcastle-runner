@@ -214,6 +214,28 @@ describe("live Plan & Claim for Linear", () => {
     expect(planned.outputs.should_run).toBe("false");
     expect(world.linear.mutations).toEqual([]);
   });
+
+  it("enables stack.autoDrain for Linear when stack-drain is true without emitting a GitHub-Issues-only warning", async () => {
+    const project = await createProject({ mode: "github-native", autoDrain: true });
+    const mainSha = await project.remoteTip("main");
+    const world = createLinearOnGitHub([queuedTicket("ENG-1")], { defaultBranchSha: mainSha });
+
+    const planned = await runStage(project, world, {
+      ...PLAN_ENV,
+      "INPUT_STACK-DRAIN": "true",
+      GITHUB_TOKEN,
+      GITHUB_REPOSITORY: TEST_REPO,
+    });
+
+    expect(planned.exitCode, planned.stdout).toBe(0);
+    expect(planned.outputs).toMatchObject({
+      should_run: "true",
+      ticket_id: "ENG-1",
+      auto_drain: "true",
+      stack_mode: "github-native",
+    });
+    expect(planned.stdout).not.toContain("::warning::");
+  });
 });
 
 describe("live stack registration for Linear", () => {
@@ -241,6 +263,18 @@ describe("live stack registration for Linear", () => {
 
     expect(synced.exitCode).toBe(1);
     expect(synced.stdout).toContain("GITHUB_PUBLISH_TOKEN");
+  });
+  it("refuses when LINEAR_API_KEY is exposed to the stack stage", async () => {
+    const project = await createProject({ mode: "github-native" });
+
+    const synced = await runStage(project, createWorld(), {
+      ...stackEnv,
+      GITHUB_PUBLISH_TOKEN: GITHUB_TOKEN,
+      LINEAR_API_KEY: LINEAR_KEY,
+    });
+
+    expect(synced.exitCode).toBe(1);
+    expect(synced.stdout).toContain("LINEAR_API_KEY");
   });
 });
 
@@ -279,6 +313,25 @@ describe("live Drain for Linear", () => {
     expect(drained.exitCode).toBe(1);
     expect(drained.stdout).toContain("requires GITHUB_PUBLISH_TOKEN and a repository slug");
     expect(world.linear.requests).toHaveLength(before);
+  });
+
+  it("refuses without LINEAR_API_KEY when draining Linear", async () => {
+    const project = await createProject({ mode: "github-native", autoDrain: true });
+    const mainSha = await project.remoteTip("main");
+    const world = createLinearOnGitHub([], { defaultBranchSha: mainSha });
+    const planned = await runStage(project, world, { ...PLAN_ENV, "INPUT_STACK-DRAIN": "true", GITHUB_TOKEN, GITHUB_REPOSITORY: TEST_REPO });
+    expect(planned.exitCode, planned.stdout).toBe(0);
+
+    const drained = await runStage(project, world, {
+      INPUT_STAGE: "drain",
+      "INPUT_REVIEW-APP": REVIEW_APP,
+      GITHUB_PUBLISH_TOKEN: GITHUB_TOKEN,
+      GITHUB_REPOSITORY: TEST_REPO,
+      "INPUT_ARTIFACT-DIR": planned.artifacts,
+    });
+
+    expect(drained.exitCode).toBe(1);
+    expect(drained.stdout).toContain("LINEAR_API_KEY");
   });
 
   it("reconciles a merged Runner PR to done before restacking and immediately unblocks a merge-constrained dependant", async () => {

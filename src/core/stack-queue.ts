@@ -30,7 +30,8 @@ import {
 } from "./issue-tracker.ts";
 import { reconcileLinearSnapshot } from "./linear-tracker.ts";
 import { openRunnerPulls, syncNativeStacks, type GitHubStackRegistrar, type StackRegistration } from "./native-stacks.ts";
-import { branchForTicket, type PullRequestRecord, type PullReview } from "./pull-evidence.ts";
+import { assessPullReadiness, branchForTicket, type PullRequestRecord, type PullReview } from "./pull-evidence.ts";
+import { shortSha } from "./primitives.ts";
 import { previewQueue } from "./queue-preview.ts";
 import {
   budgetOf,
@@ -195,6 +196,27 @@ export const createStackSelector = (deps: StackSelectorDeps): StackSelector => {
       const kind = isSameWork(state, request.commitId, head) ? "fix-first" : "review-first";
       const unresolved = parkedFor(state, request.id)?.findings ?? [];
       return { ticket, base, head, request, resume: { kind, findings: unresolved.length > 0 ? unresolved : findings } };
+    }
+
+    const failingChecks = pull.headSha === head ? assessPullReadiness(pull, policy.approval) : null;
+    if (failingChecks?.kind === "failing-checks") {
+      const spent = state.ordinaryFixCycles >= config.maxFixCycles ? stillExhausted(state, null, head) : null;
+      if (spent !== null) {
+        return repark(item, spent, `The review loop already used its ${state.ordinaryFixCycles} fix cycle(s).`);
+      }
+      const findings: readonly ReviewFinding[] = [
+        {
+          id: `CI-${String(pull.number)}`,
+          axis: "correctness",
+          severity: "blocking",
+          file: ".",
+          line: null,
+          summary: failingChecks.detail,
+          evidence: `${failingChecks.detail} on commit ${shortSha(head)}.`,
+          suggestedFix: "Reproduce and fix the failing CI checks, verify all project checks pass, and commit the fix.",
+        },
+      ];
+      return { ticket, base, head, request: null, resume: { kind: "fix-first", findings } };
     }
 
     if (!handedBack && !state.needsReview) return null;

@@ -14,6 +14,8 @@ import { createTempProject, ISOLATED_GIT_ENV, type TempProject } from "../../src
 import { runWorkflow, type WorkflowJob } from "./workflow-runner.ts";
 import { createFakeContainerRuntime } from "./fake-container-runtime.ts";
 import { createFakeGitHub, TEST_REPO, type FakeGitHub, type FixtureCheck, type FixtureIssue } from "./fake-github.ts";
+import { createFakeLinearServer, type FakeLinearAttachment, type FakeLinearOptions, type FakeLinearServer } from "./fake-linear.ts";
+import { LINEAR_KEY, type LinearSeed } from "./linear-on-github.ts";
 
 const REVIEW_APP = "sandcastle-review-app";
 
@@ -49,16 +51,17 @@ const finish = (result) => {
 if (!codex) say({ type: "system", subtype: "init", model });
 if (prompt.includes("SANDCASTLE-PREFLIGHT-OK")) { finish("SANDCASTLE-PREFLIGHT-OK"); process.exit(0); }
 const mode = /Role: ([a-z-]+)/.exec(prompt)[1];
-const issue = /factory\/issue-(\d+)/.exec(prompt)[1];
-appendFileSync(join(root, "calls.jsonl"), JSON.stringify({ mode, issue: Number(issue), prompt }) + "\n");
+const issue = /factory\/issue-([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(prompt)[1];
+const display = /^\d+$/.test(issue) ? "#" + issue : issue;
+appendFileSync(join(root, "calls.jsonl"), JSON.stringify({ mode, issue, prompt }) + "\n");
 const scriptFile = join(root, "script.json");
 const script = JSON.parse(readFileSync(scriptFile, "utf8"));
 if (script.crash.includes(mode + " " + issue)) process.exit(1);
 const file = "part-" + issue + ".txt";
 if (mode === "pr-writer") finish(JSON.stringify({
-  title: "Deliver part " + issue + " (#" + issue + ")",
+  title: "Deliver part " + issue + " (" + display + ")",
   body: [
-    "## Why", "", "Part " + issue + " was missing. Ref: #" + issue + ".",
+    "## Why", "", "Part " + issue + " was missing. Ref: " + display + ".",
     "", "## What shipped", "", "- Part " + issue + " is now available.",
     "", "## Checks", "", "- Not checked: manual verification steps.",
     "", "## Test it yourself", "", "Covered by automated checks on branch \`factory/issue-" + issue + "\`.",
@@ -305,10 +308,10 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     };
   };
 
-  const calls = (): readonly { readonly mode: string; readonly issue: number; readonly prompt: string }[] => {
+  const calls = (): readonly { readonly mode: string; readonly issue: string; readonly prompt: string }[] => {
     const log = join(runtimeRoot, "calls.jsonl");
     return existsSync(log)
-      ? readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line) as { mode: string; issue: number; prompt: string })
+      ? readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line) as { mode: string; issue: string; prompt: string })
       : [];
   };
   let taken = 0;
@@ -330,7 +333,7 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     },
     takeCalls: () => {
       const all = calls();
-      const labels = all.slice(taken).map((call) => `${call.mode} ${String(call.issue)}`);
+      const labels = all.slice(taken).map((call) => `${call.mode} ${call.issue}`);
       taken = all.length;
       return labels;
     },
@@ -364,6 +367,299 @@ export const ciDrainTest = test.extend<{ readonly create: CreateCiDrain }>({
     const made: CiDrain[] = [];
     await use(async (...args) => {
       const ci = await createCiDrain(...args);
+      made.push(ci);
+      return ci;
+    });
+    for (const ci of made) ci.cleanup();
+  },
+});
+
+export interface LinearCiDrainOptions extends CiDrainOptions {
+  /** Tracker config written to `sandcastle-runner.config.json`. Defaults to single-switch `{ type: "linear" }`. */
+  readonly tracker?: Readonly<Record<string, unknown>>;
+  readonly linear?: Omit<FakeLinearOptions, "apiKey">;
+}
+
+export interface LinearCiDrain {
+  readonly project: TempProject;
+  readonly github: FakeGitHub;
+  readonly linear: FakeLinearServer;
+  /** Runs the workflow, then every follow-up run it started, in order. */
+  readonly start: (inputs?: Readonly<Record<string, string>> | null) => Promise<readonly WorkflowRun[]>;
+  /** Agent runs since the last read, such as `implement ENG-1`. */
+  readonly takeCalls: () => readonly string[];
+  readonly prompts: (mode: string) => readonly string[];
+  readonly reviewer: (ticketId: string, ...decisions: readonly ("approve" | "reject")[]) => void;
+  readonly crash: (...calls: readonly string[]) => void;
+  readonly pullOf: (ticketId: string) => number;
+  readonly labels: (ticketId: string) => readonly string[];
+  readonly removeLabel: (ticketId: string, label: string) => void;
+  readonly setLabels: (ticketId: string, labels: readonly string[]) => void;
+  readonly attachments: (ticketId: string) => readonly FakeLinearAttachment[];
+  readonly comments: (ticketId: string) => readonly string[];
+  /** Every job ID that received `LINEAR_API_KEY` in its action environment. */
+  readonly jobsWithLinearKey: ReadonlySet<string>;
+  readonly cleanup: () => void;
+}
+
+const createLinearCiDrain = async (
+  tickets: readonly LinearSeed[],
+  options: LinearCiDrainOptions = {},
+): Promise<LinearCiDrain> => {
+  const project = await createTempProject();
+  const runtimeRoot = join(project.root, "runtime");
+  const runtime = createFakeContainerRuntime(runtimeRoot);
+  for (const name of ["claude", "codex"]) {
+    const program = join(runtimeRoot, "harness", name);
+    writeFileSync(program, `#!${process.execPath}\n${SCRIPTED_AGENT}`);
+    chmodSync(program, 0o755);
+  }
+  const scriptFile = join(runtimeRoot, "script.json");
+  writeFileSync(scriptFile, JSON.stringify({ reviews: {}, crash: [] }));
+  const editScript = (change: (script: { reviews: Record<string, string[]>; crash: string[] }) => void): void => {
+    const script = JSON.parse(readFileSync(scriptFile, "utf8")) as { reviews: Record<string, string[]>; crash: string[] };
+    change(script);
+    writeFileSync(scriptFile, JSON.stringify(script));
+  };
+
+  await project.pushAsPerson(
+    "main",
+    "sandcastle-runner.config.json",
+    JSON.stringify({
+      schemaVersion: 1,
+      tracker: options.tracker ?? { type: "linear" },
+      prCopyMode: options.prWriter === true ? "llm" : "deterministic",
+      checks: { command: "sh check.sh", timeoutMs: 20_000 },
+      verifiedCapabilities: { requireVerifiedModels: false },
+      container: { image: "sandbox:test", egress: { profile: "unrestricted" } },
+      ...(options.split === true
+        ? {
+            roles: {
+              implement: { preset: "claude-opus" },
+              fix: { preset: "claude-opus" },
+              review: { preset: "codex-astra" },
+              ...(options.prWriter === true ? { "pr-writer": { preset: "codex-luna" } } : {}),
+            },
+          }
+        : {}),
+      ...options.config,
+      stack: { mode: "github-native", autoDrain: true, ...options.stack },
+    }),
+  );
+
+  const linear = createFakeLinearServer(tickets, {
+    apiKey: LINEAR_KEY,
+    teams: [{ id: "team-uuid-eng", key: "ENG" }],
+    ...options.linear,
+  });
+  const github = createFakeGitHub([], {
+    pageSize: 50,
+    checkRunAppSlug: REVIEW_APP,
+    ciChecks: options.ciChecks ?? [{ name: "ci/check", conclusion: "success" }],
+    branchTip: (branch) => {
+      const path = join(project.remoteDir, "refs", "heads", branch);
+      return existsSync(path) ? readFileSync(path, "utf8").trim() : null;
+    },
+  });
+  const declared = options.declaredInputs ?? ["issue", "mode", "drain-count"];
+  const tokens = new Map<string, Readonly<Record<string, string>>>();
+  const sent: Readonly<Record<string, string>>[] = [];
+  const fetchFn: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : input.toString());
+    if (url.host === "api.linear.app") return linear.fetchFn(input, init);
+    const path = url.pathname.replace(`/repos/${TEST_REPO}`, "");
+    const json = (status: number, body: unknown) => new Response(body === null ? null : JSON.stringify(body), { status });
+    if (path === "/actions/workflows/sandcastle.yml/dispatches") {
+      if (options.dispatchStatus !== undefined) return json(options.dispatchStatus, { message: "Resource not accessible by integration" });
+      const { ref, inputs } = JSON.parse(init?.body as string) as { ref: string; inputs: Record<string, string> };
+      const scopes = tokens.get(/(\S+)$/.exec(new Headers(init?.headers).get("authorization") ?? "")?.[1] ?? "");
+      if (scopes?.["permission-actions"] !== "write" || ref !== "main") return json(403, { message: "Forbidden" });
+      const unknown = Object.keys(inputs).filter((name) => !declared.includes(name));
+      if (unknown.length > 0) return json(422, { message: `Unexpected inputs provided: ${JSON.stringify(unknown)}` });
+      sent.push(inputs);
+      return json(204, null);
+    }
+    return github.fetchFn(input, init);
+  };
+
+  const jobsWithLinearKey = new Set<string>();
+  let runs = 0;
+  const runOnce = async (inputs: Readonly<Record<string, string>> | null, startedBy: string): Promise<WorkflowRun> => {
+    const index = runs++;
+    const root = mkdtempSync(join(project.root, `run-${String(index)}-`));
+    const runId = String(2000 + index);
+    const mode = inputs?.mode ?? "live";
+    const common = {
+      HOME: root,
+      PATH: process.env.PATH ?? "",
+      ...ISOLATED_GIT_ENV,
+      GITHUB_ACTIONS: "true",
+      GITHUB_EVENT_NAME: inputs === null ? "schedule" : "workflow_dispatch",
+      GITHUB_REPOSITORY: TEST_REPO,
+      GITHUB_ACTOR: startedBy,
+      GITHUB_REF: "refs/heads/main",
+      GITHUB_REF_PROTECTED: "true",
+      GITHUB_RUN_ID: runId,
+      GITHUB_RUN_ATTEMPT: "1",
+      GITHUB_WORKFLOW_REF: `${TEST_REPO}/.github/workflows/sandcastle.yml@refs/heads/main`,
+    };
+    const workspace = join(root, "consumer");
+    await git(["clone", "--quiet", project.remoteDir, workspace], { cwd: root, env: ISOLATED_GIT_ENV });
+
+    const logs: Record<string, string> = {};
+    const run = await runWorkflow({
+      jobs: workflow.jobs,
+      inputs: {
+        ...Object.fromEntries(Object.entries(workflow.on.workflow_call.inputs).map(([name, input]) => [name, input.default])),
+        issue: inputs?.issue ?? "",
+        mode,
+        "stack-drain": options.stackDrain !== false,
+        "review-app": REVIEW_APP,
+      },
+      github: { token: "dummy-default-token", event: inputs === null ? {} : { inputs } },
+      secrets: {
+        LINEAR_API_KEY: LINEAR_KEY,
+        SANDCASTLE_CLAUDE_API_KEY: "dummy-live-claude-key",
+        SANDCASTLE_CODEX_API_KEY: "dummy-live-codex-key",
+      },
+      scratch: root,
+      ...(index === 0 && options.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
+      onToken: (jobId, settings) => {
+        if (jobId === "stack-continue" && options.dispatchToken === false) return "";
+        const token = `dummy-${jobId}-app-token`;
+        tokens.set(token, settings);
+        return token;
+      },
+      onAction: async ({ jobId, env }) => {
+        if ("LINEAR_API_KEY" in env) jobsWithLinearKey.add(jobId);
+        if (
+          jobId === "stack-record" &&
+          mode === "live" &&
+          ![...linear.issuesById.values()].some((issue) => issue.labels.some((label) => label.name === "factory:implementing"))
+        ) {
+          throw new Error("the Linear ticket was released before its budget was saved");
+        }
+        const dir = mkdtempSync(join(root, `${jobId}-action-`));
+        const outFile = join(dir, "out.txt");
+        const summaryFile = join(dir, "summary.md");
+        writeFileSync(outFile, "");
+        writeFileSync(summaryFile, "");
+        const empty = join(dir, "workspace");
+        mkdirSync(empty);
+        const done = await runActionStage({
+          cwd: jobId === "plan-claim" ? workspace : empty,
+          fetchFn,
+          gitRemoteUrl: project.remoteDir,
+          env: {
+            ...common,
+            ...(jobId.startsWith("engineer-") ? { PATH: runtime.path } : {}),
+            GITHUB_OUTPUT: outFile,
+            GITHUB_STEP_SUMMARY: summaryFile,
+            ...env,
+          },
+        });
+        logs[jobId] = `${logs[jobId] ?? ""}${done.stdout}${done.stderr}${readFileSync(summaryFile, "utf8")}`;
+        return { ok: done.exitCode === 0, outputs: readOutputs(outFile) };
+      },
+    });
+    const planned = run.results["plan-claim"]?.outputs ?? {};
+    return {
+      inputs,
+      ticket: planned.should_run === "true" ? (planned.ticket_id ?? null) : null,
+      started: run.started,
+      artifacts: run.artifacts,
+      job: (id) => {
+        const job = run.results[id];
+        if (job === undefined) throw new Error(`the workflow has no job ${id}`);
+        return { ...job, log: `${logs[id] ?? ""}${run.errors.filter((error) => error.startsWith(`${id}:`)).join("\n")}` };
+      },
+    };
+  };
+
+  const calls = (): readonly { readonly mode: string; readonly issue: string; readonly prompt: string }[] => {
+    const log = join(runtimeRoot, "calls.jsonl");
+    return existsSync(log)
+      ? readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line) as { mode: string; issue: string; prompt: string })
+      : [];
+  };
+  let taken = 0;
+
+  const mustFindTicket = (ticketId: string) => {
+    const found = linear.issuesById.get(ticketId);
+    if (found === undefined) throw new Error(`Linear ticket ${ticketId} not found in fake Linear server`);
+    return found;
+  };
+
+  return {
+    project,
+    github,
+    linear,
+    start: async (inputs = { issue: "", mode: "live", "drain-count": "" }) => {
+      const done: WorkflowRun[] = [];
+      let nextInputs: Readonly<Record<string, string>> | null = inputs;
+      let actor = "maintainer";
+      do {
+        if (done.length >= 25) throw new Error("the Linear drain never stopped");
+        done.push(await runOnce(nextInputs, actor));
+        nextInputs = sent.shift() ?? null;
+        actor = "sandcastle-app[bot]";
+      } while (nextInputs !== null);
+      return done;
+    },
+    takeCalls: () => {
+      const all = calls();
+      const labels = all.slice(taken).map((call) => `${call.mode} ${call.issue}`);
+      taken = all.length;
+      return labels;
+    },
+    prompts: (mode) => calls().filter((call) => call.mode === mode).map((call) => call.prompt),
+    reviewer: (ticketId, ...decisions) => {
+      editScript((script) => {
+        script.reviews[ticketId] = [...(script.reviews[ticketId] ?? []), ...decisions];
+      });
+    },
+    crash: (...names) => {
+      editScript((script) => {
+        script.crash = [...names];
+      });
+    },
+    pullOf: (ticketId) => {
+      const opened = github.mutations.filter((request) => request.method === "POST" && request.url.endsWith("/pulls"));
+      const index = opened.findIndex((request) => (request.body as { readonly head?: string }).head === `factory/issue-${ticketId}`);
+      if (index < 0) throw new Error(`no PR was opened for ticket ${ticketId}`);
+      return index + 1;
+    },
+    labels: (ticketId) => mustFindTicket(ticketId).labels.map((label) => label.name),
+    removeLabel: (ticketId, label) => {
+      const found = mustFindTicket(ticketId);
+      found.labels = found.labels.filter((existing) => existing.name !== label);
+    },
+    setLabels: (ticketId, names) => {
+      const found = mustFindTicket(ticketId);
+      found.labels = names.map((name) => {
+        const existing = linear.labelsByName.get(name);
+        if (existing !== undefined) return existing;
+        const created = { id: `manual-label-${name}`, name };
+        linear.labelsByName.set(name, created);
+        return created;
+      });
+    },
+    attachments: (ticketId) => mustFindTicket(ticketId).attachments,
+    comments: (ticketId) => mustFindTicket(ticketId).comments.map((comment) => comment.body),
+    jobsWithLinearKey,
+    cleanup: project.cleanup,
+  };
+};
+
+export type CreateLinearCiDrain = (...args: Parameters<typeof createLinearCiDrain>) => Promise<LinearCiDrain>;
+
+/** A Linear CI drain test pairing fake Linear GraphQL, fake GitHub, and a real bare git repository. */
+export const linearCiDrainTest = test.extend<{ readonly create: CreateLinearCiDrain }>({
+  // eslint-disable-next-line no-empty-pattern -- Vitest reads a fixture's dependencies from this pattern.
+  create: async ({}, use) => {
+    const made: LinearCiDrain[] = [];
+    await use(async (...args) => {
+      const ci = await createLinearCiDrain(...args);
       made.push(ci);
       return ci;
     });

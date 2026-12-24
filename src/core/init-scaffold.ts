@@ -427,7 +427,9 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
   const drainAfterMerge = options.drainAfterMerge === true;
   const deliveryWorkflow = WORKFLOW_FILE_PATTERN.exec(workflowPath)?.[1];
   if (drainAfterMerge) {
-    if (tracker !== "github-issues") errors.push(`Draining after a merge works only with the github-issues tracker, not "${tracker}".`);
+    if (tracker !== "github-issues" && tracker !== "linear") {
+      errors.push(`Draining after a merge works only with the github-issues or linear tracker, not "${tracker}".`);
+    }
     if (!includeWorkflow) errors.push("Draining after a merge needs the delivery workflow, so it cannot be combined with --no-workflow.");
     else if (deliveryWorkflow === undefined) {
       errors.push(`To drain after a merge, the delivery workflow must be a .yml or .yaml file directly in .github/workflows, not "${workflowPath}".`);

@@ -133,6 +133,8 @@ export interface FakeGitHub {
   readonly mutatePull: (number: number, patch: { baseSha?: string; headSha?: string; draft?: boolean; state?: "open" | "closed"; title?: string; body?: string }) => void;
   /** Submits a formal review on a pull's current head, as a person would. */
   readonly addReview: (number: number, review: Omit<FixtureReview, "commit"> & { readonly commit?: string }) => void;
+  /** Records a CI check run on a pull's current head commit (or an explicit headSha). */
+  readonly addCheckRun: (number: number, check: FixtureCheck) => void;
   /** Adds an ordinary (non-review) comment on the pull's conversation. */
   readonly addPullComment: (number: number, login: string, body: string) => void;
   /** Marks a pull as merged by a person. */
@@ -827,6 +829,13 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
     addReview: (number, review) => {
       const p = mustFindPull(number);
       p.reviews.push({ ...review, commit: review.commit ?? p.headSha });
+    },
+    addCheckRun: (number, check) => {
+      const p = mustFindPull(number);
+      const sha = check.headSha ?? p.headSha;
+      const list = extraChecksBySha.get(sha) ?? [];
+      list.push({ ...check, headSha: sha });
+      extraChecksBySha.set(sha, list);
     },
     addPullComment: (number, login, body) => {
       pullComments.push({ number, login, body });

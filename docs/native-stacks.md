@@ -55,7 +55,7 @@ Each ticket gets its own run of the delivery workflow, so it passes through the 
 
 Draining is off until you do all of this:
 
-1. Set `stack.mode` to `"github-native"` and `stack.autoDrain` to `true` in the runner config. The tracker must be `github-issues`.
+1. Set `stack.mode` to `"github-native"` and `stack.autoDrain` to `true` in the runner config. The tracker must be `github-issues` or `linear`.
 2. Give the delivery GitHub App (`SANDCASTLE_APP_CLIENT_ID`) the repository permission **Actions: Read and write**, then accept the change on the installation. You do this once per installation, not for every drain.
 3. Pass `stack-drain: true` and your `review-app` to the delivery workflow.
 4. Declare a `drain-count` input in your own workflow. New workflows from `sandcastle-runner init` already have it. You do not need to pass it on, because the delivery workflow reads it from the event.
