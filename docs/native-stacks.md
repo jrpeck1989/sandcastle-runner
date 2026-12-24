@@ -39,7 +39,7 @@ The pass repeats these steps until nothing can run or the limit is reached. It n
 
 1. **Restack.** Every open runner PR must sit on the current commit of its base branch. If the base advanced or merged, the PR's commits are replayed onto the new base, parents first. This includes PRs on the default branch, because the queue does not extend a stack whose bottom PR is behind it.
 2. **Register.** Two or more stacked PRs are registered with GitHub's [stacks API](https://docs.github.com/rest/pulls/stacks). GitHub does not accept a stack of one.
-3. **Run one ticket.** Formal change requests come first, then PRs that need another review, then the next unblocked ticket.
+3. **Run one ticket.** **Formal Change Request**s come first, then failing CI check repairs on open **Runner PR**s (using the ticket's ordinary fix budget) and open **Runner PR**s that need another review (after a **Restack** or **Hand Back**), then the next unblocked ticket (extending the oldest eligible **Stack** before starting a new one). Repairs run bottom-up so no pull request is worked on above an unsettled ancestor.
 
 The pass stops early if another run owns a ticket, or if the runner's host fails.
 
@@ -48,7 +48,7 @@ The pass stops early if another run owns a ticket, or if the runner's host fails
 Each ticket gets its own run of the delivery workflow, so it passes through the same separate jobs as any other ticket. Three more jobs run around it:
 
 1. **Save Fix Budget** stores how many fixes the ticket has used, before the ticket is released. If it fails, the ticket is blocked instead.
-2. **Drain Stack Queue** runs after the ticket is settled. It restacks, registers stacks, and checks whether another ticket can run. It has the same write access as Publish. It has no model credential and never runs code from your repository.
+2. **Drain Stack Queue** runs after the ticket is settled. It restacks, registers stacks, and checks whether another ticket can run. It has the same write access as Publish (plus `checks: read`, `statuses: read`, and — on live runs — `LINEAR_API_KEY` when `tracker.type` is `"linear"`). It has no model credential and never runs code from your repository. `Save Fix Budget`, `Continue Drain`, and **Drain After Merge** never receive `LINEAR_API_KEY` (see the full boundary in [Linear tracker](linear.md#strict-linear_api_key-security-boundary)).
 3. **Continue Drain** starts your workflow again. Its token can start workflows and nothing else.
 
 ### Setup
@@ -57,7 +57,7 @@ Draining is off until you do all of this:
 
 1. Set `stack.mode` to `"github-native"` and `stack.autoDrain` to `true` in the runner config. The tracker must be `github-issues` or `linear`.
 2. Give the delivery GitHub App (`SANDCASTLE_APP_CLIENT_ID`) the repository permission **Actions: Read and write**, then accept the change on the installation. You do this once per installation, not for every drain.
-3. Pass `stack-drain: true` and your `review-app` to the delivery workflow.
+3. Pass `stack-drain: true` and your `review-app` to the delivery workflow. If `tracker.type` is `"linear"`, also pass `LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}` under `secrets:`.
 4. Declare a `drain-count` input in your own workflow. New workflows from `sandcastle-runner init` already have it. You do not need to pass it on, because the delivery workflow reads it from the event.
 
 ```yaml
@@ -89,10 +89,14 @@ jobs:
       mode: ${{ inputs.mode || 'live' }}
       stack-drain: true
       review-app: my-review-app
-    secrets: # ...
+    secrets:
+      # GitHub App secrets, provider secrets, and (when tracker.type is "linear"):
+      # LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
 ```
 
-In a new project, `sandcastle-runner init --drain-after-merge --review-app <slug>` does steps 1, 3 and 4 for you and adds the workflow described next.
+In a new project, `sandcastle-runner init --drain-after-merge --review-app <slug>` (or `sandcastle-runner init --tracker linear --drain-after-merge --review-app <slug>` for Linear) does steps 1, 3 and 4 for you and adds the workflow described next.
+
+For Linear-specific **Drain** behaviour — including idempotent **Runner PR** URL attachments on settle, automatic post-merge reconciliation to `factory:done`, and the strict `LINEAR_API_KEY` job boundary — see [Linear tracker](linear.md).
 
 ### Start a drain when a pull request merges
 

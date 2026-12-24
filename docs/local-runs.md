@@ -54,11 +54,14 @@ Things to know:
 
 ### Linear tickets with code on GitHub
 
-Set both `LINEAR_API_KEY` and `GITHUB_TOKEN` (or `GH_TOKEN`). The runner then reads pull requests, checks, reviews, and stacks from GitHub, exactly as it does for GitHub Issues. Dependent tickets stack on approved pull requests in `branch` and `github-native` mode. You do not need `tracker.lightweightStack`.
+Set both `LINEAR_API_KEY` and `GITHUB_TOKEN` (or `GH_TOKEN`). The runner then reads pull requests, checks, reviews, and **GitHub Native Stack**s from GitHub, exactly as it does for GitHub Issues, and idempotently attaches published **Runner PR** URLs back to Linear. Dependent tickets stack on approved **Runner PR**s in `branch` and `github-native` mode; you do not need `tracker.lightweightStack`.
 
-- **`preview` with only `LINEAR_API_KEY`** still works. It lists the pull requests as an evidence gap, so no ticket is shown as ready to start.
+- **Team discovery and ticket IDs:** Omit `tracker.teamKey` in a single-team workspace to auto-discover it, or set `tracker.teamKey` / `LINEAR_TEAM_KEY` in a multi-team workspace. Pass the full prefixed ticket ID to `--ticket` (for example `--ticket ENG-250`).
+- **`preview` with only `LINEAR_API_KEY`** still works. It reports pull requests and stacks as an evidence gap, so no ticket is shown as ready to start.
 - **`preview` finds the repository** from `--repo`, then `GITHUB_REPOSITORY`, then the `origin` remote.
-- **GitHub Actions** refuses to claim a ticket without a GitHub token and repository.
+- **Without a GitHub token or repository:** a local run stops after review (unlike live GitHub Actions, which refuses to claim without both).
+
+For the full Linear reference — including branch naming, CI `LINEAR_API_KEY` job boundaries, PR attachments, and automatic post-merge `factory:done` reconciliation — see [Linear tracker](linear.md).
 
 ### Read-only mounts
 

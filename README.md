@@ -76,6 +76,9 @@ To enable this in a workflow that calls `.github/workflows/delivery.yml`, pass `
 
 ## Docs
 
+- [Issue trackers (overview, shared concepts, and `local-markdown`)](docs/issue-trackers.md)
+  - [GitHub Issues tracker](docs/github-issues.md)
+  - [Linear tracker](docs/linear.md)
 - [Install the CLI from GitHub, local runs, alerts, and the run ledger](docs/local-runs.md). The runner is not on npm, and the `sandcastle-runner` name there is an unrelated package.
 - [Container images](docs/container-images.md)
 - [Live model preflight (manual and weekly)](docs/live-preflight.md)
