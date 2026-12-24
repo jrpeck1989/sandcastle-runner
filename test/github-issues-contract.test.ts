@@ -7,6 +7,7 @@ runIssueTrackerContractTests("github-issues", {
   supportsDirectionMismatch: true,
   supportsPullStacks: true,
   supportsPullRequestLinks: false,
+  supportsMarkDone: false,
   setup: (seed) => {
     const policy = {
       ...DEFAULT_QUEUE_POLICY,

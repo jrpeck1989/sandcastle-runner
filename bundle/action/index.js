@@ -83789,6 +83789,207 @@ var evaluateCheckpointResume = (checkpoint, expected) => {
   };
 };
 
+// src/core/linear-tracker.ts
+var MAX_PARENT_DESCRIPTION_CHARS = 2e4;
+var MAX_LINEAR_ATTACHMENT_TITLE_CHARS = 2048;
+var DEFAULT_LINEAR_LABEL_COLOR = "#5e6ad2";
+var TEAM_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,15}$/;
+var PREFIXED_IDENTIFIER_PATTERN = /^([A-Za-z][A-Za-z0-9_-]{0,15})-[0-9]+$/;
+var normalizeLinearTeamKey = (raw) => {
+  const trimmed2 = raw.trim();
+  if (!TEAM_KEY_PATTERN.test(trimmed2)) {
+    throw new Error(`Invalid Linear team key "${raw}". Expected an alphanumeric key such as "ENG".`);
+  }
+  return trimmed2;
+};
+var inferTeamKeyFromTicketId = (ticketId) => {
+  const match6 = PREFIXED_IDENTIFIER_PATTERN.exec(ticketId.trim());
+  return match6?.[1] ?? null;
+};
+var resolveSingleLinearTeam = (teams) => {
+  const unique5 = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  for (const team of teams) {
+    const id3 = team.id.trim();
+    const key = team.key.trim();
+    if (id3 !== "" && seenIds.has(id3)) continue;
+    if (id3 !== "") seenIds.add(id3);
+    unique5.push({ id: id3, key });
+  }
+  if (unique5.length === 0) {
+    throw new Error(
+      "No Linear teams were found in this workspace. Verify LINEAR_API_KEY permissions or set tracker.teamKey."
+    );
+  }
+  if (unique5.length > 1) {
+    const availableKeys = [...new Set(unique5.map((team) => team.key).filter((key) => key !== ""))].sort();
+    const keyList = availableKeys.length > 0 ? ` (${availableKeys.join(", ")})` : "";
+    throw new Error(
+      `Multiple Linear teams found in this workspace${keyList}. Set tracker.teamKey to choose which team to discover.`
+    );
+  }
+  const [only] = unique5;
+  if (only === void 0 || only.id === "") {
+    throw new Error(`Linear team "${only?.key ?? ""}" returned an empty team ID.`);
+  }
+  return { id: only.id, key: normalizeLinearTeamKey(only.key) };
+};
+var truncateParentDescription = (description, maxChars = MAX_PARENT_DESCRIPTION_CHARS) => {
+  if (description.length <= maxChars) return description;
+  return `${description.slice(0, maxChars)}
+
+[Parent description truncated at ${maxChars} characters.]`;
+};
+var formatLinearAttachmentTitle = (pull) => {
+  const explicit = pull.title?.trim() ?? "";
+  if (explicit !== "") {
+    return explicit.length <= MAX_LINEAR_ATTACHMENT_TITLE_CHARS ? explicit : explicit.slice(0, MAX_LINEAR_ATTACHMENT_TITLE_CHARS);
+  }
+  const prNumber = /\/pull\/(\d+)(?:[/?#]|$)/.exec(pull.url.trim())?.[1];
+  return prNumber !== void 0 ? `Pull Request #${prNumber}` : "Pull Request";
+};
+var resolveLinearTicketState = (nativeStateType, labels, doneLabel) => {
+  if (labels.includes(doneLabel)) return "closed";
+  const normalized = nativeStateType?.trim().toLowerCase() ?? "";
+  if (normalized === "completed" || normalized === "canceled" || normalized === "cancelled") {
+    return "closed";
+  }
+  return "open";
+};
+var planLinearStageLabelTransition = (currentLabels, targetStage, vocabulary, options) => {
+  if (currentLabels.includes(options.doneLabel) && options.allowMutateDone !== true) {
+    throw new Error(
+      `Refusing to change stage on ticket marked "${options.doneLabel}". Pass allowMutateDone: true to override.`
+    );
+  }
+  return planStageLabelTransition(currentLabels, targetStage, vocabulary);
+};
+var inferLinearDoneLabel = (explicitDoneLabel, policy) => {
+  if (explicitDoneLabel !== void 0 && explicitDoneLabel.trim() !== "") return explicitDoneLabel.trim();
+  const runLabel = policy.labels.run;
+  const colonIdx = runLabel.indexOf(":");
+  if (colonIdx > 0) {
+    return resolveDoneLabel({ labelPrefix: runLabel.slice(0, colonIdx) });
+  }
+  return resolveDoneLabel();
+};
+var planLinearMarkDoneTransition = (currentLabels, vocabulary, doneLabel) => {
+  const stages = stagesOfLabels(currentLabels, vocabulary);
+  if (currentLabels.includes(doneLabel) || stages.length !== 1 || stages[0] !== "awaiting-human") {
+    return {
+      changed: false,
+      addedLabels: [],
+      removedLabels: [],
+      nextLabels: [...currentLabels]
+    };
+  }
+  const removable = /* @__PURE__ */ new Set([vocabulary.run, vocabulary.awaitingHuman]);
+  const removedLabels = [];
+  const nextLabels = [];
+  for (const label of currentLabels) {
+    if (removable.has(label)) {
+      if (!removedLabels.includes(label)) removedLabels.push(label);
+    } else {
+      nextLabels.push(label);
+    }
+  }
+  nextLabels.push(doneLabel);
+  return {
+    changed: true,
+    addedLabels: [doneLabel],
+    removedLabels,
+    nextLabels
+  };
+};
+var REPO_SLUG_PATTERN = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
+var findReconcilableLinearTickets = (snapshot, options = {}) => {
+  if (snapshot.trackerType !== "linear") return [];
+  if (snapshot.defaultBranch.status !== "loaded" || snapshot.pulls.status !== "loaded") return [];
+  const mainBranch = snapshot.defaultBranch.value.name;
+  const repository2 = pullRepositoryOf(snapshot);
+  const isRepoSlug = REPO_SLUG_PATTERN.test(repository2);
+  const { branchPrefix, labels: vocabulary } = snapshot.policy;
+  const doneLabel = inferLinearDoneLabel(options.doneLabel, snapshot.policy);
+  const allPulls = /* @__PURE__ */ new Map();
+  const conflictingPulls = /* @__PURE__ */ new Set();
+  for (const pr of snapshot.pulls.value) {
+    const seen = allPulls.get(pr.number);
+    if (seen !== void 0 && JSON.stringify(seen) !== JSON.stringify(pr)) {
+      conflictingPulls.add(pr.number);
+    } else if (seen === void 0) {
+      allPulls.set(pr.number, pr);
+    }
+  }
+  const openByTicket = /* @__PURE__ */ new Map();
+  const mergedToMainByTicket = /* @__PURE__ */ new Map();
+  const conflictingTickets = /* @__PURE__ */ new Set();
+  for (const pr of [...allPulls.values()].sort((a2, b) => a2.number - b.number)) {
+    const ticketId = ticketIdOfBranch(pr.headRef, branchPrefix);
+    if (ticketId === null) continue;
+    if (pr.headRepo !== null && pr.headRepo.toLowerCase() !== repository2) continue;
+    if (pr.headRepo === null && isRepoSlug) continue;
+    if (conflictingPulls.has(pr.number)) {
+      conflictingTickets.add(ticketId);
+      continue;
+    }
+    if (pr.state === "open") {
+      openByTicket.set(ticketId, [...openByTicket.get(ticketId) ?? [], pr.number]);
+    } else if (pr.merged && pr.baseRef === mainBranch) {
+      mergedToMainByTicket.set(ticketId, [...mergedToMainByTicket.get(ticketId) ?? [], pr.number]);
+    }
+  }
+  const ticketCopies = /* @__PURE__ */ new Map();
+  for (const ticket of snapshot.tickets) {
+    const list = ticketCopies.get(ticket.id) ?? [];
+    list.push(ticket);
+    ticketCopies.set(ticket.id, list);
+  }
+  const candidates = [];
+  for (const [ticketId, copies] of [...ticketCopies].sort((a2, b) => compareTicketIds(a2[0], b[0]))) {
+    const first = copies[0];
+    if (first === void 0) continue;
+    if (copies.length > 1) {
+      const shapes = new Set(copies.map((copy4) => JSON.stringify({ ...copy4, labels: [...copy4.labels].sort() })));
+      if (shapes.size > 1) continue;
+    }
+    if (first.state !== "open") continue;
+    if (first.labels.includes(doneLabel)) continue;
+    if (conflictingTickets.has(ticketId)) continue;
+    const stages = stagesOfLabels(first.labels, vocabulary);
+    if (stages.length !== 1 || stages[0] !== "awaiting-human") continue;
+    if ((openByTicket.get(ticketId)?.length ?? 0) > 0) continue;
+    const mergedPullNumbers = mergedToMainByTicket.get(ticketId) ?? [];
+    if (mergedPullNumbers.length === 0) continue;
+    candidates.push({
+      ticketId,
+      displayId: first.displayId,
+      mergedPullNumbers
+    });
+  }
+  return candidates;
+};
+var reconcileMergedLinearTickets = async (options) => {
+  const candidates = findReconcilableLinearTickets(
+    options.snapshot,
+    options.doneLabel === void 0 ? {} : { doneLabel: options.doneLabel }
+  );
+  const reconciled = [];
+  for (const candidate of candidates) {
+    const result2 = await options.target.markDone(candidate.ticketId);
+    reconciled.push({ ...candidate, result: result2 });
+  }
+  return reconciled;
+};
+var reconcileLinearSnapshot = async (options) => {
+  const reconciled = await reconcileMergedLinearTickets({
+    snapshot: options.snapshot,
+    target: options.target,
+    ...options.doneLabel === void 0 ? {} : { doneLabel: options.doneLabel }
+  });
+  const snapshot = reconciled.length > 0 ? await options.tracker.readQueueSnapshot(options.readOptions) : options.snapshot;
+  return { snapshot, reconciled };
+};
+
 // src/core/native-stacks.ts
 var openRunnerPulls = (snapshot) => {
   if (snapshot.pulls.status === "missing") return [];
@@ -84212,6 +84413,13 @@ var createStackQueue = (deps) => {
       let snapshot = await tracker.readQueueSnapshot({ policy });
       const stopped = queueStop(snapshot);
       if (stopped !== null) return { kind: "stop", ...stopped };
+      ({ snapshot } = await reconcileLinearSnapshot({
+        snapshot,
+        tracker,
+        target: deps.target,
+        readOptions: { policy },
+        doneLabel: resolveDoneLabel(deps.config.tracker)
+      }));
       const steps = await restackOpenPulls(snapshot);
       if (steps.some((step4) => step4.status !== "up-to-date" && step4.status !== "skipped")) {
         snapshot = await tracker.readQueueSnapshot({ policy });
@@ -89316,7 +89524,11 @@ var createSimulatedTracker = (options) => {
     writeLog.push(`link ${current.displayId} ${url3}`);
     return Promise.resolve({ ticketId, linked: true, attachmentId, url: url3 });
   };
-  const rawWriter = { setStage, postHandover, linkPullRequest };
+  const markDone = (ticketId) => {
+    mustFind(ticketId);
+    return Promise.resolve({ ticketId, changed: false, addedLabels: [], removedLabels: [] });
+  };
+  const rawWriter = { setStage, postHandover, linkPullRequest, markDone };
   const writer = brandSimulatedWriter(rawWriter);
   const readQueueSnapshot = async (readOptions = {}) => {
     const effectivePolicy = readOptions.policy ?? policy;
@@ -89357,6 +89569,7 @@ var createSimulatedTracker = (options) => {
     setStage,
     postHandover,
     linkPullRequest,
+    markDone,
     ticket: (id3) => tickets.get(id3),
     labels: (id3) => tickets.get(id3)?.labels ?? [],
     posted: (id3) => (comments.get(id3) ?? []).filter((c2) => c2.author === SIMULATED_BOT_AUTHOR).map((c2) => c2.body),
@@ -90129,6 +90342,14 @@ var createGitHubIssueTracker = (options) => {
     },
     linkPullRequest(ticketId) {
       return Promise.resolve({ ticketId: String(parseGitHubIssueNumber(ticketId)), linked: false });
+    },
+    markDone(ticketId) {
+      return Promise.resolve({
+        ticketId: String(parseGitHubIssueNumber(ticketId)),
+        changed: false,
+        addedLabels: [],
+        removedLabels: []
+      });
     }
   };
 };
@@ -90545,82 +90766,6 @@ var createLinearAttachment = async (request2, ref, input) => {
   };
 };
 
-// src/core/linear-tracker.ts
-var MAX_PARENT_DESCRIPTION_CHARS = 2e4;
-var MAX_LINEAR_ATTACHMENT_TITLE_CHARS = 2048;
-var DEFAULT_LINEAR_LABEL_COLOR = "#5e6ad2";
-var TEAM_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,15}$/;
-var PREFIXED_IDENTIFIER_PATTERN = /^([A-Za-z][A-Za-z0-9_-]{0,15})-[0-9]+$/;
-var normalizeLinearTeamKey = (raw) => {
-  const trimmed2 = raw.trim();
-  if (!TEAM_KEY_PATTERN.test(trimmed2)) {
-    throw new Error(`Invalid Linear team key "${raw}". Expected an alphanumeric key such as "ENG".`);
-  }
-  return trimmed2;
-};
-var inferTeamKeyFromTicketId = (ticketId) => {
-  const match6 = PREFIXED_IDENTIFIER_PATTERN.exec(ticketId.trim());
-  return match6?.[1] ?? null;
-};
-var resolveSingleLinearTeam = (teams) => {
-  const unique5 = [];
-  const seenIds = /* @__PURE__ */ new Set();
-  for (const team of teams) {
-    const id3 = team.id.trim();
-    const key = team.key.trim();
-    if (id3 !== "" && seenIds.has(id3)) continue;
-    if (id3 !== "") seenIds.add(id3);
-    unique5.push({ id: id3, key });
-  }
-  if (unique5.length === 0) {
-    throw new Error(
-      "No Linear teams were found in this workspace. Verify LINEAR_API_KEY permissions or set tracker.teamKey."
-    );
-  }
-  if (unique5.length > 1) {
-    const availableKeys = [...new Set(unique5.map((team) => team.key).filter((key) => key !== ""))].sort();
-    const keyList = availableKeys.length > 0 ? ` (${availableKeys.join(", ")})` : "";
-    throw new Error(
-      `Multiple Linear teams found in this workspace${keyList}. Set tracker.teamKey to choose which team to discover.`
-    );
-  }
-  const [only] = unique5;
-  if (only === void 0 || only.id === "") {
-    throw new Error(`Linear team "${only?.key ?? ""}" returned an empty team ID.`);
-  }
-  return { id: only.id, key: normalizeLinearTeamKey(only.key) };
-};
-var truncateParentDescription = (description, maxChars = MAX_PARENT_DESCRIPTION_CHARS) => {
-  if (description.length <= maxChars) return description;
-  return `${description.slice(0, maxChars)}
-
-[Parent description truncated at ${maxChars} characters.]`;
-};
-var formatLinearAttachmentTitle = (pull) => {
-  const explicit = pull.title?.trim() ?? "";
-  if (explicit !== "") {
-    return explicit.length <= MAX_LINEAR_ATTACHMENT_TITLE_CHARS ? explicit : explicit.slice(0, MAX_LINEAR_ATTACHMENT_TITLE_CHARS);
-  }
-  const prNumber = /\/pull\/(\d+)(?:[/?#]|$)/.exec(pull.url.trim())?.[1];
-  return prNumber !== void 0 ? `Pull Request #${prNumber}` : "Pull Request";
-};
-var resolveLinearTicketState = (nativeStateType, labels, doneLabel) => {
-  if (labels.includes(doneLabel)) return "closed";
-  const normalized = nativeStateType?.trim().toLowerCase() ?? "";
-  if (normalized === "completed" || normalized === "canceled" || normalized === "cancelled") {
-    return "closed";
-  }
-  return "open";
-};
-var planLinearStageLabelTransition = (currentLabels, targetStage, vocabulary, options) => {
-  if (currentLabels.includes(options.doneLabel) && options.allowMutateDone !== true) {
-    throw new Error(
-      `Refusing to change stage on ticket marked "${options.doneLabel}". Pass allowMutateDone: true to override.`
-    );
-  }
-  return planStageLabelTransition(currentLabels, targetStage, vocabulary);
-};
-
 // src/adapters/linear-tracker.ts
 var DEFAULT_FALLBACK_BRANCH = { name: "main", sha: "0".repeat(40) };
 var resolveDefaultBranch = async (source) => {
@@ -90637,15 +90782,6 @@ var toTicketDependencyRef = (target, resolvedStates) => {
     externalScope: null,
     state
   };
-};
-var inferDoneLabel = (explicitDoneLabel, policy) => {
-  if (explicitDoneLabel !== void 0 && explicitDoneLabel.trim() !== "") return explicitDoneLabel.trim();
-  const runLabel = policy.labels.run;
-  const colonIdx = runLabel.indexOf(":");
-  if (colonIdx > 0) {
-    return resolveDoneLabel({ labelPrefix: runLabel.slice(0, colonIdx) });
-  }
-  return resolveDoneLabel();
 };
 var buildReadOnlyLinearIssueTracker = (options, cache) => {
   const configuredTeamKey = options.teamKey !== void 0 ? normalizeLinearTeamKey(options.teamKey) : void 0;
@@ -90668,7 +90804,7 @@ var buildReadOnlyLinearIssueTracker = (options, cache) => {
     trackerType: "linear",
     async readQueueSnapshot(readOptions = {}) {
       const policy = readOptions.policy ?? defaultPolicy;
-      const doneLabel = inferDoneLabel(options.doneLabel, policy);
+      const doneLabel = inferLinearDoneLabel(options.doneLabel, policy);
       const trimmedExplicit = readOptions.explicitTicketId?.trim() ?? "";
       const explicitId = trimmedExplicit === "" ? null : trimmedExplicit;
       const targets = (readOptions.targetTicketIds ?? []).map((id3) => id3.trim()).filter((id3) => id3 !== "");
@@ -90855,7 +90991,7 @@ var buildReadOnlyLinearIssueTracker = (options, cache) => {
 var createLinearIssueTracker = (options) => {
   const configuredTeamKey = options.teamKey !== void 0 ? normalizeLinearTeamKey(options.teamKey) : void 0;
   const policy = options.policy ?? DEFAULT_QUEUE_POLICY;
-  const doneLabel = inferDoneLabel(options.doneLabel, policy);
+  const doneLabel = inferLinearDoneLabel(options.doneLabel, policy);
   const labelColor = options.labelColor ?? DEFAULT_LINEAR_LABEL_COLOR;
   const { request: request2 } = options;
   const cache = { teamIdByKey: /* @__PURE__ */ new Map() };
@@ -90879,6 +91015,31 @@ var createLinearIssueTracker = (options) => {
     },
     cache
   );
+  const applyLabelPlan = async (issue, plan) => {
+    if (!plan.changed) {
+      return {
+        changed: false,
+        addedLabels: [],
+        removedLabels: []
+      };
+    }
+    const removedSet = new Set(plan.removedLabels);
+    const keptLabelIds = issue.labels.filter((label) => !removedSet.has(label.name)).map((label) => label.id);
+    const addedLabelIds = [];
+    if (plan.addedLabels.length > 0) {
+      const teamId = await resolveTeamId(issue.teamKey, issue.id);
+      for (const labelName of plan.addedLabels) {
+        const labelId = await ensureLinearLabel(request2, teamId, labelName, labelColor);
+        addedLabelIds.push(labelId);
+      }
+    }
+    await setLinearIssueLabelIds(request2, { id: issue.id, uuid: issue.uuid }, [...keptLabelIds, ...addedLabelIds]);
+    return {
+      changed: true,
+      addedLabels: plan.addedLabels,
+      removedLabels: plan.removedLabels
+    };
+  };
   return {
     ...reader,
     async setStage(ticketId, stage) {
@@ -90891,32 +91052,11 @@ var createLinearIssueTracker = (options) => {
         doneLabel,
         ...options.allowMutateDone !== void 0 ? { allowMutateDone: options.allowMutateDone } : {}
       });
-      if (!plan.changed) {
-        return {
-          ticketId: issue.id,
-          stage,
-          changed: false,
-          addedLabels: [],
-          removedLabels: []
-        };
-      }
-      const removedSet = new Set(plan.removedLabels);
-      const keptLabelIds = issue.labels.filter((label) => !removedSet.has(label.name)).map((label) => label.id);
-      const addedLabelIds = [];
-      if (plan.addedLabels.length > 0) {
-        const teamId = await resolveTeamId(issue.teamKey, issue.id);
-        for (const labelName of plan.addedLabels) {
-          const labelId = await ensureLinearLabel(request2, teamId, labelName, labelColor);
-          addedLabelIds.push(labelId);
-        }
-      }
-      await setLinearIssueLabelIds(request2, { id: issue.id, uuid: issue.uuid }, [...keptLabelIds, ...addedLabelIds]);
+      const applied = await applyLabelPlan(issue, plan);
       return {
         ticketId: issue.id,
         stage,
-        changed: true,
-        addedLabels: plan.addedLabels,
-        removedLabels: plan.removedLabels
+        ...applied
       };
     },
     async postHandover(ticketId, body) {
@@ -90946,6 +91086,27 @@ var createLinearIssueTracker = (options) => {
         linked: true,
         ...result2.attachmentId !== void 0 ? { attachmentId: result2.attachmentId } : {},
         ...result2.url !== void 0 ? { url: result2.url } : { url: trimmedUrl }
+      };
+    },
+    async markDone(ticketId) {
+      const issue = await fetchLinearIssue(request2, ticketId.trim());
+      if (issue === null) {
+        throw new Error(`Linear issue not found: ${ticketId}`);
+      }
+      const currentNames = issue.labels.map((label) => label.name);
+      if (resolveLinearTicketState(issue.stateType, currentNames, doneLabel) !== "open") {
+        return {
+          ticketId: issue.id,
+          changed: false,
+          addedLabels: [],
+          removedLabels: []
+        };
+      }
+      const plan = planLinearMarkDoneTransition(currentNames, policy.labels, doneLabel);
+      const applied = await applyLabelPlan(issue, plan);
+      return {
+        ticketId: issue.id,
+        ...applied
       };
     }
   };
@@ -91489,6 +91650,14 @@ var createLocalMarkdownTracker = (options) => {
     },
     linkPullRequest(ticketId) {
       return Promise.resolve({ ticketId: normalizeLookupId(ticketId), linked: false });
+    },
+    markDone(ticketId) {
+      return Promise.resolve({
+        ticketId: normalizeLookupId(ticketId),
+        changed: false,
+        addedLabels: [],
+        removedLabels: []
+      });
     }
   };
 };
@@ -94489,7 +94658,8 @@ var runLiveEngineer = async (options) => {
     const noopWriter = {
       setStage: (ticketId, stage) => Promise.resolve({ ticketId, stage, changed: false, addedLabels: [], removedLabels: [] }),
       postHandover: (ticketId) => Promise.resolve({ ticketId }),
-      linkPullRequest: (ticketId) => Promise.resolve({ ticketId, linked: false })
+      linkPullRequest: (ticketId) => Promise.resolve({ ticketId, linked: false }),
+      markDone: (ticketId) => Promise.resolve({ ticketId, changed: false, addedLabels: [], removedLabels: [] })
     };
     const checkpoints = createArtifactCheckpointStore(checkpointPath);
     const planBase = { branch: plan.baseBranch, sha: plan.baseSha };
@@ -94882,9 +95052,16 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     },
     ...fetchFn !== void 0 ? { fetchFn } : {}
   });
-  const snapshot = await tracker.readQueueSnapshot({
+  const readOptions = {
     explicitTicketId: ticketInput ?? null,
     policy
+  };
+  const { snapshot } = await reconcileLinearSnapshot({
+    snapshot: await tracker.readQueueSnapshot(readOptions),
+    tracker,
+    target: tracker,
+    readOptions,
+    doneLabel: resolveDoneLabel(config2.tracker)
   });
   const stackPlan = drains ? await planStackWork({
     cwd,

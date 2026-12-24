@@ -16,6 +16,7 @@ import {
   type ExplicitTicketLookup,
   type HandoverPostResult,
   type IssueTracker,
+  type MarkDoneResult,
   type ParentSpec,
   type PullRequestLinkResult,
   type QueuePolicy,
@@ -421,6 +422,15 @@ export const createGitHubIssueTracker = (options: GitHubTrackerOptions): IssueTr
 
     linkPullRequest(ticketId: TicketId): Promise<PullRequestLinkResult> {
       return Promise.resolve({ ticketId: String(parseGitHubIssueNumber(ticketId)), linked: false });
+    },
+
+    markDone(ticketId: TicketId): Promise<MarkDoneResult> {
+      return Promise.resolve({
+        ticketId: String(parseGitHubIssueNumber(ticketId)),
+        changed: false,
+        addedLabels: [],
+        removedLabels: [],
+      });
     },
   };
 };

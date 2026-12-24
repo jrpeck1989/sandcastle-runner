@@ -391,6 +391,7 @@ describe("delivery-engine runTicket", () => {
         setStage: (id, stage) => tracker.setStage(id, stage),
         postHandover: (id, body) => tracker.postHandover(id, body),
         linkPullRequest: (id, pull) => tracker.linkPullRequest(id, pull),
+        markDone: (id) => tracker.markDone(id),
       });
       const stub = makeStubWorkspace();
 
@@ -460,6 +461,7 @@ describe("delivery-engine runTicket", () => {
         setStage: (id, stage) => tracker.setStage(id, stage),
         postHandover: (id, body) => tracker.postHandover(id, body),
         linkPullRequest: (id, pull) => tracker.linkPullRequest(id, pull),
+        markDone: (id) => tracker.markDone(id),
       });
       const stub = makeStubWorkspace();
 

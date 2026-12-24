@@ -8,12 +8,15 @@ import {
   type TrackedTicket,
 } from "../src/core/issue-tracker.ts";
 import {
+  findReconcilableLinearTickets,
   formatLinearAttachmentTitle,
   inferTeamKeyFromTicketId,
   MAX_LINEAR_ATTACHMENT_TITLE_CHARS,
   MAX_PARENT_DESCRIPTION_CHARS,
   normalizeLinearTeamKey,
+  planLinearMarkDoneTransition,
   planLinearStageLabelTransition,
+  reconcileMergedLinearTickets,
   resolveLinearTicketState,
   resolveSingleLinearTeam,
   truncateParentDescription,
@@ -23,7 +26,7 @@ import {
   parseMarkdownTicket,
   updateMarkdownTicketLabels,
 } from "../src/core/local-markdown.ts";
-import { loaded } from "../src/core/pull-evidence.ts";
+import { loaded, missing, type PullRequestRecord } from "../src/core/pull-evidence.ts";
 import { previewQueue } from "../src/core/queue-preview.ts";
 
 const MAIN_SHA = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0";
@@ -149,6 +152,179 @@ describe("pure Linear tracker domain helpers", () => {
       ]),
     ).toThrow(/ENG, OPS[\s\S]*tracker\.teamKey/);
     expect(() => resolveSingleLinearTeam([{ id: "   ", key: "OPS" }])).toThrow(/empty/i);
+  });
+
+  it("plans atomic markDone transitions removing awaiting-human and run while preserving unrelated labels and staying idempotent", () => {
+    const vocab = resolveLabelVocabulary({
+      labelPrefix: "sandcastle",
+      labels: { awaitingHuman: "sandcastle:awaiting-human-test" },
+    });
+
+    const plan = planLinearMarkDoneTransition(
+      ["ready-for-agent", "sandcastle:run", "sandcastle:awaiting-human-test", "backend", "priority:high"],
+      vocab,
+      "sandcastle:done",
+    );
+    expect(plan).toEqual({
+      changed: true,
+      addedLabels: ["sandcastle:done"],
+      removedLabels: ["sandcastle:run", "sandcastle:awaiting-human-test"],
+      nextLabels: ["ready-for-agent", "backend", "priority:high", "sandcastle:done"],
+    });
+
+    // Already-done ticket is an idempotent no-op (never mutated).
+    const repeat = planLinearMarkDoneTransition(plan.nextLabels, vocab, "sandcastle:done");
+    expect(repeat).toEqual({
+      changed: false,
+      addedLabels: [],
+      removedLabels: [],
+      nextLabels: ["ready-for-agent", "backend", "priority:high", "sandcastle:done"],
+    });
+
+    // Ticket manually carrying done alongside leftover labels is also untouched (fail-closed done protection).
+    const manualDone = planLinearMarkDoneTransition(
+      ["ready-for-agent", "sandcastle:run", "sandcastle:awaiting-human-test", "sandcastle:done"],
+      vocab,
+      "sandcastle:done",
+    );
+    expect(manualDone.changed).toBe(false);
+    expect(manualDone.addedLabels).toEqual([]);
+    expect(manualDone.removedLabels).toEqual([]);
+
+    // Works when awaiting-human is present without run label.
+    const withoutRun = planLinearMarkDoneTransition(
+      ["ready-for-agent", "sandcastle:awaiting-human-test", "frontend"],
+      vocab,
+      "sandcastle:done",
+    );
+    expect(withoutRun).toEqual({
+      changed: true,
+      addedLabels: ["sandcastle:done"],
+      removedLabels: ["sandcastle:awaiting-human-test"],
+      nextLabels: ["ready-for-agent", "frontend", "sandcastle:done"],
+    });
+
+    // Refuses (no-op) tickets that are blocked, active, conflicting, or lack awaiting-human.
+    for (const ineligible of [
+      ["ready-for-agent", "sandcastle:run", "sandcastle:blocked"],
+      ["ready-for-agent", "sandcastle:run", "sandcastle:implementing"],
+      ["ready-for-agent", "sandcastle:run", "sandcastle:awaiting-human-test", "sandcastle:blocked"],
+      ["ready-for-agent", "sandcastle:run"],
+    ]) {
+      const skipped = planLinearMarkDoneTransition(ineligible, vocab, "sandcastle:done");
+      expect(skipped).toEqual({ changed: false, addedLabels: [], removedLabels: [], nextLabels: ineligible });
+    }
+  });
+
+  it("selects only eligible awaiting-human Linear tickets with a merged main-branch Runner PR and zero open Runner PRs", async () => {
+    const repo = "example-org/example-repo";
+    const makeTicket = (id: string, overrides: Partial<TrackedTicket> = {}): TrackedTicket => ({
+      id,
+      displayId: id,
+      title: `Ticket ${id}`,
+      state: "open",
+      labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "backend"],
+      parentId: null,
+      subIssueCount: 0,
+      body: "",
+      blockedBy: { status: "loaded", items: [] },
+      blocking: { status: "loaded", items: [] },
+      ...overrides,
+    });
+    const makePull = (
+      number: number,
+      headRef: string,
+      overrides: Partial<PullRequestRecord> = {},
+    ): PullRequestRecord => ({
+      number,
+      state: "closed",
+      merged: true,
+      draft: false,
+      headRef,
+      headSha: String(number % 10).repeat(40),
+      headRepo: repo,
+      baseRef: "main",
+      baseSha: MAIN_SHA,
+      createdAt: "2026-12-01T00:00:00Z",
+      author: "sandcastle[bot]",
+      stack: null,
+      checkRuns: null,
+      statuses: null,
+      reviews: null,
+      ...overrides,
+    });
+
+    const snapshot: QueueSnapshot = {
+      trackerType: "linear",
+      scope: "ENG",
+      repository: repo,
+      defaultBranch: loaded({ name: "main", sha: MAIN_SHA }),
+      stacks: loaded([]),
+      explicit: null,
+      policy: DEFAULT_QUEUE_POLICY,
+      tickets: [
+        makeTicket("ENG-1"), // Eligible: open, awaiting-human, 0 open PRs, merged PR into main
+        makeTicket("ENG-2"), // Excluded: merged only into non-main stacked branch
+        makeTicket("ENG-3"), // Excluded: closed unmerged PR
+        makeTicket("ENG-4", { labels: ["ready-for-agent", "factory:run", "factory:blocked"] }), // Excluded: Blocked
+        makeTicket("ENG-5", { labels: ["ready-for-agent", "factory:run", "factory:implementing"] }), // Excluded: active
+        makeTicket("ENG-6", { labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "factory:blocked"] }), // Excluded: conflicting stage labels
+        makeTicket("ENG-7", { labels: ["ready-for-agent", "factory:run"] }), // Excluded: unlabelled (no stage label)
+        makeTicket("ENG-8", { state: "closed", labels: ["ready-for-agent", "factory:done"] }), // Excluded: already done/closed
+        makeTicket("ENG-9"), // Excluded: has an open Runner PR alongside a merged PR
+        makeTicket("ENG-10"), // Excluded: merged PR came from a fork
+        makeTicket("ENG-11"), // Excluded: merged PR is a Human PR (non-runner branch)
+        makeTicket("ENG-12", { labels: ["ready-for-agent", "factory:awaiting-human"] }), // Eligible: awaiting-human without run label
+        makeTicket("ENG-13"), // Excluded: conflicting duplicate ticket entries in snapshot
+        makeTicket("ENG-13", { title: "Different title" }),
+      ],
+      pulls: loaded([
+        makePull(41, "factory/issue-ENG-1"),
+        makePull(42, "factory/issue-ENG-2", { baseRef: "factory/issue-ENG-1" }),
+        makePull(43, "factory/issue-ENG-3", { state: "closed", merged: false }),
+        makePull(44, "factory/issue-ENG-4"),
+        makePull(45, "factory/issue-ENG-5"),
+        makePull(46, "factory/issue-ENG-6"),
+        makePull(47, "factory/issue-ENG-7"),
+        makePull(48, "factory/issue-ENG-8"),
+        makePull(49, "factory/issue-ENG-9"),
+        makePull(50, "factory/issue-ENG-9", { state: "open", merged: false }),
+        makePull(51, "factory/issue-ENG-10", { headRepo: "fork-owner/example-repo" }),
+        makePull(52, "feat/manual-eng-11"),
+        makePull(53, "factory/issue-ENG-12"),
+        makePull(54, "factory/issue-ENG-13"),
+      ]),
+    };
+
+    expect(findReconcilableLinearTickets(snapshot)).toEqual([
+      { ticketId: "ENG-1", displayId: "ENG-1", mergedPullNumbers: [41] },
+      { ticketId: "ENG-12", displayId: "ENG-12", mergedPullNumbers: [53] },
+    ]);
+
+    // Never reconciles non-Linear snapshots or snapshots with missing Main Branch / pulls evidence.
+    expect(findReconcilableLinearTickets({ ...snapshot, trackerType: "github-issues" })).toEqual([]);
+    expect(findReconcilableLinearTickets({ ...snapshot, defaultBranch: missing("no Main Branch") })).toEqual([]);
+    expect(findReconcilableLinearTickets({ ...snapshot, pulls: missing("no pulls") })).toEqual([]);
+
+    // Reconcile helper calls markDone for each eligible ticket in deterministic order.
+    const marked: string[] = [];
+    const reconciled = await reconcileMergedLinearTickets({
+      snapshot,
+      doneLabel: "factory:done",
+      target: {
+        markDone: (ticketId) => {
+          marked.push(ticketId);
+          return Promise.resolve({
+            ticketId,
+            changed: true,
+            addedLabels: ["factory:done"],
+            removedLabels: ["factory:awaiting-human", "factory:run"],
+          });
+        },
+      },
+    });
+    expect(marked).toEqual(["ENG-1", "ENG-12"]);
+    expect(reconciled.map((entry) => entry.ticketId)).toEqual(["ENG-1", "ENG-12"]);
   });
 });
 

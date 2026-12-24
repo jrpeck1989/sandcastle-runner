@@ -368,6 +368,124 @@ describe("Linear IssueTracker adapter", () => {
     ).rejects.toThrow(/not found/i);
   });
 
+  it("marks a ticket done atomically via UUID, creates missing done label race-safely, removes awaiting-human and run, preserves unrelated labels, leaves native state untouched, and keeps done-label protection", async () => {
+    const server = createFakeLinearServer(
+      [
+        {
+          id: "ENG-14",
+          uuid: "uuid-eng-14-real",
+          title: "Merged task",
+          stateType: "started",
+          labels: ["ready-for-agent", "sandcastle:run", "sandcastle:awaiting-human-test", "backend", "priority:high"],
+        },
+      ],
+      { apiKey: API_KEY, teamKey: "ENG", labelCreateRaceMode: "throw-then-exists" },
+    );
+
+    const vocab = resolveLabelVocabulary({
+      labelPrefix: "sandcastle",
+      labels: { awaitingHuman: "sandcastle:awaiting-human-test" },
+    });
+    const tracker = createLinearIssueTracker({
+      teamKey: "ENG",
+      request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
+      doneLabel: "sandcastle:done",
+      policy: { ...DEFAULT_QUEUE_POLICY, labels: vocab },
+    });
+
+    const result = await tracker.markDone("ENG-14");
+    expect(result).toEqual({
+      ticketId: "ENG-14",
+      changed: true,
+      addedLabels: ["sandcastle:done"],
+      removedLabels: ["sandcastle:run", "sandcastle:awaiting-human-test"],
+    });
+
+    // Uses internal UUID, preserves unrelated domain/project labels, removes awaiting-human and run, and never changes native workflow state.
+    const setLabelsCalls = server.mutations.filter((m) => m.operation === "SetLabels");
+    expect(setLabelsCalls).toHaveLength(1);
+    expect(setLabelsCalls[0]?.variables.id).toBe("uuid-eng-14-real");
+    expect(setLabelsCalls[0]?.variables).not.toHaveProperty("stateId");
+    expect(server.issuesById.get("ENG-14")?.labels.map((l) => l.name)).toEqual([
+      "ready-for-agent",
+      "backend",
+      "priority:high",
+      "sandcastle:done",
+    ]);
+    expect(server.issuesById.get("ENG-14")?.stateType).toBe("started");
+    expect(server.issuesById.get("ENG-14")?.comments).toEqual([]);
+
+    // Repeating markDone is an idempotent no-op with zero extra mutations.
+    const mutationsAfterFirst = server.mutations.length;
+    const repeat = await tracker.markDone("ENG-14");
+    expect(repeat).toEqual({
+      ticketId: "ENG-14",
+      changed: false,
+      addedLabels: [],
+      removedLabels: [],
+    });
+    expect(server.mutations).toHaveLength(mutationsAfterFirst);
+
+    // Fail-closed done-label protection still refuses stage mutations after reconciliation.
+    await expect(tracker.setStage("ENG-14", "implementing")).rejects.toThrow(/done/i);
+    await expect(tracker.setStage("ENG-14", "blocked")).rejects.toThrow(/done/i);
+    await expect(tracker.markDone("ENG-999")).rejects.toThrow(/not found/i);
+  });
+
+  it("refuses as a zero-mutation no-op when markDone sees a concurrent blocked, active, conflicting, unlabelled, or natively closed issue", async () => {
+    const server = createFakeLinearServer(
+      [
+        {
+          id: "ENG-20",
+          uuid: "uuid-eng-20",
+          title: "Blocked concurrently",
+          stateType: "started",
+          labels: ["ready-for-agent", "factory:run", "factory:blocked"],
+        },
+        {
+          id: "ENG-21",
+          uuid: "uuid-eng-21",
+          title: "Active concurrently",
+          stateType: "started",
+          labels: ["ready-for-agent", "factory:run", "factory:implementing"],
+        },
+        {
+          id: "ENG-22",
+          uuid: "uuid-eng-22",
+          title: "Conflicting concurrently",
+          stateType: "started",
+          labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "factory:blocked"],
+        },
+        {
+          id: "ENG-23",
+          uuid: "uuid-eng-23",
+          title: "Unlabelled concurrently",
+          stateType: "started",
+          labels: ["ready-for-agent", "factory:run"],
+        },
+        {
+          id: "ENG-24",
+          uuid: "uuid-eng-24",
+          title: "Completed natively",
+          stateType: "completed",
+          labels: ["ready-for-agent", "factory:run", "factory:awaiting-human"],
+        },
+      ],
+      { apiKey: API_KEY, teamKey: "ENG" },
+    );
+
+    const tracker = createLinearIssueTracker({
+      teamKey: "ENG",
+      request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
+    });
+
+    for (const id of ["ENG-20", "ENG-21", "ENG-22", "ENG-23", "ENG-24"]) {
+      const res = await tracker.markDone(id);
+      expect(res).toEqual({ ticketId: id, changed: false, addedLabels: [], removedLabels: [] });
+    }
+    expect(server.mutations).toEqual([]);
+  });
+
   it("auto-discovers a single-team workspace during queue discovery and caches the team ID for subsequent reads and writes", async () => {
     const server = createFakeLinearServer(
       [

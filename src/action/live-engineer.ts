@@ -392,6 +392,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
         Promise.resolve({ ticketId, stage, changed: false, addedLabels: [], removedLabels: [] }),
       postHandover: (ticketId) => Promise.resolve({ ticketId }),
       linkPullRequest: (ticketId) => Promise.resolve({ ticketId, linked: false }),
+      markDone: (ticketId) => Promise.resolve({ ticketId, changed: false, addedLabels: [], removedLabels: [] }),
     };
     const checkpoints = createArtifactCheckpointStore(checkpointPath);
     const planBase = { branch: plan.baseBranch, sha: plan.baseSha };

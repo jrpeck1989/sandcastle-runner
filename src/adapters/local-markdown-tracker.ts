@@ -20,6 +20,7 @@ import {
   type ExplicitTicketLookup,
   type HandoverPostResult,
   type IssueTracker,
+  type MarkDoneResult,
   type ParentSpec,
   type PullRequestLinkResult,
   type QueuePolicy,
@@ -354,6 +355,15 @@ export const createLocalMarkdownTracker = (options: LocalMarkdownTrackerOptions)
 
     linkPullRequest(ticketId: TicketId): Promise<PullRequestLinkResult> {
       return Promise.resolve({ ticketId: normalizeLookupId(ticketId), linked: false });
+    },
+
+    markDone(ticketId: TicketId): Promise<MarkDoneResult> {
+      return Promise.resolve({
+        ticketId: normalizeLookupId(ticketId),
+        changed: false,
+        addedLabels: [],
+        removedLabels: [],
+      });
     },
   };
 };

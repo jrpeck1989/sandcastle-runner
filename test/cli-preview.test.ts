@@ -456,6 +456,30 @@ describe("CLI preview subcommand", () => {
       expect(result.stdout).toContain("**Next candidate:** none");
       expect(world.github.requests).toEqual([]);
     });
+
+    it("never mutates Linear tickets even when a merged main-branch Runner PR is present", async () => {
+      const world = createLinearOnGitHub(
+        [
+          awaitingTicket("ENG-1", { labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "backend"] }),
+          queuedTicket("ENG-2", { blockedBy: ["ENG-1"] }),
+        ],
+        {
+          pulls: [runnerPull(41, "ENG-1", { state: "closed", merged: true, baseRef: "main" })],
+        },
+      );
+
+      const result = await preview(makeTempDir(), world.fetchFn, { GITHUB_TOKEN }, "--repo", TEST_REPO, "--json");
+
+      expect(result.exitCode, result.stderr).toBe(0);
+      expect(world.linear.mutations).toEqual([]);
+      expect(world.github.mutations).toEqual([]);
+      expect(world.linear.issuesById.get("ENG-1")?.labels.map((label) => label.name)).toEqual([
+        "ready-for-agent",
+        "factory:run",
+        "factory:awaiting-human",
+        "backend",
+      ]);
+    });
   });
 
   it("runs read-only preview against local-markdown ticket files without modifying disk", async () => {

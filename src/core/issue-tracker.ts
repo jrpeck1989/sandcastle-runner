@@ -352,6 +352,13 @@ export interface PullRequestLinkResult {
   readonly url?: string;
 }
 
+export interface MarkDoneResult {
+  readonly ticketId: TicketId;
+  readonly changed: boolean;
+  readonly addedLabels: readonly string[];
+  readonly removedLabels: readonly string[];
+}
+
 /**
  * Strictly read-only `IssueTracker` surface used by `preview` and pre-claim inspection.
  * Structurally incapable of mutating remote tracker state.
@@ -373,6 +380,13 @@ export interface IssueTrackerWriter {
    * not require explicit linking implement this as a zero-mutation no-op.
    */
   linkPullRequest(ticketId: TicketId, pull: PullRequestLinkInput): Promise<PullRequestLinkResult>;
+  /**
+   * Atomically reconciles a completed ticket to the tracker's configured `done`
+   * label (for label-driven trackers such as Linear) without mutating native
+   * workflow states. Trackers that close issues natively implement this as a
+   * zero-mutation no-op.
+   */
+  markDone(ticketId: TicketId): Promise<MarkDoneResult>;
 }
 
 /** Full pluggable issue tracker port combining read and write operations. */
