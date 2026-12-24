@@ -432,6 +432,60 @@ describe("Linear IssueTracker adapter", () => {
     await expect(tracker.markDone("ENG-999")).rejects.toThrow(/not found/i);
   });
 
+  it("refuses as a zero-mutation no-op when markDone sees a concurrent blocked, active, conflicting, unlabelled, or natively closed issue", async () => {
+    const server = createFakeLinearServer(
+      [
+        {
+          id: "ENG-20",
+          uuid: "uuid-eng-20",
+          title: "Blocked concurrently",
+          stateType: "started",
+          labels: ["ready-for-agent", "factory:run", "factory:blocked"],
+        },
+        {
+          id: "ENG-21",
+          uuid: "uuid-eng-21",
+          title: "Active concurrently",
+          stateType: "started",
+          labels: ["ready-for-agent", "factory:run", "factory:implementing"],
+        },
+        {
+          id: "ENG-22",
+          uuid: "uuid-eng-22",
+          title: "Conflicting concurrently",
+          stateType: "started",
+          labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "factory:blocked"],
+        },
+        {
+          id: "ENG-23",
+          uuid: "uuid-eng-23",
+          title: "Unlabelled concurrently",
+          stateType: "started",
+          labels: ["ready-for-agent", "factory:run"],
+        },
+        {
+          id: "ENG-24",
+          uuid: "uuid-eng-24",
+          title: "Completed natively",
+          stateType: "completed",
+          labels: ["ready-for-agent", "factory:run", "factory:awaiting-human"],
+        },
+      ],
+      { apiKey: API_KEY, teamKey: "ENG" },
+    );
+
+    const tracker = createLinearIssueTracker({
+      teamKey: "ENG",
+      request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
+    });
+
+    for (const id of ["ENG-20", "ENG-21", "ENG-22", "ENG-23", "ENG-24"]) {
+      const res = await tracker.markDone(id);
+      expect(res).toEqual({ ticketId: id, changed: false, addedLabels: [], removedLabels: [] });
+    }
+    expect(server.mutations).toEqual([]);
+  });
+
   it("auto-discovers a single-team workspace during queue discovery and caches the team ID for subsequent reads and writes", async () => {
     const server = createFakeLinearServer(
       [

@@ -89,7 +89,7 @@ import {
   type TicketStage,
   type QueuePolicy,
 } from "../core/issue-tracker.ts";
-import { reconcileMergedLinearTickets } from "../core/linear-tracker.ts";
+import { reconcileLinearSnapshot } from "../core/linear-tracker.ts";
 import { syncNativeStacks, type GitHubStackRegistrar } from "../core/native-stacks.ts";
 import { describeSkippedPlanClaim } from "../core/plan-claim-summary.ts";
 import { parseRepositorySlug, previewQueue, type NextCandidate, type QueueAction } from "../core/queue-preview.ts";
@@ -464,15 +464,13 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     explicitTicketId: ticketInput ?? null,
     policy,
   };
-  let snapshot = await tracker.readQueueSnapshot(readOptions);
-  const reconciled = await reconcileMergedLinearTickets({
-    snapshot,
+  const { snapshot } = await reconcileLinearSnapshot({
+    snapshot: await tracker.readQueueSnapshot(readOptions),
+    tracker,
     target: tracker,
+    readOptions,
     doneLabel: resolveDoneLabel(config.tracker),
   });
-  if (reconciled.length > 0) {
-    snapshot = await tracker.readQueueSnapshot(readOptions);
-  }
   const stackPlan: StackPlan | null = drains
     ? await planStackWork({
         cwd,

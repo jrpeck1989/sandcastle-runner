@@ -83864,8 +83864,18 @@ var planLinearStageLabelTransition = (currentLabels, targetStage, vocabulary, op
   }
   return planStageLabelTransition(currentLabels, targetStage, vocabulary);
 };
+var inferLinearDoneLabel = (explicitDoneLabel, policy) => {
+  if (explicitDoneLabel !== void 0 && explicitDoneLabel.trim() !== "") return explicitDoneLabel.trim();
+  const runLabel = policy.labels.run;
+  const colonIdx = runLabel.indexOf(":");
+  if (colonIdx > 0) {
+    return resolveDoneLabel({ labelPrefix: runLabel.slice(0, colonIdx) });
+  }
+  return resolveDoneLabel();
+};
 var planLinearMarkDoneTransition = (currentLabels, vocabulary, doneLabel) => {
-  if (currentLabels.includes(doneLabel)) {
+  const stages = stagesOfLabels(currentLabels, vocabulary);
+  if (currentLabels.includes(doneLabel) || stages.length !== 1 || stages[0] !== "awaiting-human") {
     return {
       changed: false,
       addedLabels: [],
@@ -83899,6 +83909,7 @@ var findReconcilableLinearTickets = (snapshot, options = {}) => {
   const repository2 = pullRepositoryOf(snapshot);
   const isRepoSlug = REPO_SLUG_PATTERN.test(repository2);
   const { branchPrefix, labels: vocabulary } = snapshot.policy;
+  const doneLabel = inferLinearDoneLabel(options.doneLabel, snapshot.policy);
   const allPulls = /* @__PURE__ */ new Map();
   const conflictingPulls = /* @__PURE__ */ new Set();
   for (const pr of snapshot.pulls.value) {
@@ -83942,7 +83953,7 @@ var findReconcilableLinearTickets = (snapshot, options = {}) => {
       if (shapes.size > 1) continue;
     }
     if (first.state !== "open") continue;
-    if (options.doneLabel !== void 0 && first.labels.includes(options.doneLabel)) continue;
+    if (first.labels.includes(doneLabel)) continue;
     if (conflictingTickets.has(ticketId)) continue;
     const stages = stagesOfLabels(first.labels, vocabulary);
     if (stages.length !== 1 || stages[0] !== "awaiting-human") continue;
@@ -83968,6 +83979,15 @@ var reconcileMergedLinearTickets = async (options) => {
     reconciled.push({ ...candidate, result: result2 });
   }
   return reconciled;
+};
+var reconcileLinearSnapshot = async (options) => {
+  const reconciled = await reconcileMergedLinearTickets({
+    snapshot: options.snapshot,
+    target: options.target,
+    ...options.doneLabel === void 0 ? {} : { doneLabel: options.doneLabel }
+  });
+  const snapshot = reconciled.length > 0 ? await options.tracker.readQueueSnapshot(options.readOptions) : options.snapshot;
+  return { snapshot, reconciled };
 };
 
 // src/core/native-stacks.ts
@@ -84393,14 +84413,13 @@ var createStackQueue = (deps) => {
       let snapshot = await tracker.readQueueSnapshot({ policy });
       const stopped = queueStop(snapshot);
       if (stopped !== null) return { kind: "stop", ...stopped };
-      const reconciled = await reconcileMergedLinearTickets({
+      ({ snapshot } = await reconcileLinearSnapshot({
         snapshot,
+        tracker,
         target: deps.target,
+        readOptions: { policy },
         doneLabel: resolveDoneLabel(deps.config.tracker)
-      });
-      if (reconciled.length > 0) {
-        snapshot = await tracker.readQueueSnapshot({ policy });
-      }
+      }));
       const steps = await restackOpenPulls(snapshot);
       if (steps.some((step4) => step4.status !== "up-to-date" && step4.status !== "skipped")) {
         snapshot = await tracker.readQueueSnapshot({ policy });
@@ -90764,15 +90783,6 @@ var toTicketDependencyRef = (target, resolvedStates) => {
     state
   };
 };
-var inferDoneLabel = (explicitDoneLabel, policy) => {
-  if (explicitDoneLabel !== void 0 && explicitDoneLabel.trim() !== "") return explicitDoneLabel.trim();
-  const runLabel = policy.labels.run;
-  const colonIdx = runLabel.indexOf(":");
-  if (colonIdx > 0) {
-    return resolveDoneLabel({ labelPrefix: runLabel.slice(0, colonIdx) });
-  }
-  return resolveDoneLabel();
-};
 var buildReadOnlyLinearIssueTracker = (options, cache) => {
   const configuredTeamKey = options.teamKey !== void 0 ? normalizeLinearTeamKey(options.teamKey) : void 0;
   const defaultPolicy = options.policy ?? DEFAULT_QUEUE_POLICY;
@@ -90794,7 +90804,7 @@ var buildReadOnlyLinearIssueTracker = (options, cache) => {
     trackerType: "linear",
     async readQueueSnapshot(readOptions = {}) {
       const policy = readOptions.policy ?? defaultPolicy;
-      const doneLabel = inferDoneLabel(options.doneLabel, policy);
+      const doneLabel = inferLinearDoneLabel(options.doneLabel, policy);
       const trimmedExplicit = readOptions.explicitTicketId?.trim() ?? "";
       const explicitId = trimmedExplicit === "" ? null : trimmedExplicit;
       const targets = (readOptions.targetTicketIds ?? []).map((id3) => id3.trim()).filter((id3) => id3 !== "");
@@ -90981,7 +90991,7 @@ var buildReadOnlyLinearIssueTracker = (options, cache) => {
 var createLinearIssueTracker = (options) => {
   const configuredTeamKey = options.teamKey !== void 0 ? normalizeLinearTeamKey(options.teamKey) : void 0;
   const policy = options.policy ?? DEFAULT_QUEUE_POLICY;
-  const doneLabel = inferDoneLabel(options.doneLabel, policy);
+  const doneLabel = inferLinearDoneLabel(options.doneLabel, policy);
   const labelColor = options.labelColor ?? DEFAULT_LINEAR_LABEL_COLOR;
   const { request: request2 } = options;
   const cache = { teamIdByKey: /* @__PURE__ */ new Map() };
@@ -91084,6 +91094,14 @@ var createLinearIssueTracker = (options) => {
         throw new Error(`Linear issue not found: ${ticketId}`);
       }
       const currentNames = issue.labels.map((label) => label.name);
+      if (resolveLinearTicketState(issue.stateType, currentNames, doneLabel) !== "open") {
+        return {
+          ticketId: issue.id,
+          changed: false,
+          addedLabels: [],
+          removedLabels: []
+        };
+      }
       const plan = planLinearMarkDoneTransition(currentNames, policy.labels, doneLabel);
       const applied = await applyLabelPlan(issue, plan);
       return {
@@ -95038,15 +95056,13 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     explicitTicketId: ticketInput ?? null,
     policy
   };
-  let snapshot = await tracker.readQueueSnapshot(readOptions);
-  const reconciled = await reconcileMergedLinearTickets({
-    snapshot,
+  const { snapshot } = await reconcileLinearSnapshot({
+    snapshot: await tracker.readQueueSnapshot(readOptions),
+    tracker,
     target: tracker,
+    readOptions,
     doneLabel: resolveDoneLabel(config2.tracker)
   });
-  if (reconciled.length > 0) {
-    snapshot = await tracker.readQueueSnapshot(readOptions);
-  }
   const stackPlan = drains ? await planStackWork({
     cwd,
     token,

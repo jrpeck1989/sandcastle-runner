@@ -203,6 +203,17 @@ describe("pure Linear tracker domain helpers", () => {
       removedLabels: ["sandcastle:awaiting-human-test"],
       nextLabels: ["ready-for-agent", "frontend", "sandcastle:done"],
     });
+
+    // Refuses (no-op) tickets that are blocked, active, conflicting, or lack awaiting-human.
+    for (const ineligible of [
+      ["ready-for-agent", "sandcastle:run", "sandcastle:blocked"],
+      ["ready-for-agent", "sandcastle:run", "sandcastle:implementing"],
+      ["ready-for-agent", "sandcastle:run", "sandcastle:awaiting-human-test", "sandcastle:blocked"],
+      ["ready-for-agent", "sandcastle:run"],
+    ]) {
+      const skipped = planLinearMarkDoneTransition(ineligible, vocab, "sandcastle:done");
+      expect(skipped).toEqual({ changed: false, addedLabels: [], removedLabels: [], nextLabels: ineligible });
+    }
   });
 
   it("selects only eligible awaiting-human Linear tickets with a merged main-branch Runner PR and zero open Runner PRs", async () => {
@@ -285,14 +296,14 @@ describe("pure Linear tracker domain helpers", () => {
       ]),
     };
 
-    expect(findReconcilableLinearTickets(snapshot, { doneLabel: "factory:done" })).toEqual([
+    expect(findReconcilableLinearTickets(snapshot)).toEqual([
       { ticketId: "ENG-1", displayId: "ENG-1", mergedPullNumbers: [41] },
       { ticketId: "ENG-12", displayId: "ENG-12", mergedPullNumbers: [53] },
     ]);
 
-    // Never reconciles non-Linear snapshots or snapshots with missing defaultBranch/pulls evidence.
+    // Never reconciles non-Linear snapshots or snapshots with missing Main Branch / pulls evidence.
     expect(findReconcilableLinearTickets({ ...snapshot, trackerType: "github-issues" })).toEqual([]);
-    expect(findReconcilableLinearTickets({ ...snapshot, defaultBranch: missing("no default branch") })).toEqual([]);
+    expect(findReconcilableLinearTickets({ ...snapshot, defaultBranch: missing("no Main Branch") })).toEqual([]);
     expect(findReconcilableLinearTickets({ ...snapshot, pulls: missing("no pulls") })).toEqual([]);
 
     // Reconcile helper calls markDone for each eligible ticket in deterministic order.

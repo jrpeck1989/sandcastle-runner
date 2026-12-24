@@ -71,6 +71,49 @@ const PLAN_ENV = {
   LINEAR_API_KEY: LINEAR_KEY,
 };
 
+const excludedReconciliationWorld = async (
+  project: TempProject,
+  options: { readonly includeActive: boolean },
+): Promise<LinearOnGitHub> => {
+  const mainSha = await project.remoteTip("main");
+  await project.gitAsPerson(["checkout", "--quiet", "-B", "factory/issue-ENG-8", "origin/main"]);
+  await project.gitAsPerson(
+    ["commit", "--quiet", "--allow-empty", "-F", "-"],
+    baseRecordMessage({ ticketId: "ENG-8", branch: "main", sha: mainSha }),
+  );
+  await project.gitAsPerson(["push", "--quiet", "origin", "factory/issue-ENG-8:factory/issue-ENG-8"]);
+  const eng8Sha = await project.pushAsPerson("factory/issue-ENG-8", "eng8.txt", "open work\n");
+
+  return createLinearOnGitHub(
+    [
+      awaitingTicket("ENG-1"), // merged into non-main stacked branch
+      awaitingTicket("ENG-2"), // closed unmerged PR
+      queuedTicket("ENG-3", { labels: ["ready-for-agent", "factory:run", "factory:blocked"] }),
+      ...(options.includeActive ? [queuedTicket("ENG-4", { labels: ["ready-for-agent", "factory:run", "factory:implementing"] })] : []),
+      queuedTicket("ENG-5", { labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "factory:blocked"] }),
+      queuedTicket("ENG-6", { labels: ["ready-for-agent", "factory:run"] }),
+      queuedTicket("ENG-7", { labels: ["ready-for-agent", "factory:done"] }),
+      awaitingTicket("ENG-8"), // open Runner PR alongside a merged PR
+    ],
+    {
+      defaultBranchSha: mainSha,
+      pulls: [
+        runnerPull(41, "ENG-1", { state: "closed", merged: true, baseRef: "factory/issue-ENG-0", baseSha: mainSha }),
+        runnerPull(42, "ENG-2", { state: "closed", merged: false, baseRef: "main", baseSha: mainSha }),
+        runnerPull(43, "ENG-3", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
+        ...(options.includeActive
+          ? [runnerPull(44, "ENG-4", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha })]
+          : []),
+        runnerPull(45, "ENG-5", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
+        runnerPull(46, "ENG-6", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
+        runnerPull(47, "ENG-7", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
+        runnerPull(48, "ENG-8", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
+        runnerPull(49, "ENG-8", { state: "open", merged: false, headSha: eng8Sha, baseRef: "main", baseSha: mainSha }),
+      ],
+    },
+  );
+};
+
 describe("live Plan & Claim for Linear", () => {
   it("claims a dependent ticket on top of its parent's approved PR", async () => {
     const project = await createProject({ mode: "branch" });
@@ -161,32 +204,9 @@ describe("live Plan & Claim for Linear", () => {
     await expect(directTracker.setStage("ENG-1", "implementing")).rejects.toThrow(/done/i);
   });
 
-  it("never reconciles non-main merges, closed unmerged PRs, blocked, active, conflicting, unlabelled, or already-done tickets", async () => {
+  it("never reconciles non-main merges, closed unmerged PRs, open-PR duplicates, blocked, active, conflicting, unlabelled, or already-done tickets", async () => {
     const project = await createProject({ mode: "branch", autoDrain: false });
-    const mainSha = await project.remoteTip("main");
-    const world = createLinearOnGitHub(
-      [
-        awaitingTicket("ENG-1"), // merged into non-main stacked branch
-        awaitingTicket("ENG-2"), // closed unmerged PR
-        queuedTicket("ENG-3", { labels: ["ready-for-agent", "factory:run", "factory:blocked"] }),
-        queuedTicket("ENG-4", { labels: ["ready-for-agent", "factory:run", "factory:implementing"] }),
-        queuedTicket("ENG-5", { labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "factory:blocked"] }),
-        queuedTicket("ENG-6", { labels: ["ready-for-agent", "factory:run"] }),
-        queuedTicket("ENG-7", { labels: ["ready-for-agent", "factory:done"] }),
-      ],
-      {
-        defaultBranchSha: mainSha,
-        pulls: [
-          runnerPull(41, "ENG-1", { state: "closed", merged: true, baseRef: "factory/issue-ENG-0", baseSha: mainSha }),
-          runnerPull(42, "ENG-2", { state: "closed", merged: false, baseRef: "main", baseSha: mainSha }),
-          runnerPull(43, "ENG-3", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-          runnerPull(44, "ENG-4", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-          runnerPull(45, "ENG-5", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-          runnerPull(46, "ENG-6", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-          runnerPull(47, "ENG-7", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-        ],
-      },
-    );
+    const world = await excludedReconciliationWorld(project, { includeActive: true });
 
     const planned = await runStage(project, world, { ...PLAN_ENV, GITHUB_TOKEN, GITHUB_REPOSITORY: TEST_REPO });
 
@@ -370,30 +390,9 @@ describe("live Drain for Linear", () => {
     expect(drained.outputs.continue).toBe("true");
   });
 
-  it("leaves non-main merges, closed unmerged PRs, blocked, conflicting, unlabelled, and already-done tickets untouched during Drain", async () => {
+  it("leaves non-main merges, closed unmerged PRs, open-PR duplicates, blocked, conflicting, unlabelled, and already-done tickets untouched during Drain", async () => {
     const project = await createProject({ mode: "github-native", autoDrain: true });
-    const mainSha = await project.remoteTip("main");
-    const world = createLinearOnGitHub(
-      [
-        awaitingTicket("ENG-1"),
-        awaitingTicket("ENG-2"),
-        queuedTicket("ENG-3", { labels: ["ready-for-agent", "factory:run", "factory:blocked"] }),
-        queuedTicket("ENG-4", { labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "factory:blocked"] }),
-        queuedTicket("ENG-5", { labels: ["ready-for-agent", "factory:run"] }),
-        queuedTicket("ENG-6", { labels: ["ready-for-agent", "factory:done"] }),
-      ],
-      {
-        defaultBranchSha: mainSha,
-        pulls: [
-          runnerPull(41, "ENG-1", { state: "closed", merged: true, baseRef: "factory/issue-ENG-0", baseSha: mainSha }),
-          runnerPull(42, "ENG-2", { state: "closed", merged: false, baseRef: "main", baseSha: mainSha }),
-          runnerPull(43, "ENG-3", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-          runnerPull(44, "ENG-4", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-          runnerPull(45, "ENG-5", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-          runnerPull(46, "ENG-6", { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
-        ],
-      },
-    );
+    const world = await excludedReconciliationWorld(project, { includeActive: false });
 
     const planned = await runStage(project, world, { ...PLAN_ENV, GITHUB_TOKEN, GITHUB_REPOSITORY: TEST_REPO });
     expect(planned.exitCode, planned.stdout).toBe(0);

@@ -10,12 +10,16 @@ import { compareTicketIds, type TicketId, type TicketState } from "./dependency-
 import {
   planStageLabelTransition,
   pullRepositoryOf,
+  resolveDoneLabel,
   stagesOfLabels,
   type IssueTrackerWriter,
   type LabelVocabulary,
   type MarkDoneResult,
   type PullRequestLinkInput,
+  type QueuePolicy,
   type QueueSnapshot,
+  type ReadOnlyIssueTracker,
+  type ReadQueueSnapshotOptions,
   type StageLabelTransitionPlan,
   type TicketStage,
   type TrackedTicket,
@@ -163,16 +167,32 @@ export const planLinearStageLabelTransition = (
 };
 
 /**
+ * Resolves the effective Linear `done` label from an explicit override or by
+ * inferring the label prefix from `policy.labels.run`.
+ */
+export const inferLinearDoneLabel = (explicitDoneLabel: string | undefined, policy: QueuePolicy): string => {
+  if (explicitDoneLabel !== undefined && explicitDoneLabel.trim() !== "") return explicitDoneLabel.trim();
+  const runLabel = policy.labels.run;
+  const colonIdx = runLabel.indexOf(":");
+  if (colonIdx > 0) {
+    return resolveDoneLabel({ labelPrefix: runLabel.slice(0, colonIdx) });
+  }
+  return resolveDoneLabel();
+};
+
+/**
  * Plans an atomic, idempotent Linear transition to the configured `done` label:
  * adds `doneLabel`, removes both `awaiting-human` and `run` labels, preserves
- * every unrelated domain/project label, and never mutates an already-`done` ticket.
+ * every unrelated domain/project label, and refuses (as a zero-mutation no-op)
+ * to mutate tickets that are already `done` or not solely in `awaiting-human`.
  */
 export const planLinearMarkDoneTransition = (
   currentLabels: readonly string[],
   vocabulary: LabelVocabulary,
   doneLabel: string,
 ): StageLabelTransitionPlan => {
-  if (currentLabels.includes(doneLabel)) {
+  const stages = stagesOfLabels(currentLabels, vocabulary);
+  if (currentLabels.includes(doneLabel) || stages.length !== 1 || stages[0] !== "awaiting-human") {
     return {
       changed: false,
       addedLabels: [],
@@ -231,6 +251,7 @@ export const findReconcilableLinearTickets = (
   const repository = pullRepositoryOf(snapshot);
   const isRepoSlug = REPO_SLUG_PATTERN.test(repository);
   const { branchPrefix, labels: vocabulary } = snapshot.policy;
+  const doneLabel = inferLinearDoneLabel(options.doneLabel, snapshot.policy);
 
   const allPulls = new Map<number, PullRequestRecord>();
   const conflictingPulls = new Set<number>();
@@ -279,7 +300,7 @@ export const findReconcilableLinearTickets = (
       if (shapes.size > 1) continue;
     }
     if (first.state !== "open") continue;
-    if (options.doneLabel !== undefined && first.labels.includes(options.doneLabel)) continue;
+    if (first.labels.includes(doneLabel)) continue;
     if (conflictingTickets.has(ticketId)) continue;
 
     const stages = stagesOfLabels(first.labels, vocabulary);
@@ -322,4 +343,26 @@ export const reconcileMergedLinearTickets = async (options: {
     reconciled.push({ ...candidate, result });
   }
   return reconciled;
+};
+
+/**
+ * Reconciles merged Linear Runner PRs in `snapshot` and re-reads the queue
+ * snapshot whenever any eligible ticket was processed, so downstream work
+ * immediately observes the updated `done` state in the same run.
+ */
+export const reconcileLinearSnapshot = async (options: {
+  readonly snapshot: QueueSnapshot;
+  readonly tracker: Pick<ReadOnlyIssueTracker, "readQueueSnapshot">;
+  readonly target: Pick<IssueTrackerWriter, "markDone">;
+  readonly readOptions?: ReadQueueSnapshotOptions;
+  readonly doneLabel?: string;
+}): Promise<{ readonly snapshot: QueueSnapshot; readonly reconciled: readonly ReconciledLinearTicket[] }> => {
+  const reconciled = await reconcileMergedLinearTickets({
+    snapshot: options.snapshot,
+    target: options.target,
+    ...(options.doneLabel === undefined ? {} : { doneLabel: options.doneLabel }),
+  });
+  const snapshot =
+    reconciled.length > 0 ? await options.tracker.readQueueSnapshot(options.readOptions) : options.snapshot;
+  return { snapshot, reconciled };
 };
