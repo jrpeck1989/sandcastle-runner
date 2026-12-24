@@ -181,4 +181,51 @@ describe("CLI init subcommand", () => {
     expect(refused.stderr).toContain("drain-after-merge.yml");
     expect(readFileSync(trigger, "utf8")).toBe("mine\n");
   });
+
+  it("scaffolds Linear with --drain-after-merge end-to-end: valid config, caller workflow with LINEAR_API_KEY, and secret-free Drain After Merge", async () => {
+    const dir = makeTempDir();
+    const initResult = await runCli(
+      [
+        "init",
+        "--tracker",
+        "linear",
+        "--team-key",
+        "PLAT",
+        "--check-command",
+        "npm test",
+        "--review-app",
+        "my-review-app",
+        "--drain-after-merge",
+      ],
+      dir,
+    );
+    expect(initResult.exitCode, initResult.stderr).toBe(0);
+
+    const config = JSON.parse(readFileSync(join(dir, "sandcastle-runner.config.json"), "utf8")) as {
+      tracker?: { type?: string; teamKey?: string };
+      stack?: { mode?: string; autoDrain?: boolean };
+    };
+    expect(config.tracker).toMatchObject({ type: "linear", teamKey: "PLAT" });
+    expect(config.stack).toEqual({ mode: "github-native", autoDrain: true });
+
+    const caller = readFileSync(join(dir, ".github/workflows/sandcastle-delivery.yml"), "utf8");
+    expect(caller).toContain("stack-drain: true");
+    expect(caller).toContain("group: sandcastle-delivery");
+    expect(caller).toContain("LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}");
+
+    const trigger = readFileSync(join(dir, ".github/workflows/drain-after-merge.yml"), "utf8");
+    expect(trigger).toContain("actions: write");
+    expect(trigger).toContain("startsWith(github.head_ref, 'factory/issue-')");
+    expect(trigger).not.toContain("LINEAR_API_KEY");
+    expect(trigger).not.toContain("secrets.");
+    expect(trigger).not.toContain("actions/checkout");
+
+    const validateResult = await runCli(["validate"], dir);
+    expect(validateResult.exitCode, validateResult.stderr).toBe(0);
+
+    const localDir = makeTempDir();
+    const localRefused = await runCli(["init", "--tracker", "local-markdown", "--workflow", "--drain-after-merge"], localDir);
+    expect(localRefused.exitCode).toBe(1);
+    expect(localRefused.stderr).toMatch(/github-issues or linear/);
+  });
 });

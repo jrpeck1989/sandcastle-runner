@@ -14,6 +14,8 @@ import { createTempProject, ISOLATED_GIT_ENV, type TempProject } from "../../src
 import { runWorkflow, type WorkflowJob } from "./workflow-runner.ts";
 import { createFakeContainerRuntime } from "./fake-container-runtime.ts";
 import { createFakeGitHub, TEST_REPO, type FakeGitHub, type FixtureCheck, type FixtureIssue } from "./fake-github.ts";
+import { createFakeLinearServer, type FakeLinearAttachment, type FakeLinearOptions, type FakeLinearServer } from "./fake-linear.ts";
+import { LINEAR_KEY, type LinearSeed } from "./linear-on-github.ts";
 
 const REVIEW_APP = "sandcastle-review-app";
 
@@ -49,16 +51,17 @@ const finish = (result) => {
 if (!codex) say({ type: "system", subtype: "init", model });
 if (prompt.includes("SANDCASTLE-PREFLIGHT-OK")) { finish("SANDCASTLE-PREFLIGHT-OK"); process.exit(0); }
 const mode = /Role: ([a-z-]+)/.exec(prompt)[1];
-const issue = /factory\/issue-(\d+)/.exec(prompt)[1];
-appendFileSync(join(root, "calls.jsonl"), JSON.stringify({ mode, issue: Number(issue), prompt }) + "\n");
+const issue = /factory\/issue-([A-Za-z0-9][A-Za-z0-9._-]*)/.exec(prompt)[1];
+const display = /^\d+$/.test(issue) ? "#" + issue : issue;
+appendFileSync(join(root, "calls.jsonl"), JSON.stringify({ mode, issue, prompt }) + "\n");
 const scriptFile = join(root, "script.json");
 const script = JSON.parse(readFileSync(scriptFile, "utf8"));
 if (script.crash.includes(mode + " " + issue)) process.exit(1);
 const file = "part-" + issue + ".txt";
 if (mode === "pr-writer") finish(JSON.stringify({
-  title: "Deliver part " + issue + " (#" + issue + ")",
+  title: "Deliver part " + issue + " (" + display + ")",
   body: [
-    "## Why", "", "Part " + issue + " was missing. Ref: #" + issue + ".",
+    "## Why", "", "Part " + issue + " was missing. Ref: " + display + ".",
     "", "## What shipped", "", "- Part " + issue + " is now available.",
     "", "## Checks", "", "- Not checked: manual verification steps.",
     "", "## Test it yourself", "", "Covered by automated checks on branch \`factory/issue-" + issue + "\`.",
@@ -144,7 +147,32 @@ export interface CiDrainOptions {
   readonly interrupt?: Readonly<Record<string, "failure" | "cancelled">>;
 }
 
-const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOptions = {}): Promise<CiDrain> => {
+interface SharedDrainConfig {
+  readonly issues: readonly FixtureIssue[];
+  readonly tracker?: Readonly<Record<string, unknown>>;
+  readonly extraSecrets?: Readonly<Record<string, string>>;
+  readonly stubBranchProtection?: boolean;
+  readonly routeExtraFetch?: (input: Parameters<typeof fetch>[0], init: Parameters<typeof fetch>[1], url: URL) => Promise<Response> | null;
+  readonly hasActiveTicket: (github: FakeGitHub) => boolean;
+  readonly onActionEnv?: (jobId: string, env: Readonly<Record<string, string>>) => void;
+}
+
+interface SharedDrainHarness {
+  readonly project: TempProject;
+  readonly github: FakeGitHub;
+  readonly start: (inputs?: Readonly<Record<string, string>> | null) => Promise<readonly WorkflowRun[]>;
+  readonly takeCalls: () => readonly string[];
+  readonly prompts: (mode: string) => readonly string[];
+  readonly reviewer: (ticketId: string, ...decisions: readonly ("approve" | "reject")[]) => void;
+  readonly crash: (...calls: readonly string[]) => void;
+  readonly pullOf: (ticketId: string) => number;
+  readonly cleanup: () => void;
+}
+
+const createSharedCiDrain = async (
+  shared: SharedDrainConfig,
+  options: CiDrainOptions,
+): Promise<SharedDrainHarness> => {
   const project = await createTempProject();
   const runtimeRoot = join(project.root, "runtime");
   const runtime = createFakeContainerRuntime(runtimeRoot);
@@ -166,19 +194,27 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     "sandcastle-runner.config.json",
     JSON.stringify({
       schemaVersion: 1,
+      ...(shared.tracker === undefined ? {} : { tracker: shared.tracker }),
       prCopyMode: options.prWriter === true ? "llm" : "deterministic",
       checks: { command: "sh check.sh", timeoutMs: 20_000 },
       verifiedCapabilities: { requireVerifiedModels: false },
       container: { image: "sandbox:test", egress: { profile: "unrestricted" } },
       ...(options.split === true
-        ? { roles: { implement: { preset: "claude-opus" }, fix: { preset: "claude-opus" }, review: { preset: "codex-astra" }, ...(options.prWriter === true ? { "pr-writer": { preset: "codex-luna" } } : {}) } }
+        ? {
+            roles: {
+              implement: { preset: "claude-opus" },
+              fix: { preset: "claude-opus" },
+              review: { preset: "codex-astra" },
+              ...(options.prWriter === true ? { "pr-writer": { preset: "codex-luna" } } : {}),
+            },
+          }
         : {}),
       ...options.config,
       stack: { mode: "github-native", autoDrain: true, ...options.stack },
     }),
   );
 
-  const github = createFakeGitHub(issues, {
+  const github = createFakeGitHub(shared.issues, {
     pageSize: 50,
     checkRunAppSlug: REVIEW_APP,
     ciChecks: options.ciChecks ?? [{ name: "ci/check", conclusion: "success" }],
@@ -193,9 +229,11 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
   const sent: Readonly<Record<string, string>>[] = [];
   const fetchFn: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
+    const extra = shared.routeExtraFetch?.(input, init, url);
+    if (extra !== undefined && extra !== null) return extra;
     const path = url.pathname.replace(`/repos/${TEST_REPO}`, "");
     const json = (status: number, body: unknown) => new Response(body === null ? null : JSON.stringify(body), { status });
-    if ((init?.method ?? "GET") === "GET") {
+    if (shared.stubBranchProtection === true && (init?.method ?? "GET") === "GET") {
       if (path === "") return json(200, { default_branch: "main", allow_auto_merge: false });
       if (path === "/rules/branches/main") return json(200, []);
       if (path === "/branches/main/protection") {
@@ -255,7 +293,11 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
         "review-app": REVIEW_APP,
       },
       github: { token: "dummy-default-token", event: inputs === null ? {} : { inputs } },
-      secrets: { SANDCASTLE_CLAUDE_API_KEY: "dummy-live-claude-key", SANDCASTLE_CODEX_API_KEY: "dummy-live-codex-key" },
+      secrets: {
+        SANDCASTLE_CLAUDE_API_KEY: "dummy-live-claude-key",
+        SANDCASTLE_CODEX_API_KEY: "dummy-live-codex-key",
+        ...shared.extraSecrets,
+      },
       scratch: root,
       ...(index === 0 && options.interrupt !== undefined ? { interrupt: options.interrupt } : {}),
       onToken: (jobId, settings) => {
@@ -265,7 +307,8 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
         return token;
       },
       onAction: async ({ jobId, env }) => {
-        if (jobId === "stack-record" && mode === "live" && !issues.some((issue) => github.labels(issue.number).includes("factory:implementing"))) {
+        shared.onActionEnv?.(jobId, env);
+        if (jobId === "stack-record" && mode === "live" && !shared.hasActiveTicket(github)) {
           throw new Error("the ticket was released before its budget was saved");
         }
         const dir = mkdtempSync(join(root, `${jobId}-action-`));
@@ -305,10 +348,10 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     };
   };
 
-  const calls = (): readonly { readonly mode: string; readonly issue: number; readonly prompt: string }[] => {
+  const calls = (): readonly { readonly mode: string; readonly issue: string; readonly prompt: string }[] => {
     const log = join(runtimeRoot, "calls.jsonl");
     return existsSync(log)
-      ? readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line) as { mode: string; issue: number; prompt: string })
+      ? readFileSync(log, "utf8").trimEnd().split("\n").map((line) => JSON.parse(line) as { mode: string; issue: string; prompt: string })
       : [];
   };
   let taken = 0;
@@ -330,14 +373,14 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
     },
     takeCalls: () => {
       const all = calls();
-      const labels = all.slice(taken).map((call) => `${call.mode} ${String(call.issue)}`);
+      const labels = all.slice(taken).map((call) => `${call.mode} ${call.issue}`);
       taken = all.length;
       return labels;
     },
     prompts: (mode) => calls().filter((call) => call.mode === mode).map((call) => call.prompt),
-    reviewer: (issue, ...decisions) => {
+    reviewer: (ticketId, ...decisions) => {
       editScript((script) => {
-        script.reviews[String(issue)] = [...(script.reviews[String(issue)] ?? []), ...decisions];
+        script.reviews[ticketId] = [...(script.reviews[ticketId] ?? []), ...decisions];
       });
     },
     crash: (...names) => {
@@ -345,13 +388,31 @@ const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOp
         script.crash = [...names];
       });
     },
-    pullOf: (issue) => {
+    pullOf: (ticketId) => {
       const opened = github.mutations.filter((request) => request.method === "POST" && request.url.endsWith("/pulls"));
-      const index = opened.findIndex((request) => (request.body as { readonly head?: string }).head === `factory/issue-${String(issue)}`);
-      if (index < 0) throw new Error(`no PR was opened for issue ${String(issue)}`);
+      const index = opened.findIndex((request) => (request.body as { readonly head?: string }).head === `factory/issue-${ticketId}`);
+      if (index < 0) throw new Error(`no PR was opened for issue ${ticketId}`);
       return index + 1;
     },
     cleanup: project.cleanup,
+  };
+};
+
+const createCiDrain = async (issues: readonly FixtureIssue[], options: CiDrainOptions = {}): Promise<CiDrain> => {
+  const shared = await createSharedCiDrain(
+    {
+      issues,
+      stubBranchProtection: true,
+      hasActiveTicket: (github) => issues.some((issue) => github.labels(issue.number).includes("factory:implementing")),
+    },
+    options,
+  );
+  return {
+    ...shared,
+    reviewer: (issue, ...decisions) => {
+      shared.reviewer(String(issue), ...decisions);
+    },
+    pullOf: (issue) => shared.pullOf(String(issue)),
   };
 };
 
@@ -364,6 +425,103 @@ export const ciDrainTest = test.extend<{ readonly create: CreateCiDrain }>({
     const made: CiDrain[] = [];
     await use(async (...args) => {
       const ci = await createCiDrain(...args);
+      made.push(ci);
+      return ci;
+    });
+    for (const ci of made) ci.cleanup();
+  },
+});
+
+export interface LinearCiDrainOptions extends CiDrainOptions {
+  /** Tracker config written to `sandcastle-runner.config.json`. Defaults to single-switch `{ type: "linear" }`. */
+  readonly tracker?: Readonly<Record<string, unknown>>;
+  readonly linear?: Omit<FakeLinearOptions, "apiKey">;
+}
+
+export interface LinearCiDrain {
+  readonly project: TempProject;
+  readonly github: FakeGitHub;
+  readonly linear: FakeLinearServer;
+  /** Runs the workflow, then every follow-up run it started, in order. */
+  readonly start: (inputs?: Readonly<Record<string, string>> | null) => Promise<readonly WorkflowRun[]>;
+  /** Agent runs since the last read, such as `implement ENG-1`. */
+  readonly takeCalls: () => readonly string[];
+  readonly prompts: (mode: string) => readonly string[];
+  readonly reviewer: (ticketId: string, ...decisions: readonly ("approve" | "reject")[]) => void;
+  readonly crash: (...calls: readonly string[]) => void;
+  readonly pullOf: (ticketId: string) => number;
+  readonly labels: (ticketId: string) => readonly string[];
+  readonly removeLabel: (ticketId: string, label: string) => void;
+  readonly setLabels: (ticketId: string, labels: readonly string[]) => void;
+  readonly attachments: (ticketId: string) => readonly FakeLinearAttachment[];
+  readonly comments: (ticketId: string) => readonly string[];
+  /** Every job ID that received `LINEAR_API_KEY` in its action environment. */
+  readonly jobsWithLinearKey: ReadonlySet<string>;
+  readonly cleanup: () => void;
+}
+
+const createLinearCiDrain = async (
+  tickets: readonly LinearSeed[],
+  options: LinearCiDrainOptions = {},
+): Promise<LinearCiDrain> => {
+  const linear = createFakeLinearServer(tickets, {
+    apiKey: LINEAR_KEY,
+    teams: [{ id: "team-uuid-eng", key: "ENG" }],
+    ...options.linear,
+  });
+  const jobsWithLinearKey = new Set<string>();
+  const shared = await createSharedCiDrain(
+    {
+      issues: [],
+      tracker: options.tracker ?? { type: "linear" },
+      extraSecrets: { LINEAR_API_KEY: LINEAR_KEY },
+      routeExtraFetch: (input, init, url) => (url.host === "api.linear.app" ? linear.fetchFn(input, init) : null),
+      hasActiveTicket: () =>
+        [...linear.issuesById.values()].some((issue) => issue.labels.some((label) => label.name === "factory:implementing")),
+      onActionEnv: (jobId, env) => {
+        if ("LINEAR_API_KEY" in env) jobsWithLinearKey.add(jobId);
+      },
+    },
+    options,
+  );
+  const mustFindTicket = (ticketId: string) => {
+    const found = linear.issuesById.get(ticketId);
+    if (found === undefined) throw new Error(`Linear ticket ${ticketId} not found in fake Linear server`);
+    return found;
+  };
+  return {
+    ...shared,
+    linear,
+    labels: (ticketId) => mustFindTicket(ticketId).labels.map((label) => label.name),
+    removeLabel: (ticketId, label) => {
+      const found = mustFindTicket(ticketId);
+      found.labels = found.labels.filter((existing) => existing.name !== label);
+    },
+    setLabels: (ticketId, names) => {
+      const found = mustFindTicket(ticketId);
+      found.labels = names.map((name) => {
+        const existing = linear.labelsByName.get(name);
+        if (existing !== undefined) return existing;
+        const created = { id: `manual-label-${name}`, name };
+        linear.labelsByName.set(name, created);
+        return created;
+      });
+    },
+    attachments: (ticketId) => mustFindTicket(ticketId).attachments,
+    comments: (ticketId) => mustFindTicket(ticketId).comments.map((comment) => comment.body),
+    jobsWithLinearKey,
+  };
+};
+
+export type CreateLinearCiDrain = (...args: Parameters<typeof createLinearCiDrain>) => Promise<LinearCiDrain>;
+
+/** A Linear CI drain test pairing fake Linear GraphQL, fake GitHub, and a real bare git repository. */
+export const linearCiDrainTest = test.extend<{ readonly create: CreateLinearCiDrain }>({
+  // eslint-disable-next-line no-empty-pattern -- Vitest reads a fixture's dependencies from this pattern.
+  create: async ({}, use) => {
+    const made: LinearCiDrain[] = [];
+    await use(async (...args) => {
+      const ci = await createLinearCiDrain(...args);
       made.push(ci);
       return ci;
     });

@@ -237,8 +237,45 @@ describe("buildInitScaffold", () => {
       expect(trigger?.content).toContain("DELIVERY_WORKFLOW: deliver.yml");
     });
 
+    it("scaffolds the same github-native + autoDrain config, caller workflow with LINEAR_API_KEY, and secret-free Drain After Merge for Linear", () => {
+      const result = scaffold({ tracker: "linear", teamKey: "PLAT" });
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+
+      const config = parseRunnerConfig(JSON.parse(result.files.find((file) => file.kind === "config")?.content ?? ""));
+      expect(config).toMatchObject({
+        ok: true,
+        config: {
+          tracker: { type: "linear", teamKey: "PLAT" },
+          stack: { mode: "github-native", autoDrain: true },
+        },
+      });
+
+      const [deliveryFile, triggerFile] = workflowsOf(result);
+      const delivery = parseYaml(deliveryFile?.content ?? "") as {
+        on: Record<string, unknown>;
+        concurrency: unknown;
+        jobs: { deliver: { permissions: unknown; with: Record<string, unknown>; secrets: Record<string, string> } };
+      };
+      expect(Object.keys(delivery.on)).toEqual(["workflow_dispatch"]);
+      expect(delivery.concurrency).toEqual({ group: "sandcastle-delivery", "cancel-in-progress": false });
+      expect(delivery.jobs.deliver.with["stack-drain"]).toBe(true);
+      expect(delivery.jobs.deliver.secrets.LINEAR_API_KEY).toBe("${{ secrets.LINEAR_API_KEY }}");
+
+      expect(triggerFile?.path).toBe(".github/workflows/drain-after-merge.yml");
+      expect(triggerFile?.content).not.toContain("LINEAR_API_KEY");
+      expect(triggerFile?.content).not.toContain("secrets.");
+      expect(triggerFile?.content).not.toContain("actions/checkout");
+      const trigger = parseYaml(triggerFile?.content ?? "") as {
+        permissions: unknown;
+        jobs: { start: { permissions: unknown } };
+      };
+      expect(trigger.permissions).toEqual({});
+      expect(trigger.jobs.start.permissions).toEqual({ actions: "write" });
+    });
+
     it.each([
-      [{ tracker: "linear" }, /github-issues/],
+      [{ tracker: "local-markdown", includeWorkflow: true }, /github-issues or linear/],
       [{ includeWorkflow: false }, /needs the delivery workflow/],
       [{ workflowPath: "ci/deliver.yml" }, /\.github\/workflows/],
       [{ workflowPath: ".github/workflows/a b.yml" }, /\.github\/workflows/],

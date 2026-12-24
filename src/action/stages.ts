@@ -50,6 +50,7 @@ import {
   planProviderTopology,
   SIMULATED_REVIEWS,
   validateContinueDrainContext,
+  validateDrainContext,
   validateEngineerContext,
   validatePlanClaimContext,
   validatePublishContext,
@@ -97,7 +98,15 @@ import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts"
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
 import { validateReviewApproval } from "../core/review-verdict.ts";
 import { decideSettlement, parseSettleJobs, renderSettleHandover } from "../core/settle-ticket.ts";
-import { deliveryFrom, DRAIN_COUNT_INPUT, drainsQueue, followUpProblem, parseDeliveryEnding, parseDrainCount } from "../core/stack-drain.ts";
+import {
+  deliveryFrom,
+  DRAIN_COUNT_INPUT,
+  drainsQueue,
+  followUpProblem,
+  parseDeliveryEnding,
+  parseDrainCount,
+  trackerSupportsCiDrain,
+} from "../core/stack-drain.ts";
 import { ticketLimitOf } from "../core/stack-queue.ts";
 import { continueDrain, runDrain, saveDelivery } from "./drain.ts";
 import { finishEngineerJob } from "./engineer-result.ts";
@@ -362,11 +371,11 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));
   if (!drainCount.ok) return { exitCode: 1, stdout: errorCommand(drainCount.reason), stderr: "" };
   const wantsDrain = drainsQueue(config, actionInput(env, "stack-drain") === "true");
-  const drains = wantsDrain && config.tracker.type === "github-issues";
+  const drains = wantsDrain && trackerSupportsCiDrain(config.tracker.type);
   const missesInput = !wantsDrain && drainsQueue(config, true);
   const drainWarning =
     wantsDrain && !drains
-      ? annotationCommand("warning", `stack.autoDrain works in GitHub Actions only with tracker.type "github-issues", so this run delivers one ticket.`)
+      ? annotationCommand("warning", `stack.autoDrain works in GitHub Actions only with tracker.type "github-issues" or "linear", so this run delivers one ticket.`)
       : missesInput
         ? annotationCommand("warning", "stack.autoDrain is on, but the delivery workflow was not given stack-drain: true, so this run delivers one ticket. See docs/native-stacks.md.")
         : "";
@@ -1330,7 +1339,12 @@ type DrainPlan =
   | { readonly ok: false; readonly result: CliResult };
 
 /** Opens Plan & Claim's artifact for a stage that writes on behalf of a stack drain. */
-const openDrainPlan = (stage: string, cwd: string, env: HostEnv): DrainPlan => {
+const openDrainPlan = (
+  stage: string,
+  cwd: string,
+  env: HostEnv,
+  validateContext: (input: { readonly env: HostEnv; readonly registry: ResolvedRunnerConfig["registry"] }) => string[],
+): DrainPlan => {
   const refuse = (reason: string): DrainPlan => ({ ok: false, result: failStage(reason) });
   const artifactDir = actionInput(env, "artifact-dir");
   if (artifactDir === undefined) return refuse(`${stage} needs the artifact-dir that holds Plan & Claim's delivery plan.`);
@@ -1339,7 +1353,7 @@ const openDrainPlan = (stage: string, cwd: string, env: HostEnv): DrainPlan => {
   const loadedConfig = loadStageConfig(cwd, undefined, planDir);
   if (!loadedConfig.ok) return loadedConfig;
   const { config } = loadedConfig;
-  const problems = validatePublishContext({ env, registry: config.registry });
+  const problems = validateContext({ env, registry: config.registry });
   if (problems.length > 0) return refuse(problems.join(" "));
   if (!drainsQueue(config, true)) return refuse(`${stage} runs only with stack.mode github-native and stack.autoDrain on.`);
   return { ok: true, plan, config };
@@ -1360,7 +1374,7 @@ const writeAccess = (
 };
 
 const runRecordDeliveryStage = async ({ cwd, env, gitRemoteUrl }: ActionContext): Promise<CliResult> => {
-  const opened = openDrainPlan("Save Fix Budget", cwd, env);
+  const opened = openDrainPlan("Save Fix Budget", cwd, env, validatePublishContext);
   if (!opened.ok) return opened.result;
   const { plan } = opened;
   const parsedJobs = parseSettleJobs(actionInput(env, "job-results") ?? "");
@@ -1377,7 +1391,7 @@ const runRecordDeliveryStage = async ({ cwd, env, gitRemoteUrl }: ActionContext)
 
 const runDrainStage = async ({ cwd, env, fetchFn, gitRemoteUrl }: ActionContext): Promise<CliResult> => {
   const mode = parseMode(actionInput(env, "mode"));
-  const opened = openDrainPlan("Drain", cwd, env);
+  const opened = openDrainPlan("Drain", cwd, env, validateDrainContext);
   if (!opened.ok) return opened.result;
   const { plan, config } = opened;
   const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));

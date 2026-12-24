@@ -263,7 +263,7 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     }
   });
 
-  it("scopes Job 3 (publish) to contents/PR/issues write ONLY (never checks:write) with zero provider or review-app secrets", () => {
+  it("scopes Job 3 (publish) to contents/PR/issues write ONLY (never checks:write) with zero provider, Linear, or review-app secrets", () => {
     const job = parsed.jobs.publish;
     expect(job).toBeDefined();
     if (job === undefined) return;
@@ -271,8 +271,10 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
 
     const secrets = collectSecretsReferenced(job);
     expect(providersForSecrets(secrets)).toEqual([]);
+    expect(secrets).not.toContain("LINEAR_API_KEY");
     expect(secrets).not.toContain("SANDCASTLE_REVIEW_APP_CLIENT_ID");
     expect(secrets).not.toContain("SANDCASTLE_REVIEW_APP_PRIVATE_KEY");
+    expect(secrets).toEqual(["SANDCASTLE_APP_CLIENT_ID", "SANDCASTLE_APP_PRIVATE_KEY"]);
 
     const tokenSteps = appTokenStepsOf(job);
     expect(tokenSteps).toHaveLength(1);
@@ -345,14 +347,14 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     }
   });
 
-  it("scopes Drain to Publish's write scopes, with no checkout, provider credential, or agent-written artifact", () => {
+  it("scopes Drain to Publish's write scopes plus LINEAR_API_KEY on live runs, with no checkout, provider credential, or agent-written artifact", () => {
     const job = parsed.jobs["stack-drain"];
     expect(job?.permissions).toEqual({});
     expect([job?.needs ?? []].flat()).toEqual(["plan-claim", "settle"]);
     expect(job?.if?.replace(/\s+/g, " ").trim()).toBe(
       "always() && needs.plan-claim.result == 'success' && needs.plan-claim.outputs.auto_drain == 'true'",
     );
-    expect(collectSecretsReferenced(job)).toEqual(["SANDCASTLE_APP_CLIENT_ID", "SANDCASTLE_APP_PRIVATE_KEY"]);
+    expect(collectSecretsReferenced(job)).toEqual(["LINEAR_API_KEY", "SANDCASTLE_APP_CLIENT_ID", "SANDCASTLE_APP_PRIVATE_KEY"]);
     const scopesOf = (jobId: string) =>
       Object.fromEntries(
         appTokenStepsOf(parsed.jobs[jobId] ?? {}).flatMap((step) =>
@@ -366,6 +368,54 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
       "sandcastle-runner-bundle",
       "delivery-plan",
     ]);
+    const simulated = steps.find((step) => step.if === "inputs.mode == 'simulated'");
+    expect(simulated?.env?.INPUT_STAGE).toBe("drain");
+    expect(Object.keys(simulated?.env ?? {}).filter((name) => /TOKEN|KEY|SECRET/.test(name))).toEqual([]);
+    const live = steps.find((step) => step.id === "drain-live");
+    expect(live?.if).toBe("inputs.mode == 'live'");
+    expect(live?.env?.LINEAR_API_KEY).toBe("${{ secrets.LINEAR_API_KEY }}");
+  });
+
+  it("exposes LINEAR_API_KEY strictly to live Plan & Claim, Settle Ticket, and Drain Stack Queue, and keeps Drain After Merge secret-free", () => {
+    const jobsWithLinearKey = Object.entries(parsed.jobs)
+      .filter(([, job]) => collectSecretsReferenced(job).includes("LINEAR_API_KEY"))
+      .map(([jobId]) => jobId)
+      .sort();
+    expect(jobsWithLinearKey).toEqual(["plan-claim", "settle", "stack-drain"]);
+
+    for (const jobId of jobsWithLinearKey) {
+      const steps = parsed.jobs[jobId]?.steps ?? [];
+      const stepsWithLinearKey = steps.filter((step) => collectSecretsReferenced(step).includes("LINEAR_API_KEY"));
+      expect(stepsWithLinearKey, `${jobId} must expose LINEAR_API_KEY only on its single live stage step`).toHaveLength(1);
+      expect(stepsWithLinearKey[0]?.if, `${jobId} must expose LINEAR_API_KEY only in live mode`).toBe("inputs.mode == 'live'");
+    }
+
+    for (const forbiddenJobId of ["publish", "report", "stack-record", "stack-continue"]) {
+      const job = parsed.jobs[forbiddenJobId];
+      expect(job, `expected job ${forbiddenJobId}`).toBeDefined();
+      expect(collectSecretsReferenced(job), `${forbiddenJobId} must never reference LINEAR_API_KEY`).not.toContain("LINEAR_API_KEY");
+      expect(JSON.stringify(job), `${forbiddenJobId} must never mention LINEAR_API_KEY`).not.toContain("LINEAR_API_KEY");
+    }
+
+    for (const tracker of ["github-issues", "linear"] as const) {
+      const scaffold = buildInitScaffold({
+        tracker,
+        checkCommand: "npm test",
+        reviewApp: "my-review-app",
+        drainAfterMerge: true,
+      });
+      expect(scaffold.ok, `expected ${tracker} drain-after-merge scaffold to succeed`).toBe(true);
+      if (!scaffold.ok) continue;
+      const drainAfterMerge = scaffold.files.find((file) => file.path === ".github/workflows/drain-after-merge.yml");
+      expect(drainAfterMerge).toBeDefined();
+      const parsedDrain = parseYaml(drainAfterMerge?.content ?? "") as WorkflowDef;
+      expect(parsedDrain.permissions).toEqual({});
+      expect(collectSecretsReferenced(parsedDrain)).toEqual([]);
+      expect(drainAfterMerge?.content).not.toContain("LINEAR_API_KEY");
+      expect(drainAfterMerge?.content).not.toContain("actions/checkout");
+      expect(Object.keys(parsedDrain.jobs)).toEqual(["start"]);
+      expect(parsedDrain.jobs.start?.permissions).toEqual({ actions: "write" });
+    }
   });
 
   it("saves the fix budget before Settle releases the ticket, from the same job results and with contents:write only", () => {

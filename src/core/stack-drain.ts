@@ -8,7 +8,7 @@
  *
  * Pure core module: zero I/O and zero `@ai-hero/sandcastle` imports.
  */
-import type { ResolvedRunnerConfig } from "./config-schema.ts";
+import type { ResolvedRunnerConfig, TrackerType } from "./config-schema.ts";
 import type { TicketId } from "./dependency-graph.ts";
 import { defuseMentions, escapeDetailsTags } from "./pr-copywriter.ts";
 import { isNonNegativeInteger, isPositiveInteger, isRecord } from "./primitives.ts";
@@ -39,6 +39,10 @@ export const parsePlannedStackWork = (raw: unknown): PlannedStackWork | null => 
   if (!isNonNegativeInteger(maxFixCycles) || !isNonNegativeInteger(alreadyRun)) return null;
   return { reviewId, headSha, maxFixCycles, alreadyRun };
 };
+
+/** Whether `tracker` supports CI stack draining (`stack.autoDrain` and `Drain After Merge`). */
+export const trackerSupportsCiDrain = (tracker: TrackerType): boolean =>
+  tracker === "github-issues" || tracker === "linear";
 
 /** Whether this workflow run works through the queue. `requested` is the workflow's `stack-drain` input. */
 export const drainsQueue = (config: Pick<ResolvedRunnerConfig, "stack">, requested: boolean): boolean =>

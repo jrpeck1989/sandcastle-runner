@@ -129,6 +129,27 @@ describe.concurrent("stack automation: formal change requests", { timeout: 60_00
     expect(lastHandover(s)).toContain("some-person about the wording");
     expect(lastHandover(s)).not.toContain("@some-person");
   });
+
+  stackTest("repairs failing CI checks before new stack work, after any formal change request", async ({ create }) => {
+    const s = await create([ticket(1), ticket(2), ticket(3)], { maxTicketsPerDrain: 2 });
+    await s.run();
+    s.takeCalls();
+    // PR #1 has a failing CI check; PR #2 has a formal change request; ticket #3 is queued new work.
+    s.github.addCheckRun(s.pullOf(1), { name: "ci/test", conclusion: "failure" });
+    s.github.addReview(s.pullOf(2), { id: 780, state: "CHANGES_REQUESTED", body: "Rename the helper." });
+
+    const repaired = await s.run();
+    expect(repaired.runs.map((run) => run.ticketId)).toEqual(["2", "1"]);
+    expect(s.takeCalls()).toEqual(["fix 2", "review 2", "fix 1", "review 1"]);
+    const fixPrompts = s.calls.filter((call) => call.mode === "fix").map((call) => call.prompt);
+    expect(fixPrompts.at(-1)).toContain("ci/test");
+    expect(s.github.labels(1)).toContain("factory:awaiting-human");
+    expect(s.github.labels(2)).toContain("factory:awaiting-human");
+
+    // Once repairs settle, the next pass starts new stack work (ticket #3).
+    const next = await s.run();
+    expect(next.runs.map((run) => run.ticketId)).toEqual(["3"]);
+  });
 });
 
 describe.concurrent("stack automation: human handback", { timeout: 60_000 }, () => {
