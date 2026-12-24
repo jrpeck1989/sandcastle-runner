@@ -98,7 +98,15 @@ import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts"
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
 import { validateReviewApproval } from "../core/review-verdict.ts";
 import { decideSettlement, parseSettleJobs, renderSettleHandover } from "../core/settle-ticket.ts";
-import { deliveryFrom, DRAIN_COUNT_INPUT, drainsQueue, followUpProblem, parseDeliveryEnding, parseDrainCount } from "../core/stack-drain.ts";
+import {
+  deliveryFrom,
+  DRAIN_COUNT_INPUT,
+  drainsQueue,
+  followUpProblem,
+  parseDeliveryEnding,
+  parseDrainCount,
+  trackerSupportsCiDrain,
+} from "../core/stack-drain.ts";
 import { ticketLimitOf } from "../core/stack-queue.ts";
 import { continueDrain, runDrain, saveDelivery } from "./drain.ts";
 import { finishEngineerJob } from "./engineer-result.ts";
@@ -363,7 +371,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));
   if (!drainCount.ok) return { exitCode: 1, stdout: errorCommand(drainCount.reason), stderr: "" };
   const wantsDrain = drainsQueue(config, actionInput(env, "stack-drain") === "true");
-  const drains = wantsDrain && (config.tracker.type === "github-issues" || config.tracker.type === "linear");
+  const drains = wantsDrain && trackerSupportsCiDrain(config.tracker.type);
   const missesInput = !wantsDrain && drainsQueue(config, true);
   const drainWarning =
     wantsDrain && !drains

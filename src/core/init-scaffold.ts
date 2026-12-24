@@ -28,6 +28,7 @@ import {
   type ModelPreset,
 } from "./harness-registry.ts";
 import { DEFAULT_BRANCH_PREFIX } from "./pull-evidence.ts";
+import { trackerSupportsCiDrain } from "./stack-drain.ts";
 
 export const DEFAULT_CONFIG_PATH = "sandcastle-runner.config.json";
 export const DEFAULT_WORKFLOW_PATH = ".github/workflows/sandcastle-delivery.yml";
@@ -427,7 +428,7 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
   const drainAfterMerge = options.drainAfterMerge === true;
   const deliveryWorkflow = WORKFLOW_FILE_PATTERN.exec(workflowPath)?.[1];
   if (drainAfterMerge) {
-    if (tracker !== "github-issues" && tracker !== "linear") {
+    if (!trackerSupportsCiDrain(tracker)) {
       errors.push(`Draining after a merge works only with the github-issues or linear tracker, not "${tracker}".`);
     }
     if (!includeWorkflow) errors.push("Draining after a merge needs the delivery workflow, so it cannot be combined with --no-workflow.");

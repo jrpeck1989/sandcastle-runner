@@ -198,12 +198,17 @@ export const createStackSelector = (deps: StackSelectorDeps): StackSelector => {
       return { ticket, base, head, request, resume: { kind, findings: unresolved.length > 0 ? unresolved : findings } };
     }
 
+    const reparkIfOrdinaryExhausted = (): StackCandidate => {
+      const spent = state.ordinaryFixCycles >= config.maxFixCycles ? stillExhausted(state, null, head) : null;
+      return spent === null
+        ? null
+        : repark(item, spent, `The review loop already used its ${state.ordinaryFixCycles} fix cycle(s).`);
+    };
+
     const failingChecks = pull.headSha === head ? assessPullReadiness(pull, policy.approval) : null;
     if (failingChecks?.kind === "failing-checks") {
-      const spent = state.ordinaryFixCycles >= config.maxFixCycles ? stillExhausted(state, null, head) : null;
-      if (spent !== null) {
-        return repark(item, spent, `The review loop already used its ${state.ordinaryFixCycles} fix cycle(s).`);
-      }
+      const exhausted = reparkIfOrdinaryExhausted();
+      if (exhausted !== null) return exhausted;
       const findings: readonly ReviewFinding[] = [
         {
           id: `CI-${String(pull.number)}`,
@@ -220,10 +225,8 @@ export const createStackSelector = (deps: StackSelectorDeps): StackSelector => {
     }
 
     if (!handedBack && !state.needsReview) return null;
-    const spent = state.ordinaryFixCycles >= config.maxFixCycles ? stillExhausted(state, null, head) : null;
-    if (spent !== null) {
-      return repark(item, spent, `The review loop already used its ${state.ordinaryFixCycles} fix cycle(s).`);
-    }
+    const exhausted = reparkIfOrdinaryExhausted();
+    if (exhausted !== null) return exhausted;
     const checkpoint = await checkpoints.load(repositoryId, ticket.id);
     const resumable = evaluateCheckpointResume(checkpoint, {
       repositoryId,

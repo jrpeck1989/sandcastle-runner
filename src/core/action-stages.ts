@@ -404,50 +404,43 @@ export interface PublishGuardInput {
   readonly registry?: HarnessRegistry;
 }
 
+const validateDeliveryWriteContext = (
+  input: PublishGuardInput,
+  options: { readonly jobName: string; readonly forbidLinearApiKey: boolean },
+): string[] => {
+  const registry = input.registry ?? getDefaultRegistry();
+  const problems: string[] = [];
+  for (const name of allProviderCredentialNames(registry)) {
+    if (name in input.env) {
+      problems.push(`${name} is set. ${options.jobName} must hold zero model provider credentials.`);
+    }
+  }
+  for (const name of [...REVIEW_APP_KEYS, "GITHUB_REPORT_TOKEN"]) {
+    if (name in input.env) {
+      problems.push(`${name} is set. ${options.jobName} must never hold checks-only review App credentials.`);
+    }
+  }
+  if (options.forbidLinearApiKey && "LINEAR_API_KEY" in input.env) {
+    problems.push(`LINEAR_API_KEY is set. ${options.jobName} must hold only GitHub publish credentials.`);
+  }
+  return problems;
+};
+
 /**
  * Verifies Job 3 (`Publish`) and non-tracker publish-class stage (`Stack`,
  * `Save Fix Budget`) isolation: zero model provider credentials, zero
  * checks-only review App credentials, and zero Linear API keys.
  */
-export const validatePublishContext = (input: PublishGuardInput): string[] => {
-  const registry = input.registry ?? getDefaultRegistry();
-  const problems: string[] = [];
-  for (const name of allProviderCredentialNames(registry)) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Publish job must hold zero model provider credentials.`);
-    }
-  }
-  for (const name of REVIEW_APP_KEYS) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Publish job must never hold checks-only review App credentials.`);
-    }
-  }
-  if ("LINEAR_API_KEY" in input.env) {
-    problems.push("LINEAR_API_KEY is set. Publish job must hold only GitHub publish credentials.");
-  }
-  return problems;
-};
+export const validatePublishContext = (input: PublishGuardInput): string[] =>
+  validateDeliveryWriteContext(input, { jobName: "Publish job", forbidLinearApiKey: true });
 
 /**
  * Verifies `Drain Stack Queue` isolation: Publish-class GitHub write token plus
  * optional tracker credentials (`LINEAR_API_KEY`), with zero model provider
  * credentials and zero checks-only review App credentials.
  */
-export const validateDrainContext = (input: PublishGuardInput): string[] => {
-  const registry = input.registry ?? getDefaultRegistry();
-  const problems: string[] = [];
-  for (const name of allProviderCredentialNames(registry)) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Drain Stack Queue must hold zero model provider credentials.`);
-    }
-  }
-  for (const name of [...REVIEW_APP_KEYS, "GITHUB_REPORT_TOKEN"]) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Drain Stack Queue must never hold checks-only review App credentials.`);
-    }
-  }
-  return problems;
-};
+export const validateDrainContext = (input: PublishGuardInput): string[] =>
+  validateDeliveryWriteContext(input, { jobName: "Drain Stack Queue", forbidLinearApiKey: false });
 
 export interface ReportGuardInput {
   readonly env: HostEnv;

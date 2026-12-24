@@ -309,11 +309,13 @@ describe("action-stages pure core", () => {
         env: {
           SANDCASTLE_CLAUDE_API_KEY: "",
           SANDCASTLE_REVIEW_APP_PRIVATE_KEY: "dummy-review-key",
+          GITHUB_REPORT_TOKEN: "dummy-report",
           LINEAR_API_KEY: "dummy-linear",
         },
       });
       expect(publishProblems.some((p) => p.includes("SANDCASTLE_CLAUDE_API_KEY"))).toBe(true);
       expect(publishProblems.some((p) => p.includes("SANDCASTLE_REVIEW_APP_PRIVATE_KEY"))).toBe(true);
+      expect(publishProblems.some((p) => p.includes("GITHUB_REPORT_TOKEN"))).toBe(true);
       expect(publishProblems.some((p) => p.includes("LINEAR_API_KEY"))).toBe(true);
 
       expect(

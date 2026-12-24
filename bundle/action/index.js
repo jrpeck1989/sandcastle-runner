@@ -84196,9 +84196,9 @@ var createStackSelector = (deps) => {
     const request2 = nextChangeRequest(pull, state);
     if (request2 !== null) {
       const budget = budgetOf(state, request2.id);
-      const spent2 = budget.fixCyclesRun >= maxRequestCycles ? stillExhausted(state, request2.id, head5) : null;
-      if (spent2 !== null) {
-        return repark(item, spent2, `Change request ${request2.id} already used its ${budget.fixCyclesRun} fix cycle(s).`);
+      const spent = budget.fixCyclesRun >= maxRequestCycles ? stillExhausted(state, request2.id, head5) : null;
+      if (spent !== null) {
+        return repark(item, spent, `Change request ${request2.id} already used its ${budget.fixCyclesRun} fix cycle(s).`);
       }
       const findings = findingsOfChangeRequest(request2, await deps.changeRequests.readChangeRequest(pull.number, request2.id));
       if (findings.length === 0) {
@@ -84209,12 +84209,14 @@ var createStackSelector = (deps) => {
       const unresolved = parkedFor(state, request2.id)?.findings ?? [];
       return { ticket, base, head: head5, request: request2, resume: { kind, findings: unresolved.length > 0 ? unresolved : findings } };
     }
+    const reparkIfOrdinaryExhausted = () => {
+      const spent = state.ordinaryFixCycles >= config2.maxFixCycles ? stillExhausted(state, null, head5) : null;
+      return spent === null ? null : repark(item, spent, `The review loop already used its ${state.ordinaryFixCycles} fix cycle(s).`);
+    };
     const failingChecks = pull.headSha === head5 ? assessPullReadiness(pull, policy.approval) : null;
     if (failingChecks?.kind === "failing-checks") {
-      const spent2 = state.ordinaryFixCycles >= config2.maxFixCycles ? stillExhausted(state, null, head5) : null;
-      if (spent2 !== null) {
-        return repark(item, spent2, `The review loop already used its ${state.ordinaryFixCycles} fix cycle(s).`);
-      }
+      const exhausted2 = reparkIfOrdinaryExhausted();
+      if (exhausted2 !== null) return exhausted2;
       const findings = [
         {
           id: `CI-${String(pull.number)}`,
@@ -84230,10 +84232,8 @@ var createStackSelector = (deps) => {
       return { ticket, base, head: head5, request: null, resume: { kind: "fix-first", findings } };
     }
     if (!handedBack && !state.needsReview) return null;
-    const spent = state.ordinaryFixCycles >= config2.maxFixCycles ? stillExhausted(state, null, head5) : null;
-    if (spent !== null) {
-      return repark(item, spent, `The review loop already used its ${state.ordinaryFixCycles} fix cycle(s).`);
-    }
+    const exhausted = reparkIfOrdinaryExhausted();
+    if (exhausted !== null) return exhausted;
     const checkpoint = await checkpoints.load(repositoryId, ticket.id);
     const resumable = evaluateCheckpointResume(checkpoint, {
       repositoryId,
@@ -84468,6 +84468,7 @@ var parsePlannedStackWork = (raw) => {
   if (!isNonNegativeInteger(maxFixCycles) || !isNonNegativeInteger(alreadyRun)) return null;
   return { reviewId, headSha: headSha2, maxFixCycles, alreadyRun };
 };
+var trackerSupportsCiDrain = (tracker) => tracker === "github-issues" || tracker === "linear";
 var drainsQueue = (config2, requested) => requested && config2.stack.mode === "github-native" && config2.stack.autoDrain;
 var parseDrainCount = (raw) => {
   const value2 = raw?.trim() ?? "";
@@ -84770,39 +84771,26 @@ var validateEngineerContext = (input) => {
   problems.push(...checkSandboxEnvFile(input.sandboxEnvFile, registry));
   return problems;
 };
-var validatePublishContext = (input) => {
+var validateDeliveryWriteContext = (input, options) => {
   const registry = input.registry ?? getDefaultRegistry();
   const problems = [];
   for (const name of allProviderCredentialNames(registry)) {
     if (name in input.env) {
-      problems.push(`${name} is set. Publish job must hold zero model provider credentials.`);
-    }
-  }
-  for (const name of REVIEW_APP_KEYS) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Publish job must never hold checks-only review App credentials.`);
-    }
-  }
-  if ("LINEAR_API_KEY" in input.env) {
-    problems.push("LINEAR_API_KEY is set. Publish job must hold only GitHub publish credentials.");
-  }
-  return problems;
-};
-var validateDrainContext = (input) => {
-  const registry = input.registry ?? getDefaultRegistry();
-  const problems = [];
-  for (const name of allProviderCredentialNames(registry)) {
-    if (name in input.env) {
-      problems.push(`${name} is set. Drain Stack Queue must hold zero model provider credentials.`);
+      problems.push(`${name} is set. ${options.jobName} must hold zero model provider credentials.`);
     }
   }
   for (const name of [...REVIEW_APP_KEYS, "GITHUB_REPORT_TOKEN"]) {
     if (name in input.env) {
-      problems.push(`${name} is set. Drain Stack Queue must never hold checks-only review App credentials.`);
+      problems.push(`${name} is set. ${options.jobName} must never hold checks-only review App credentials.`);
     }
+  }
+  if (options.forbidLinearApiKey && "LINEAR_API_KEY" in input.env) {
+    problems.push(`LINEAR_API_KEY is set. ${options.jobName} must hold only GitHub publish credentials.`);
   }
   return problems;
 };
+var validatePublishContext = (input) => validateDeliveryWriteContext(input, { jobName: "Publish job", forbidLinearApiKey: true });
+var validateDrainContext = (input) => validateDeliveryWriteContext(input, { jobName: "Drain Stack Queue", forbidLinearApiKey: false });
 var validateReportContext = (input) => {
   const registry = input.registry ?? getDefaultRegistry();
   const problems = [];
@@ -95005,7 +94993,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
   const drainCount = parseDrainCount(actionInput(env, DRAIN_COUNT_INPUT));
   if (!drainCount.ok) return { exitCode: 1, stdout: errorCommand(drainCount.reason), stderr: "" };
   const wantsDrain = drainsQueue(config2, actionInput(env, "stack-drain") === "true");
-  const drains = wantsDrain && (config2.tracker.type === "github-issues" || config2.tracker.type === "linear");
+  const drains = wantsDrain && trackerSupportsCiDrain(config2.tracker.type);
   const missesInput = !wantsDrain && drainsQueue(config2, true);
   const drainWarning = wantsDrain && !drains ? annotationCommand("warning", `stack.autoDrain works in GitHub Actions only with tracker.type "github-issues" or "linear", so this run delivers one ticket.`) : missesInput ? annotationCommand("warning", "stack.autoDrain is on, but the delivery workflow was not given stack-drain: true, so this run delivers one ticket. See docs/native-stacks.md.") : "";
   if (drainCount.count !== null) {
