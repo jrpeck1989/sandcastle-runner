@@ -81,8 +81,6 @@ const DEPLOY_RUN_PATTERNS: readonly RegExp[] = [
   /\baws\s+(?:s3\s+sync|cloudformation\s+deploy|ecs\s+update-service|lambda\s+update-function-code)\b/i,
 ];
 
-const SECRET_DOT_PATTERN = /\$\{\{[^}]*\bsecrets\.([A-Za-z_][A-Za-z0-9_]*)\b[^}]*\}\}/g;
-const SECRET_BRACKET_PATTERN = /\$\{\{[^}]*\bsecrets\[['"]([A-Za-z_][A-Za-z0-9_]*)['"]\][^}]*\}\}/g;
 const FULL_SHA_REF_PATTERN = /@[0-9a-f]{40}$/;
 
 interface NormalizedTriggers {
@@ -216,7 +214,7 @@ const stripOuterParens = (expr: string): string => {
         break;
       }
     }
-    if (!wrapsAll) break;
+    if (!wrapsAll || depth !== 0) break;
     current = current.slice(1, -1).trim();
   }
   return current;
@@ -276,10 +274,8 @@ const requiresMergedPullRequest = (job: Record<string, unknown>): boolean =>
 const excludesRunnerBranches = (job: Record<string, unknown>, branchPrefix: string): boolean =>
   jobRequiredConditions(job).some((condition) => {
     if (!condition.startsWith("!")) return false;
-    const match = /^startsWith\(\s*github\.head_ref\s*,\s*(?:'([^']+)'|"([^"]+)")\s*\)$/i.exec(
-      stripOuterParens(condition.slice(1)),
-    );
-    const excluded = match?.[1] ?? match?.[2];
+    const call = stripOuterParens(condition.slice(1));
+    const excluded = /^startsWith\(\s*github\.head_ref\s*,\s*'([^']+)'\s*\)$/i.exec(call)?.[1];
     // GitHub's startsWith ignores case. A shorter excluded prefix covers the runner's branches too.
     return excluded !== undefined && branchPrefix.toLowerCase().startsWith(excluded.toLowerCase());
   });
@@ -298,23 +294,53 @@ const collectStrings = (value: unknown, out: string[]): void => {
   }
 };
 
-const extractNonGithubTokenSecrets = (value: unknown): string[] => {
-  const strings: string[] = [];
-  collectStrings(value, strings);
-  const secrets = new Set<string>();
-  for (const text of strings) {
-    for (const pattern of [SECRET_DOT_PATTERN, SECRET_BRACKET_PATTERN]) {
-      pattern.lastIndex = 0;
-      for (const match of text.matchAll(pattern)) {
-        const name = match[1];
-        if (name !== undefined && name.toUpperCase() !== "GITHUB_TOKEN") {
-          secrets.add(name);
-        }
-      }
+/** The bodies of every `${{ }}` in a text. A `}}` inside a quoted string does not end an expression. */
+const expressionsIn = (text: string): string[] => {
+  const bodies: string[] = [];
+  let start = text.indexOf("${{");
+  while (start !== -1) {
+    let end = start + 3;
+    let quoted = false;
+    // An escaped quote (`''`) closes and reopens the string, so it needs no special case.
+    while (end < text.length && (quoted || !text.startsWith("}}", end))) {
+      if (text[end] === "'") quoted = !quoted;
+      end += 1;
     }
+    bodies.push(text.slice(start + 3, end));
+    start = text.indexOf("${{", end);
   }
-  return [...secrets].sort();
+  return bodies;
 };
+
+const UNNAMED_SECRETS = "all or computed names";
+
+/** Names of the secrets an expression reads, or `UNNAMED_SECRETS` for `toJSON(secrets)`, `secrets.*` and `secrets[...]`. */
+const secretsInExpression = (expression: string): string[] => {
+  // Text in a string is not a reference, except for the name in `secrets['NAME']`.
+  const code = expression.replace(/'(?:[^']|'')*'/g, (literal, offset: number) =>
+    /\bsecrets\s*\[\s*$/i.test(expression.slice(0, offset)) ? literal : "''",
+  );
+  return [
+    ...code.matchAll(/(?<![\w-]|\.\s*)secrets(?![\w-])(?:\s*\.\s*([a-z_][\w-]*)|\s*\[\s*'([^']+)'\s*\])?/gi),
+  ].map((match) => match[1] ?? match[2] ?? UNNAMED_SECRETS);
+};
+
+/** Secrets other than `GITHUB_TOKEN` that reach a job, including through the `env` and `defaults` of its workflow. */
+const extractNonGithubTokenSecrets = (job: Record<string, unknown>, workflow: Record<string, unknown>): string[] => {
+  const strings: string[] = [];
+  collectStrings([job, workflow.env, workflow.defaults], strings);
+  // An `if` is an expression even without `${{ }}`.
+  const steps: readonly unknown[] = Array.isArray(job.steps) ? job.steps : [];
+  const conditions = [job, ...steps].flatMap((owner) => (isRecord(owner) && typeof owner.if === "string" ? [owner.if] : []));
+  const names = [...strings.flatMap(expressionsIn), ...conditions].flatMap(secretsInExpression);
+  return [...new Set(names.filter((name) => name.toUpperCase() !== "GITHUB_TOKEN"))].sort();
+};
+
+/** Joins lines that end in a backslash, as a shell does. */
+const joinContinuedLines = (script: string): string => script.replace(/\\\r?\n/g, "");
+
+const isEnvironmentName = (value: unknown): boolean =>
+  value !== undefined && value !== null && !(typeof value === "string" && value.trim() === "");
 
 const describePrivilegedPermissions = (permissions: unknown): string[] => {
   if (permissions === undefined || permissions === null) return [];
@@ -343,13 +369,11 @@ interface JobRiskAssessment {
   readonly checksOutPrHead: boolean;
 }
 
-const assessJobRisk = (job: Record<string, unknown>, workflowPermissions: unknown): JobRiskAssessment => {
-  const secrets = extractNonGithubTokenSecrets(job);
-  const hasEnvironment =
-    (typeof job.environment === "string" && job.environment.trim() !== "") ||
-    (isRecord(job.environment) && typeof job.environment.name === "string" && job.environment.name.trim() !== "");
+const assessJobRisk = (job: Record<string, unknown>, workflow: Record<string, unknown>): JobRiskAssessment => {
+  const secrets = extractNonGithubTokenSecrets(job, workflow);
+  const hasEnvironment = isEnvironmentName(isRecord(job.environment) ? job.environment.name : job.environment);
 
-  const effectivePermissions = "permissions" in job ? job.permissions : workflowPermissions;
+  const effectivePermissions = "permissions" in job ? job.permissions : workflow.permissions;
   const privilegedPermissions = describePrivilegedPermissions(effectivePermissions);
 
   const deploySignals: string[] = [];
@@ -376,7 +400,7 @@ const assessJobRisk = (job: Record<string, unknown>, workflowPermissions: unknow
         }
       }
     }
-    const run = typeof rawStep.run === "string" ? rawStep.run : "";
+    const run = typeof rawStep.run === "string" ? joinContinuedLines(rawStep.run) : "";
     if (run !== "") {
       for (const pattern of DEPLOY_RUN_PATTERNS) {
         const match = pattern.exec(run);
@@ -408,17 +432,6 @@ const CODE_FETCH_RUN_PATTERN =
   /\bgit\b[^\n;|&]*\s(?:clone|fetch|pull|checkout)\b|\bgh\s+(?:repo\s+clone|pr\s+checkout)\b|\b(?:tarball|zipball)\b/i;
 const PR_HEAD_PATTERN = /github\.head_ref|pull_request\.head\b|GITHUB_HEAD_REF/i;
 
-/** Any use of the `secrets` context other than `GITHUB_TOKEN`, including `toJSON(secrets)` and computed names. */
-const referencesNonGithubTokenSecrets = (value: unknown): boolean => {
-  const strings: string[] = [];
-  collectStrings(value, strings);
-  return strings.some((text) =>
-    [...text.matchAll(/\$\{\{([\s\S]*?)\}\}/g)].some((match) =>
-      /\bsecrets\b(?!\s*\.\s*GITHUB_TOKEN\b(?!-)|\s*\[\s*['"]GITHUB_TOKEN['"]\s*\])/i.test(match[1] ?? ""),
-    ),
-  );
-};
-
 const holdsOnlyActionsWrite = (permissions: unknown): boolean =>
   isRecord(permissions) &&
   permissions.actions === "write" &&
@@ -441,10 +454,8 @@ const isPostMergeDispatchJob = (
   pullRequestConfig: unknown,
 ): boolean => {
   if (!triggersOnlyOnClosed(pullRequestConfig) || !requiresMergedPullRequest(job)) return false;
-  if (risk.hasEnvironment || risk.deploySignals.length > 0) return false;
+  if (risk.secrets.length > 0 || risk.hasEnvironment || risk.deploySignals.length > 0) return false;
   if (!holdsOnlyActionsWrite("permissions" in job ? job.permissions : workflow.permissions)) return false;
-  // `env` and `defaults` at the top of the workflow reach every job.
-  if (referencesNonGithubTokenSecrets([job, workflow.env, workflow.defaults])) return false;
   // What a reusable workflow does cannot be checked from here.
   if (job.uses !== undefined || !Array.isArray(job.steps)) return false;
   // The pull request's own branch must not decide what gets started.
@@ -458,7 +469,7 @@ const isPostMergeDispatchJob = (
     if (/checkout/i.test(uses) || uses.startsWith("./")) return false;
     const strings: string[] = [];
     collectStrings(step, strings);
-    return !strings.some((text) => CODE_FETCH_RUN_PATTERN.test(text));
+    return !strings.some((text) => CODE_FETCH_RUN_PATTERN.test(joinContinuedLines(text)));
   });
 };
 
@@ -505,7 +516,6 @@ export const auditWorkflowFile = (
 
   const rawOn = "on" in parsed ? parsed.on : parsed.true;
   const triggers = normalizeTriggers(rawOn);
-  const workflowPermissions = parsed.permissions;
   const rawJobs = isRecord(parsed.jobs) ? parsed.jobs : {};
   const jobEntries = Object.entries(rawJobs).filter((entry): entry is [string, Record<string, unknown>] => isRecord(entry[1]));
 
@@ -554,7 +564,7 @@ export const auditWorkflowFile = (
     const riskyPrTargetJobs: string[] = [];
     for (const [jobId, job] of jobEntries) {
       if (!canJobRunOnEvent(job, "pull_request_target")) continue;
-      const risk = assessJobRisk(job, workflowPermissions);
+      const risk = assessJobRisk(job, parsed);
       const reasons = summarizeRisk(risk);
       if (reasons.length > 0) {
         riskyPrTargetJobs.push(`${jobId} (${reasons.join("; ")})`);
@@ -588,7 +598,7 @@ export const auditWorkflowFile = (
     const riskyPushJobs: string[] = [];
     for (const [jobId, job] of jobEntries) {
       if (!canJobRunOnEvent(job, "push")) continue;
-      const risk = assessJobRisk(job, workflowPermissions);
+      const risk = assessJobRisk(job, parsed);
       const reasons = summarizeRisk(risk);
       if (reasons.length > 0) {
         riskyPushJobs.push(`${jobId} (${reasons.join("; ")})`);
@@ -623,7 +633,7 @@ export const auditWorkflowFile = (
     const guardedPrJobs: string[] = [];
     for (const [jobId, job] of jobEntries) {
       if (!canJobRunOnEvent(job, "pull_request")) continue;
-      const risk = assessJobRisk(job, workflowPermissions);
+      const risk = assessJobRisk(job, parsed);
       const reasons = summarizeRisk(risk);
       if (reasons.length === 0 || isPostMergeDispatchJob(job, risk, parsed, triggers.pullRequestConfig)) continue;
       const target = excludesRunnerBranches(job, branchPrefix) ? guardedPrJobs : riskyPrJobs;

@@ -325,6 +325,9 @@ describe("workflow that dispatches after a merge", () => {
     ["checks out code", { steps: [{ uses: "actions/checkout@v4" }, dispatchStep] }],
     ["clones code in a script", { steps: [{ run: "gh repo clone example/repo" }] }],
     ["fetches code in a script", { steps: [{ run: "git init && git fetch origin main" }] }],
+    ["clones code across a line continuation", { steps: [{ run: "git \\\n  clone https://example.com/repo.git" }] }],
+    ["clones code across a CRLF line continuation", { steps: [{ run: "git \\\r\n  clone https://example.com/repo.git" }] }],
+    ["deploys across a line continuation", { steps: [{ run: "terraform \\\n  apply" }] }],
     ["runs a local action", { steps: [{ uses: "./.github/actions/start" }] }],
     ["calls a reusable workflow", { steps: undefined, uses: "example/repo/.github/workflows/start.yml@v1" }],
     ["uses a secret", { steps: [{ ...dispatchStep, env: { GH_TOKEN: "${{ secrets.PAT }}" } }] }],
@@ -335,12 +338,24 @@ describe("workflow that dispatches after a merge", () => {
     ["runs a deploy command", { steps: [{ run: "terraform apply -auto-approve" }] }],
     ["has a deployment environment", { environment: "production" }],
     ["has a named deployment environment", { environment: { name: "production" } }],
+    ["has a numeric deployment environment", { environment: 123 }],
+    ["has a numeric named deployment environment", { environment: { name: 123 } }],
+    ["reads a secret in its condition", { if: "github.event.pull_request.merged && secrets.PAT != ''" }],
+    ["reads a secret in a step condition", { steps: [{ ...dispatchStep, if: "startsWith(secrets.ADMIN_TOKEN, 'ghp_')" }] }],
+    ["hides a secret behind quoted braces", { env: { BODY: `\${{ format('{{"token":"{0}"}}', secrets.PAT) }}` } }],
+    ["inherits more permissions", { permissions: undefined }, { permissions: { contents: "read", actions: "write" } }],
+    ["inherits every permission", { permissions: undefined }, { permissions: "write-all" }],
     ["can write contents", { permissions: { actions: "write", contents: "write" } }],
     ["can write pull requests", { permissions: { actions: "write", "pull-requests": "write" } }],
     ["can write everything", { permissions: "write-all" }],
     ["starts the pull request's branch", { steps: [{ run: 'gh workflow run x.yml --ref "$REF"' }], env: { REF: "${{ github.head_ref }}" } }],
   ])("still fails when a merged-only job %s", (_name, job, workflow) => {
     expect(auditPullRequest(closedWorkflow(mergedJob(job), workflow))).toEqual(UNSAFE);
+  });
+
+  it("accepts actions: write inherited from the workflow", () => {
+    const workflow = closedWorkflow(mergedJob({ permissions: undefined }), { permissions: { actions: "write" } });
+    expect(auditPullRequest(workflow)).toEqual([]);
   });
 
   it("accepts GITHUB_TOKEN from the secrets context", () => {
@@ -369,7 +384,6 @@ describe("pull_request workflow that skips the runner's branches", () => {
 
   it.each([
     "!startsWith(github.head_ref, 'factory/')",
-    '!startsWith(github.head_ref, "factory/")',
     "${{ !startsWith(github.head_ref, 'factory/') }}",
     "(!startsWith( github.head_ref , 'factory/' ))",
     "!(startsWith(github.head_ref, 'factory/'))",
@@ -396,6 +410,9 @@ describe("pull_request workflow that skips the runner's branches", () => {
     "!startsWith(github.head_ref, 'factory/') == false",
     "!(startsWith(github.head_ref, 'factory/') && github.actor == 'x')",
     "!startsWith(github.base_ref, 'factory/')",
+    // Expressions have no double-quoted strings.
+    '!startsWith(github.head_ref, "factory/")',
+    "(!startsWith(github.head_ref, 'factory/') && (github.actor == 'x')",
     "!startsWith(github.head_ref, 'other/')",
     "!startsWith(github.head_ref, 'factory/issue-1')",
     "${{ !startsWith(github.head_ref, 'factory/') }} && true",
@@ -421,5 +438,86 @@ describe("pull_request workflow that skips the runner's branches", () => {
     const harmless = { "runs-on": "ubuntu-24.04", steps: [{ run: "npm test" }] };
     expect(auditPullRequest(previewWorkflow({ guarded, harmless }))).toEqual(GUARDED);
     expect(auditPullRequest(previewWorkflow({ guarded, unguarded: previewJob() }))).toEqual(UNSAFE);
+  });
+});
+
+describe("secret detection", () => {
+  const job = (overrides: Yaml = {}): Yaml => ({ "runs-on": "ubuntu-24.04", steps: [{ run: "npm test" }], ...overrides });
+  const workflow = (jobs: Yaml, overrides: Yaml = {}): Yaml => ({
+    on: { pull_request: null },
+    permissions: { contents: "read" },
+    jobs,
+    ...overrides,
+  });
+  const auditValue = (value: string): string[] => auditPullRequest(workflow({ test: job({ env: { VALUE: value } }) }));
+
+  it.each([
+    "${{ secrets.PAT }}",
+    "${{ secrets['PAT'] }}",
+    "${{ secrets . PAT }}",
+    "${{ SECRETS.PAT }}",
+    "${{ secrets.GITHUB_TOKEN_2 }}",
+    "${{ secrets.PAT || secrets.GITHUB_TOKEN }}",
+    "${{ secrets.GITHUB_TOKEN || secrets.PAT }}",
+    "${{ secrets['PAT'] || secrets['GITHUB_TOKEN'] }}",
+    "${{ secrets.GITHUB_TOKEN }} ${{ secrets.PAT }}",
+    "${{ format('{0}', secrets.PAT) }}",
+    "${{ format('it''s }} {0}', secrets.PAT) }}",
+    `\${{ format('{{"token":"{0}"}}', secrets.PAT) }}`,
+    "it's ${{ secrets.PAT }}",
+    "${{ toJSON(secrets) }}",
+    "${{ secrets.* }}",
+    "${{ secrets[github.event.action] }}",
+    "${{ secrets[format('{0}', 'PAT')] }}",
+  ])("finds the secret in %s", (value) => {
+    expect(auditValue(value)).toEqual(UNSAFE);
+  });
+
+  it.each([
+    "${{ secrets.GITHUB_TOKEN }}",
+    "${{ secrets['GITHUB_TOKEN'] }}",
+    "${{ secrets.github_token }}",
+    "${{ github.token }}",
+    "secrets.PAT",
+    "${{ github.actor }} reads secrets.PAT",
+    "${{ format('secrets.PAT {0}', github.actor) }}",
+    "${{ needs.scan.outputs.secrets }}",
+    "${{ inputs.my-secrets }}",
+  ])("finds no secret in %s", (value) => {
+    expect(auditValue(value)).toEqual([]);
+  });
+
+  it.each<[string, Yaml]>([
+    ["a job condition", { if: "startsWith(secrets.ADMIN_TOKEN, 'ghp_')" }],
+    ["a wrapped job condition", { if: "${{ secrets.PAT != '' }}" }],
+    ["a step condition", { steps: [{ if: "secrets.PAT != ''", run: "npm test" }] }],
+  ])("finds a secret in %s", (_name, overrides) => {
+    expect(auditPullRequest(workflow({ test: job(overrides) }))).toEqual(UNSAFE);
+  });
+
+  it("does not flag a condition that reads only GITHUB_TOKEN or mentions secrets in a string", () => {
+    expect(auditPullRequest(workflow({ test: job({ if: "secrets.GITHUB_TOKEN != '' && github.actor != 'secrets.PAT'" }) }))).toEqual([]);
+  });
+
+  it("names every secret that a job reads", () => {
+    const content = stringifyYaml(workflow({ test: job({ env: { A: "${{ secrets.B || secrets.A }}", C: "${{ toJSON(secrets) }}" } }) }));
+    expect(auditWorkflowFile({ path: "pr.yml", content })[0]?.message).toContain("exposes secrets (A, B, all or computed names)");
+  });
+
+  it.each([
+    ["env", { env: { DEPLOY_TOKEN: "${{ secrets.DEPLOY_TOKEN }}" } }],
+    ["defaults", { defaults: { run: { shell: "bash -c '${{ secrets.DEPLOY_TOKEN }}' {0}" } } }],
+  ])("counts a secret in the workflow's %s against every job, so one unguarded job fails", (_name, shared) => {
+    const guard = { if: "!startsWith(github.head_ref, 'factory/')" };
+    expect(auditPullRequest(workflow({ preview: job(guard), lint: job() }, shared))).toEqual(UNSAFE);
+    expect(auditPullRequest(workflow({ preview: job(guard), lint: job(guard) }, shared))).toEqual(GUARDED);
+  });
+
+  it("applies to push and pull_request_target workflows too", () => {
+    const env = { TOKEN: "${{ secrets.PAT || secrets.GITHUB_TOKEN }}" };
+    expect(auditPullRequest(workflow({ test: job() }, { on: "push", env }))).toEqual(["fail DOCTOR_WORKFLOW_UNSAFE_PUSH"]);
+    expect(auditPullRequest(workflow({ test: job() }, { on: "pull_request_target", env }))).toEqual([
+      "fail DOCTOR_WORKFLOW_UNSAFE_PR_TARGET",
+    ]);
   });
 });
