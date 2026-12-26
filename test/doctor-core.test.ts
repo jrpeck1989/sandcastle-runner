@@ -91,6 +91,27 @@ describe("runDoctorAudit (pure core)", () => {
     expect(json.summary.fail).toBe(0);
   });
 
+  it("checks pull_request guards against the runner's branch prefix", () => {
+    const guarded = {
+      path: ".github/workflows/preview.yml",
+      content: [
+        "on: pull_request",
+        "jobs:",
+        "  preview:",
+        "    if: \"!startsWith(github.head_ref, 'bots/')\"",
+        "    runs-on: ubuntu-24.04",
+        "    steps:",
+        "      - run: ./preview.sh",
+        "        env:",
+        "          TOKEN: ${{ secrets.PREVIEW_TOKEN }}",
+      ].join("\n"),
+    };
+    const custom = runDoctorAudit(makeHealthyInput({ workflows: [guarded], branchPrefix: "bots/" }));
+    expect(custom.summary).toMatchObject({ fail: 0, warn: 1 });
+    expect(custom.findings.some((f) => f.code === "DOCTOR_WORKFLOW_GUARDED_PR_SECRETS")).toBe(true);
+    expect(runDoctorAudit(makeHealthyInput({ workflows: [guarded] })).summary.fail).toBe(1);
+  });
+
   it("flags missing config, forbidden .factory/ config files, and disabled distinct reviewer invariant", () => {
     const missing = runDoctorAudit(
       makeHealthyInput({

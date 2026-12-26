@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli, runCliAsync } from "../src/cli/index.ts";
+import { auditRepository } from "../src/adapters/doctor-repo.ts";
 import type { DoctorReport } from "../src/core/doctor.ts";
 
 interface FakeBranchApiOptions {
@@ -144,6 +145,30 @@ describe("CLI doctor subcommand", () => {
     expect(report.summary.fail).toBe(0);
     expect(report.summary.warn).toBe(0);
     expect(report.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_OK")).toBe(true);
+  });
+
+  it("passes a custom runner branch prefix on to the workflow audit", async () => {
+    const dir = makeTempDir();
+    writeHealthyFixture(dir);
+    writeFileSync(
+      join(dir, ".github", "workflows", "preview.yml"),
+      [
+        "on: pull_request",
+        "jobs:",
+        "  preview:",
+        "    if: ${{ !startsWith(github.head_ref, 'bots/') }}",
+        "    runs-on: ubuntu-24.04",
+        "    environment: preview",
+        "    steps:",
+        "      - run: ./preview.sh",
+      ].join("\n"),
+    );
+    const statusOf = async (options: { readonly branchPrefix?: string }) => {
+      const report = await auditRepository({ rootDir: dir, env: {}, offline: true, profile: "local", ...options });
+      return report.findings.filter((f) => f.location === ".github/workflows/preview.yml").map((f) => f.status);
+    };
+    expect(await statusOf({ branchPrefix: "bots/" })).toEqual(["warn"]);
+    expect(await statusOf({})).toEqual(["fail"]);
   });
 
   it("accepts strict repository rulesets when classic branch protection returns 404", async () => {

@@ -40,6 +40,8 @@ export interface AuditRepositoryOptions {
   readonly repo?: string;
   readonly profile?: DoctorProfile;
   readonly offline?: boolean;
+  /** Runner branch prefix, if you override `QueuePolicy.branchPrefix`. */
+  readonly branchPrefix?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetchFn?: typeof fetch;
   readonly checkBranchProtection?: BranchProtectionChecker;
@@ -208,6 +210,7 @@ export const auditRepository = async (options: AuditRepositoryOptions): Promise<
     gitignoreContent,
     hostEnv: env,
     workflows,
+    branchPrefix: options.branchPrefix,
     dockerfile,
     branchProtection,
     runtimeAvailable,

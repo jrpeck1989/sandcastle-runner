@@ -90,6 +90,14 @@ Replace the placeholder release SHA in `.github/workflows/sandcastle-delivery.ym
 sandcastle-runner doctor
 ```
 
+`doctor` fails if a `pull_request` workflow gives a job secrets, write access or a deployment, because the runner's own pull requests would run it. If you need such a job for your team's pull requests, skip the runner's branches in the `if` of every privileged job:
+
+```yaml
+if: ${{ !startsWith(github.head_ref, 'factory/') }}
+```
+
+`doctor` then warns instead of failing. The guard is safe only while the delivery GitHub App does **not** hold `workflows: write`, because an agent that can edit workflow files can remove it.
+
 Preview the queue locally with a read-only token:
 
 ```sh

@@ -151,6 +151,8 @@ export interface DoctorAuditInput {
   readonly gitignoreContent?: string | undefined;
   readonly hostEnv: Readonly<Record<string, string | undefined>>;
   readonly workflows: readonly WorkflowFileInput[];
+  /** Runner branch prefix, if the queue policy overrides the default. */
+  readonly branchPrefix?: string | undefined;
   readonly dockerfile?: DockerfileInput | undefined;
   readonly branchProtection: BranchProtectionSnapshot;
   readonly runtimeAvailable?: boolean | undefined;
@@ -892,7 +894,12 @@ export const runDoctorAudit = (input: DoctorAuditInput): DoctorReport => {
   auditCredentials(input, config, findings);
 
   const defaultBranch = input.branchProtection.kind === "checked" ? input.branchProtection.defaultBranch : "main";
-  findings.push(...auditWorkflows(input.workflows, { defaultBranch }));
+  findings.push(
+    ...auditWorkflows(input.workflows, {
+      defaultBranch,
+      ...(input.branchPrefix !== undefined ? { branchPrefix: input.branchPrefix } : {}),
+    }),
+  );
   findings.push(...evaluateBranchProtection(input.branchProtection));
   auditContainer(input, config, findings);
 
