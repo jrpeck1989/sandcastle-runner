@@ -293,6 +293,12 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
 
   const ciAllowUnprotected = options.allowUnprotectedDefaultBranch === true;
   const allowUnprotectedDefaultBranch = allowsUnprotectedDefaultBranchInCi(config, ciAllowUnprotected);
+  const effectiveDefaultBranch =
+    options.defaultBranch !== undefined && options.defaultBranch.trim() !== ""
+      ? options.defaultBranch.trim()
+      : profile === "ci"
+        ? "main"
+        : undefined;
 
   const startProblems = liveStartProblems({
     profile,
@@ -302,16 +308,15 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
     activeHarnesses,
     registry: config.registry,
     expectedConfirmation: DEFAULT_LIVE_CONFIRMATION,
-    ...(options.defaultBranch !== undefined ? { defaultBranch: options.defaultBranch } : {}),
+    ...(effectiveDefaultBranch !== undefined ? { defaultBranch: effectiveDefaultBranch } : {}),
     allowUnprotectedDefaultBranch,
     ...(options.confirmation !== undefined ? { confirmationInput: options.confirmation } : {}),
     ...(sandboxEnvFile !== undefined ? { sandboxEnvFile } : {}),
   });
   if (
     profile === "ci" &&
-    startProblems.length > 0 &&
     config.allowUnprotectedDefaultBranch !== ciAllowUnprotected &&
-    options.env.GITHUB_REF_PROTECTED !== "true"
+    startProblems.some((problem) => problem.includes("GITHUB_REF_PROTECTED=true"))
   ) {
     startProblems.push(
       "Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND --allow-unprotected-default-branch (or workflow input allow-unprotected-default-branch: true).",
@@ -324,7 +329,7 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
   const unprotectedWarning =
     profile === "ci" && allowUnprotectedDefaultBranch && options.env.GITHUB_REF_PROTECTED !== "true"
       ? formatUnprotectedBranchWarning({
-          defaultBranch: options.defaultBranch ?? "main",
+          defaultBranch: effectiveDefaultBranch ?? "main",
           ...(options.env.GITHUB_REPOSITORY !== undefined ? { repositoryId: options.env.GITHUB_REPOSITORY } : {}),
           stageLabel: "Live Preflight",
           reasons: [

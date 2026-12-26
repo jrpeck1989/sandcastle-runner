@@ -292,5 +292,42 @@ describe("CLI preflight subcommand", () => {
     );
     expect(debugOn.exitCode).toBe(1);
     expect(debugOn.stdout).toContain("RUNNER_DEBUG=1");
+
+    // 6. Omitting --default-branch on CLI or passing empty default-branch: "" to action STILL rejects refs/heads/evil!
+    const cliOmittedDefaultBranch = await runCli(
+      [
+        "preflight",
+        "--mode",
+        "live",
+        "--profile",
+        "ci",
+        "--check",
+        "missing-access",
+        "--allow-unprotected-default-branch",
+        "--confirm",
+        "run live preflight",
+        "--json",
+      ],
+      dir,
+      { ...baseCiEnv, GITHUB_REF: "refs/heads/evil" },
+    );
+    expect(cliOmittedDefaultBranch.exitCode).toBe(1);
+    expect(cliOmittedDefaultBranch.stdout).toContain("refs/heads/main");
+
+    const actionEmptyDefaultBranch = await runActionStage({
+      cwd: dir,
+      env: {
+        ...baseCiEnv,
+        GITHUB_REF: "refs/heads/evil",
+        INPUT_STAGE: "preflight",
+        INPUT_MODE: "live",
+        INPUT_CHECK: "missing-access",
+        "INPUT_DEFAULT-BRANCH": "",
+        "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true",
+        INPUT_CONFIRM: "run live preflight",
+      },
+    });
+    expect(actionEmptyDefaultBranch.exitCode).toBe(1);
+    expect(actionEmptyDefaultBranch.stdout).toContain("refs/heads/main");
   });
 });

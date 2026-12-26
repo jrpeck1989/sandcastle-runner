@@ -339,13 +339,15 @@ export const validatePlanClaimContext = (input: PlanClaimGuardInput): string[] =
     if (input.allowUnprotectedDefaultBranch !== true && input.env.GITHUB_REF_PROTECTED !== "true") {
       problems.push("Live Plan & Claim requires a protected branch (GITHUB_REF_PROTECTED=true).");
     }
-    if (input.defaultBranch !== undefined && input.defaultBranch.trim() !== "") {
-      const expectedRef = `refs/heads/${input.defaultBranch.trim()}`;
-      if (input.env.GITHUB_REF !== expectedRef) {
-        problems.push(
-          `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "${expectedRef}".`,
-        );
-      }
+    const expectedDefaultBranch =
+      input.defaultBranch !== undefined && input.defaultBranch.trim() !== ""
+        ? input.defaultBranch.trim()
+        : "main";
+    const expectedRef = `refs/heads/${expectedDefaultBranch}`;
+    if (input.env.GITHUB_REF !== expectedRef) {
+      problems.push(
+        `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "${expectedRef}".`,
+      );
     }
     if (input.env.RUNNER_DEBUG === "1") {
       problems.push("Debug logging (RUNNER_DEBUG=1) must be off during live Plan & Claim.");
@@ -385,11 +387,15 @@ export const formatUnprotectedBranchWarning = (input: UnprotectedBranchWarningIn
     .map((reason) => sanitise(reason, secrets, 500).replace(/\s+/g, " ").trim())
     .filter((reason) => reason !== "");
   const detail = cleanReasons.join(" ");
+  const hasUnverifiableAutoMerge = cleanReasons.some((reason) => /allow_auto_merge/i.test(reason));
+  const autoMergeGuidance = hasUnverifiableAutoMerge
+    ? "verify allow_auto_merge is disabled in repository settings"
+    : "keep allow_auto_merge disabled";
   const text =
     `Unprotected default branch opt-out is active in ${stageLabel} for "${target}" ` +
     `(allowUnprotectedDefaultBranch: true + allow-unprotected-default-branch: true). ` +
     `${detail} ` +
-    `GitHub is not enforcing Main Branch protection on "${input.defaultBranch}"; keep allow_auto_merge disabled and restore branch protection when available.`;
+    `GitHub is not enforcing Main Branch protection on "${input.defaultBranch}"; ${autoMergeGuidance} and restore branch protection when available.`;
 
   const lines = [
     `> [!WARNING]`,
@@ -398,7 +404,7 @@ export const formatUnprotectedBranchWarning = (input: UnprotectedBranchWarningIn
     `> Running against \`${target}\` with both \`allowUnprotectedDefaultBranch: true\` and \`allow-unprotected-default-branch: true\`.`,
     ...(cleanReasons.length > 0 ? [">", ...cleanReasons.map((reason) => `> - ${reason}`)] : []),
     `>`,
-    `> Human-only merge enforcement on \`${input.defaultBranch}\` is not verified by GitHub. Keep \`allow_auto_merge\` disabled, restrict who can push to \`${input.defaultBranch}\`, and re-enable Main Branch protection when your repository supports it.`,
+    `> Human-only merge enforcement on \`${input.defaultBranch}\` is not verified by GitHub. ${hasUnverifiableAutoMerge ? "Verify `allow_auto_merge` is disabled in repository settings" : "Keep `allow_auto_merge` disabled"}, restrict who can push to \`${input.defaultBranch}\`, and re-enable Main Branch protection when your repository supports it.`,
     "",
   ];
   return {

@@ -98,13 +98,13 @@ Some repositories cannot enable GitHub branch protection or rulesets (for exampl
 **What changes when both are enabled:**
 
 - `Plan & Claim` and live CI `preflight` skip the `GITHUB_REF_PROTECTED === "true"` check.
-- Missing or HTTP 403 branch protection findings are downgraded from hard failures to prominent warning annotations (`::warning::`) and GitHub Actions run-summary warnings (`GITHUB_STEP_SUMMARY`).
-- `sandcastle-runner doctor` downgrades missing/403/weak branch protection findings from `fail` to `warn` whenever `allowUnprotectedDefaultBranch: true` is set, noting that CI also requires `allow-unprotected-default-branch: true`.
+- Missing, plan/permission HTTP 403, and partial/weak branch protection findings are downgraded from hard failures to prominent warning annotations (`::warning::`) and GitHub Actions run-summary warnings (`GITHUB_STEP_SUMMARY`) in `Plan & Claim` (rate-limit 403s and non-403 API errors still fail closed).
+- `sandcastle-runner doctor` downgrades missing, plan/permission HTTP 403, and partial/weak branch protection findings from `fail` to `warn` whenever `allowUnprotectedDefaultBranch: true` is set, noting that CI also requires `allow-unprotected-default-branch: true`.
 
 **What remains strictly enforced (trade-offs and hard guardrails):**
 
-- **Allow auto-merge remains forbidden:** Whenever repository metadata is readable and `allow_auto_merge` is `true`, `Plan & Claim` and `doctor` still hard-fail.
-- **Branch, event, actor, and debug guards remain enforced:** Live runs still require `GITHUB_REF === refs/heads/<default-branch>`, an allowed trigger event (`workflow_dispatch`, `schedule`, or `workflow_call`), a valid `GITHUB_ACTOR`, `RUNNER_DEBUG !== "1"`, and strict per-job secret isolation.
+- **Allow auto-merge remains forbidden:** Whenever repository metadata is readable and `allow_auto_merge` is `true`, `Plan & Claim` and `doctor` still hard-fail. If GitHub omits `allow_auto_merge` for a read-only token, `doctor` and `Plan & Claim` surface an explicit warning stating that auto-merge status could not be verified rather than silently assuming it is disabled.
+- **Branch, event, actor, and debug guards remain enforced:** Live runs still require `GITHUB_REF === refs/heads/<default-branch>` (verified against GitHub's reported `default_branch` in `Plan & Claim`), an allowed trigger event (`workflow_dispatch`, `schedule`, or `workflow_call`), a valid `GITHUB_ACTOR`, `RUNNER_DEBUG !== "1"`, and strict per-job secret isolation.
 - **Zero direct pushes to the Main Branch:** `Publish` still refuses to push directly to the **Main Branch** or base branch; all work lands on `factory/issue-*` branches via **Runner PR**s.
 - **Accepted risk:** Without GitHub branch protection or rulesets, GitHub itself does not prevent collaborators or admins from pushing directly to the **Main Branch**, force-pushing, deleting it, or merging without review. Restrict write access to the **Main Branch**, keep `allow_auto_merge` disabled, and remove both opt-out flags once branch protection is available.
 

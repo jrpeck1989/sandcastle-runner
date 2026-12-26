@@ -96,9 +96,14 @@ export const liveStartProblems = (input: LiveStartInput): string[] => {
         `GITHUB_REPOSITORY "${input.env.GITHUB_REPOSITORY ?? ""}" does not match expected repository "${input.expectedRepository}".`,
       );
     }
-    if (input.defaultBranch !== undefined && input.env.GITHUB_REF !== `refs/heads/${input.defaultBranch}`) {
+    const expectedDefaultBranch =
+      input.defaultBranch !== undefined && input.defaultBranch.trim() !== ""
+        ? input.defaultBranch.trim()
+        : "main";
+    const expectedRef = `refs/heads/${expectedDefaultBranch}`;
+    if (input.env.GITHUB_REF !== expectedRef) {
       problems.push(
-        `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "refs/heads/${input.defaultBranch}".`,
+        `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "${expectedRef}".`,
       );
     }
     if (input.env.RUNNER_DEBUG === "1") {

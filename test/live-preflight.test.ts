@@ -159,6 +159,22 @@ describe("live preflight start guards and trusted workflow verifier", () => {
 
       const debugOn = startOptedIn(scheduledEnv({ GITHUB_REF_PROTECTED: "false", RUNNER_DEBUG: "1" }));
       expect(debugOn.some((p) => p.includes("Debug logging"))).toBe(true);
+
+      // Even when defaultBranch is omitted or blank, CI live preflight still enforces refs/heads/main.
+      for (const defaultBranch of [undefined, "", "   "] as const) {
+        const omittedBranchProblems = liveStartProblems({
+          profile: "ci",
+          env: scheduledEnv({ GITHUB_REF_PROTECTED: "false", GITHUB_REF: "refs/heads/evil" }),
+          check: "live",
+          ...(defaultBranch !== undefined ? { defaultBranch } : {}),
+          allowUnprotectedDefaultBranch: true,
+          requireVerifiedModels: false,
+          activeHarnesses: ["claude-code"],
+          registry,
+          sandboxEnvFile: undefined,
+        });
+        expect(omittedBranchProblems.some((p) => p.includes("refs/heads/main"))).toBe(true);
+      }
     });
   });
 

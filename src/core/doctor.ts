@@ -64,6 +64,7 @@ export type DoctorReasonCode =
   | "DOCTOR_BRANCH_PROTECTION_DELETION_ALLOWED"
   | "DOCTOR_BRANCH_PROTECTION_STALE_REVIEWS"
   | "DOCTOR_AUTO_MERGE_ENABLED"
+  | "DOCTOR_AUTO_MERGE_UNVERIFIABLE"
   | "DOCTOR_BRANCH_PROTECTION_UNREADABLE"
   | "DOCTOR_BRANCH_PROTECTION_NO_TOKEN"
   | "DOCTOR_BRANCH_PROTECTION_SKIPPED_OFFLINE"
@@ -119,12 +120,14 @@ export interface BranchRulesetSummary {
   readonly hasBypassActors: boolean;
 }
 
+export type AutoMergeSetting = boolean | "unknown";
+
 export type BranchProtectionSnapshot =
   | {
       readonly kind: "checked";
       readonly repo: string;
       readonly defaultBranch: string;
-      readonly allowAutoMerge: boolean;
+      readonly allowAutoMerge: AutoMergeSetting;
       readonly classic: ClassicBranchProtection | null;
       readonly rulesets: readonly BranchRulesetSummary[];
     }
@@ -134,7 +137,11 @@ export type BranchProtectionSnapshot =
       readonly status: number;
       readonly message: string;
       readonly defaultBranch?: string;
-      readonly allowAutoMerge?: boolean;
+      readonly allowAutoMerge?: AutoMergeSetting;
+      /** True when the HTTP error was a GitHub rate-limit response (never downgraded). */
+      readonly rateLimited?: boolean;
+      /** Where the API read failed; failures reading repository metadata itself are never downgraded. */
+      readonly scope?: "repo" | "branch-protection";
     }
   | { readonly kind: "missing-token"; readonly reason: string }
   | { readonly kind: "skipped-offline" }
@@ -571,6 +578,32 @@ const auditCredentials = (
   }
 };
 
+const RATE_LIMIT_MESSAGE_PATTERN = /\brate limit\b|\bsecondary rate limit\b|\babuse detection\b/i;
+
+const autoMergeFindingFor = (repo: string, allowAutoMerge: AutoMergeSetting | undefined): DoctorFinding | undefined => {
+  if (allowAutoMerge === true) {
+    return {
+      id: "branch-protection.auto-merge",
+      category: "branch-protection",
+      status: "fail",
+      code: "DOCTOR_AUTO_MERGE_ENABLED",
+      message: `Repository "${repo}" has "Allow auto-merge" enabled, which weakens strictly human-initiated merges.`,
+      remediation: 'Disable "Allow auto-merge" in GitHub repository settings.',
+    };
+  }
+  if (allowAutoMerge === "unknown") {
+    return {
+      id: "branch-protection.auto-merge-unverifiable",
+      category: "branch-protection",
+      status: "warn",
+      code: "DOCTOR_AUTO_MERGE_UNVERIFIABLE",
+      message: `Repository "${repo}" metadata omitted \`allow_auto_merge\`, so auto-merge status could not be verified with the current token's permissions.`,
+      remediation: 'Verify "Allow auto-merge" is disabled in GitHub repository settings (or audit with a token that exposes repository settings).',
+    };
+  }
+  return undefined;
+};
+
 /** Evaluates a GitHub default branch protection snapshot for strictly human-only merges. */
 export const evaluateBranchProtection = (
   snapshot: BranchProtectionSnapshot,
@@ -625,17 +658,16 @@ export const evaluateBranchProtection = (
 
   if (snapshot.kind === "unreadable") {
     const unreadableFindings: DoctorFinding[] = [];
-    if (snapshot.allowAutoMerge === true) {
-      unreadableFindings.push({
-        id: "branch-protection.auto-merge",
-        category: "branch-protection",
-        status: "fail",
-        code: "DOCTOR_AUTO_MERGE_ENABLED",
-        message: `Repository "${snapshot.repo}" has "Allow auto-merge" enabled, which weakens strictly human-initiated merges.`,
-        remediation: 'Disable "Allow auto-merge" in GitHub repository settings.',
-      });
+    const autoMergeFinding = autoMergeFindingFor(snapshot.repo, snapshot.allowAutoMerge);
+    if (autoMergeFinding !== undefined) {
+      unreadableFindings.push(autoMergeFinding);
     }
-    const downgrade403 = allowUnprotected && snapshot.status === 403;
+    const isRateLimited = snapshot.rateLimited === true || RATE_LIMIT_MESSAGE_PATTERN.test(snapshot.message);
+    const downgrade403 =
+      allowUnprotected &&
+      snapshot.status === 403 &&
+      snapshot.scope !== "repo" &&
+      !isRateLimited;
     unreadableFindings.push({
       id: "branch-protection.unreadable",
       category: "branch-protection",
@@ -646,7 +678,9 @@ export const evaluateBranchProtection = (
         : `Failed to read default-branch protection for "${snapshot.repo}" (HTTP ${snapshot.status}): ${snapshot.message}`,
       remediation: downgrade403
         ? "Enable default-branch protection (or grant the token administration:read access) and remove `allowUnprotectedDefaultBranch` when your repository supports it."
-        : "Grant the audit token read access to repository administration / branch protection settings and retry.",
+        : isRateLimited
+          ? "Wait for the GitHub API rate limit to reset and retry."
+          : "Grant the audit token read access to repository administration / branch protection settings and retry.",
     });
     return unreadableFindings;
   }
@@ -662,15 +696,9 @@ export const evaluateBranchProtection = (
     });
   };
 
-  if (snapshot.allowAutoMerge) {
-    findings.push({
-      id: "branch-protection.auto-merge",
-      category: "branch-protection",
-      status: "fail",
-      code: "DOCTOR_AUTO_MERGE_ENABLED",
-      message: `Repository "${snapshot.repo}" has "Allow auto-merge" enabled, which weakens strictly human-initiated merges.`,
-      remediation: 'Disable "Allow auto-merge" in GitHub repository settings.',
-    });
+  const autoMergeFinding = autoMergeFindingFor(snapshot.repo, snapshot.allowAutoMerge);
+  if (autoMergeFinding !== undefined) {
+    findings.push(autoMergeFinding);
   }
 
   const hasClassic = snapshot.classic !== null;
@@ -783,7 +811,9 @@ export const evaluateBranchProtection = (
   const hasBlockingOrDowngradedFinding = findings.some(
     (finding) =>
       finding.status === "fail" ||
-      (finding.status === "warn" && finding.code !== "DOCTOR_BRANCH_PROTECTION_STALE_REVIEWS"),
+      (finding.status === "warn" &&
+        finding.code !== "DOCTOR_BRANCH_PROTECTION_STALE_REVIEWS" &&
+        finding.code !== "DOCTOR_AUTO_MERGE_UNVERIFIABLE"),
   );
   if (!hasBlockingOrDowngradedFinding) {
     findings.push({
@@ -791,11 +821,30 @@ export const evaluateBranchProtection = (
       category: "branch-protection",
       status: "pass",
       code: "DOCTOR_BRANCH_PROTECTION_OK",
-      message: `Default branch "${target}" enforces human-only PR merges with auto-merge, bypass, force-push, and deletion blocked.`,
+      message:
+        snapshot.allowAutoMerge === "unknown"
+          ? `Default branch "${target}" enforces human-only PR merges with bypass, force-push, and deletion blocked (allow_auto_merge was omitted by GitHub and could not be verified with this token).`
+          : `Default branch "${target}" enforces human-only PR merges with auto-merge, bypass, force-push, and deletion blocked.`,
     });
   }
 
   return findings;
+};
+
+/**
+ * Returns true only when `snapshot` fails under strict branch-protection rules
+ * AND enabling `allowUnprotectedDefaultBranch` would eliminate every failure
+ * (false for `allow_auto_merge: true`, rate limits, 5xx/401, or repo-read failures).
+ */
+export const isOptOutEligibleBranchProtectionFailure = (snapshot: BranchProtectionSnapshot): boolean => {
+  const strictFails = evaluateBranchProtection(snapshot, { allowUnprotectedDefaultBranch: false }).filter(
+    (finding) => finding.status === "fail",
+  );
+  if (strictFails.length === 0) return false;
+  const optedInFails = evaluateBranchProtection(snapshot, { allowUnprotectedDefaultBranch: true }).filter(
+    (finding) => finding.status === "fail",
+  );
+  return optedInFails.length === 0;
 };
 
 const isUnpinnedImageRef = (image: string): boolean => {

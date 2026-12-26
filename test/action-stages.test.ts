@@ -915,6 +915,73 @@ describe("action-stages pure core", () => {
         );
         expect(autoMergeOn403.result.exitCode).toBe(1);
         expect(autoMergeOn403.result.stdout).toContain("Allow auto-merge");
+
+        // 6. Workflow input must be strictly "true" ("false", "", and "TRUE" all fail closed).
+        for (const badInput of ["false", "", "TRUE"] as const) {
+          const rejected = await runPlan(
+            { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": badInput },
+            { branchProtectionStatus: 404 },
+          );
+          expect(rejected.result.exitCode, `input=${JSON.stringify(badInput)}`).toBe(1);
+          expect(rejected.result.stdout, `input=${JSON.stringify(badInput)}`).toContain("GITHUB_REF_PROTECTED=true");
+        }
+
+        // 7. Default branch mismatch between GitHub repo metadata ("main") and default-branch input ("develop") fails closed even when opted in.
+        const defaultBranchMismatch = await runPlan(
+          {
+            "INPUT_DEFAULT-BRANCH": "develop",
+            GITHUB_REF: "refs/heads/develop",
+            GITHUB_REF_PROTECTED: "false",
+            "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true",
+          },
+          { branchProtectionStatus: 404 },
+        );
+        expect(defaultBranchMismatch.result.exitCode).toBe(1);
+        expect(defaultBranchMismatch.result.stdout).toContain('repository default branch "main" does not match default-branch input "develop"');
+
+        // 8. Rate-limit 403 and 404+500 API errors fail closed even when opted in, and never show the misleading dual-gate hint on partial opt-out.
+        const rateLimitedOptedIn = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          {
+            branchProtectionStatus: 403,
+            branchProtectionHeaders: { "x-ratelimit-remaining": "0" },
+            branchProtectionBody: { message: "Forbidden" },
+          },
+        );
+        expect(rateLimitedOptedIn.result.exitCode).toBe(1);
+        expect(rateLimitedOptedIn.result.stdout).toContain("403");
+
+        const rules500OptedIn = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 404, branchRulesStatus: 500, branchRulesBody: { message: "Internal Server Error" } },
+        );
+        expect(rules500OptedIn.result.exitCode).toBe(1);
+        expect(rules500OptedIn.result.stdout).toContain("500");
+
+        const configOnly500 = await runPlan(
+          {},
+          { branchProtectionStatus: 404, branchRulesStatus: 500, branchRulesBody: { message: "Internal Server Error" } },
+        );
+        expect(configOnly500.result.exitCode).toBe(1);
+        expect(configOnly500.result.stdout).not.toContain("BOTH allowUnprotectedDefaultBranch: true");
+
+        const configOnlyAutoMerge = await runPlan(
+          {},
+          { branchProtectionStatus: 404, allowAutoMerge: true },
+        );
+        expect(configOnlyAutoMerge.result.exitCode).toBe(1);
+        expect(configOnlyAutoMerge.result.stdout).not.toContain("BOTH allowUnprotectedDefaultBranch: true");
+
+        // 9. Omitted allow_auto_merge in repo metadata surfaces explicit warning in stdout and GITHUB_STEP_SUMMARY on opted-in runs.
+        const omittedAutoMerge = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 403, branchRulesStatus: 200, allowAutoMerge: "omit" },
+        );
+        expect(omittedAutoMerge.result.exitCode, omittedAutoMerge.result.stdout + omittedAutoMerge.result.stderr).toBe(0);
+        expect(omittedAutoMerge.result.stdout).toContain("allow_auto_merge");
+        expect(omittedAutoMerge.result.stdout).toContain("could not be verified");
+        expect(omittedAutoMerge.summary).toContain("allow_auto_merge");
+        expect(omittedAutoMerge.summary).toContain("could not be verified");
       },
     );
   });

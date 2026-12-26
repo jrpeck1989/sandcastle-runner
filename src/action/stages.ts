@@ -78,7 +78,7 @@ import {
 } from "../core/config-schema.ts";
 import type { RunTicketResult } from "../core/delivery-engine.ts";
 import { formatTicketId } from "../core/dependency-graph.ts";
-import { evaluateBranchProtection } from "../core/doctor.ts";
+import { evaluateBranchProtection, isOptOutEligibleBranchProtectionFailure } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
 import { factoryBranch, type BaseRef } from "../core/issue-branch.ts";
@@ -374,9 +374,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   if (problems.length > 0) {
     if (
       partialUnprotectedOptOut &&
-      mode === "live" &&
-      env.GITHUB_ACTIONS === "true" &&
-      env.GITHUB_REF_PROTECTED !== "true"
+      problems.some((problem) => problem.includes("GITHUB_REF_PROTECTED=true"))
     ) {
       problems.push(
         "Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND allow-unprotected-default-branch: true on the workflow call.",
@@ -454,6 +452,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     if (knownRepo === "") return failStage("Missing repository slug for Plan & Claim: set the repo input or GITHUB_REPOSITORY.");
   }
   const unprotectedReasons: string[] = [];
+  let autoMergeWarning = "";
   if (allowUnprotectedDefaultBranch && env.GITHUB_ACTIONS === "true" && env.GITHUB_REF_PROTECTED !== "true") {
     unprotectedReasons.push(
       `GITHUB_REF_PROTECTED is "${env.GITHUB_REF_PROTECTED ?? "(unset)"}" for "refs/heads/${defaultBranch}".`,
@@ -465,12 +464,23 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       repo,
       get: createGitHubReadOnlyTransport(token, fetchFn),
     });
+    const reportedDefaultBranch =
+      protection.kind === "checked"
+        ? protection.defaultBranch
+        : protection.kind === "unreadable"
+          ? protection.defaultBranch
+          : undefined;
+    if (reportedDefaultBranch !== undefined && reportedDefaultBranch !== defaultBranch) {
+      return failStage(
+        `Refused Plan & Claim: repository default branch "${reportedDefaultBranch}" does not match default-branch input "${defaultBranch}".`,
+      );
+    }
     // The same rules `doctor` enforces: required human review, no force pushes, deletions, bypasses, or auto-merge.
     const protectionFindings = evaluateBranchProtection(protection, { allowUnprotectedDefaultBranch });
     const failures = protectionFindings.filter((finding) => finding.status === "fail");
     if (failures.length > 0) {
       const partialHint =
-        partialUnprotectedOptOut && failures.some((finding) => finding.code !== "DOCTOR_AUTO_MERGE_ENABLED")
+        partialUnprotectedOptOut && isOptOutEligibleBranchProtectionFailure(protection)
           ? " Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND allow-unprotected-default-branch: true on the workflow call."
           : "";
       const detail = `${failures.map((finding) => finding.message).join(" ")}${partialHint}`;
@@ -486,9 +496,14 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
           unprotectedReasons.push(finding.message);
         }
       }
+    } else {
+      const unverifiable = protectionFindings.find((finding) => finding.code === "DOCTOR_AUTO_MERGE_UNVERIFIABLE");
+      if (unverifiable !== undefined) {
+        autoMergeWarning = annotationCommand("warning", unverifiable.message);
+      }
     }
   }
-  let unprotectedWarning = "";
+  let unprotectedWarning = autoMergeWarning;
   if (unprotectedReasons.length > 0) {
     const formatted = formatUnprotectedBranchWarning({
       defaultBranch,
@@ -497,7 +512,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
       reasons: unprotectedReasons,
       secrets: secretValuesFrom(env),
     });
-    unprotectedWarning = formatted.annotation;
+    unprotectedWarning = `${formatted.annotation}${autoMergeWarning}`;
     writeRunSummary(formatted.markdown, { env });
   }
 
@@ -1239,7 +1254,7 @@ const runPreflightStage = async ({ cwd, env }: ActionContext): Promise<CliResult
   const scenario = actionInput(env, "scenario");
   const check = actionInput(env, "check");
   const confirm = actionInput(env, "confirm");
-  const defaultBranch = actionInput(env, "default-branch");
+  const defaultBranch = actionInput(env, "default-branch") ?? "main";
   const allowUnprotectedDefaultBranch = actionInput(env, "allow-unprotected-default-branch") === "true";
   const requireVerifiedModelsRaw = actionInput(env, "require-verified-models");
   const requireVerifiedModels =
@@ -1254,7 +1269,7 @@ const runPreflightStage = async ({ cwd, env }: ActionContext): Promise<CliResult
     ...(scenario !== undefined ? { scenario } : {}),
     ...(check !== undefined ? { check } : {}),
     ...(confirm !== undefined ? { confirmation: confirm } : {}),
-    ...(defaultBranch !== undefined ? { defaultBranch } : {}),
+    defaultBranch,
     ...(allowUnprotectedDefaultBranch ? { allowUnprotectedDefaultBranch: true } : {}),
     ...(requireVerifiedModels !== undefined ? { requireVerifiedModels } : {}),
   });

@@ -12057,10 +12057,16 @@ var assertApiUrl = (url3, apiBase) => {
 };
 var parseResponse = async (response) => {
   const link3 = response.headers.get("link");
+  const rateLimitRemaining = response.headers.get("x-ratelimit-remaining");
+  const retryAfter = response.headers.get("retry-after");
   const text3 = await response.text();
   return {
     status: response.status,
-    headers: link3 === null ? {} : { link: link3 },
+    headers: {
+      ...link3 === null ? {} : { link: link3 },
+      ...rateLimitRemaining === null ? {} : { rateLimitRemaining },
+      ...retryAfter === null ? {} : { retryAfter }
+    },
     body: text3 === "" ? null : JSON.parse(text3)
   };
 };
@@ -12195,10 +12201,18 @@ var parseBranchRulesets = (body) => {
     }
   ];
 };
+var RATE_LIMIT_PATTERN = /\brate limit\b|\bsecondary rate limit\b|\babuse detection\b/i;
 var responseErrorMessage = (body, fallback) => {
   const message = stringField(asRecord(body), "message");
   return message ?? fallback;
 };
+var isRateLimitResponse = (resp) => {
+  if (resp.status === 429) return true;
+  if (resp.headers.rateLimitRemaining === "0") return true;
+  if (resp.headers.retryAfter !== void 0 && resp.headers.retryAfter.trim() !== "") return true;
+  return RATE_LIMIT_PATTERN.test(responseErrorMessage(resp.body, ""));
+};
+var isHardApiError = (resp) => resp.status !== 200 && resp.status !== 404 && (resp.status !== 403 || isRateLimitResponse(resp));
 var readGitHubBranchProtection = async (options) => {
   const apiBase = (options.apiBase ?? GITHUB_API_BASE).replace(/\/+$/, "");
   const repoPath = `${apiBase}/repos/${options.repo}`;
@@ -12208,6 +12222,8 @@ var readGitHubBranchProtection = async (options) => {
       kind: "unreadable",
       repo: options.repo,
       status: repoResp.status,
+      scope: "repo",
+      rateLimited: isRateLimitResponse(repoResp),
       message: responseErrorMessage(repoResp.body, `Failed to read repository metadata for ${options.repo}.`)
     };
   }
@@ -12217,27 +12233,73 @@ var readGitHubBranchProtection = async (options) => {
       kind: "unreadable",
       repo: options.repo,
       status: 200,
+      scope: "repo",
       message: "Repository metadata did not include a default_branch."
     };
   }
-  const allowAutoMerge = repoResp.body.allow_auto_merge === true;
+  const allowAutoMerge = typeof repoResp.body.allow_auto_merge === "boolean" ? repoResp.body.allow_auto_merge : "unknown";
   const encodedBranch = encodeURIComponent(defaultBranch);
   const protectionResp = await options.get(`${repoPath}/branches/${encodedBranch}/protection`);
   const rulesResp = await options.get(`${repoPath}/rules/branches/${encodedBranch}`);
-  const classic = protectionResp.status === 200 ? parseClassicProtection(protectionResp.body) : null;
-  const rulesets = rulesResp.status === 200 ? parseBranchRulesets(rulesResp.body) : [];
-  const protectionForbidden = protectionResp.status !== 200 && protectionResp.status !== 404;
-  const rulesForbidden = rulesResp.status !== 200 && rulesResp.status !== 404;
-  if (protectionForbidden && (rulesForbidden || rulesets.length === 0)) {
+  if (isHardApiError(protectionResp)) {
     return {
       kind: "unreadable",
       repo: options.repo,
       status: protectionResp.status,
+      scope: "branch-protection",
+      rateLimited: isRateLimitResponse(protectionResp),
       defaultBranch,
       allowAutoMerge,
       message: responseErrorMessage(
         protectionResp.body,
         `GitHub returned HTTP ${protectionResp.status} while inspecting branch protection.`
+      )
+    };
+  }
+  if (isHardApiError(rulesResp)) {
+    return {
+      kind: "unreadable",
+      repo: options.repo,
+      status: rulesResp.status,
+      scope: "branch-protection",
+      rateLimited: isRateLimitResponse(rulesResp),
+      defaultBranch,
+      allowAutoMerge,
+      message: responseErrorMessage(
+        rulesResp.body,
+        `GitHub returned HTTP ${rulesResp.status} while inspecting repository branch rulesets.`
+      )
+    };
+  }
+  const classic = protectionResp.status === 200 ? parseClassicProtection(protectionResp.body) : null;
+  const rulesets = rulesResp.status === 200 ? parseBranchRulesets(rulesResp.body) : [];
+  if (protectionResp.status === 403 && rulesets.length === 0) {
+    return {
+      kind: "unreadable",
+      repo: options.repo,
+      status: 403,
+      scope: "branch-protection",
+      rateLimited: false,
+      defaultBranch,
+      allowAutoMerge,
+      message: responseErrorMessage(
+        protectionResp.body,
+        "GitHub returned HTTP 403 while inspecting branch protection."
+      )
+    };
+  }
+  if (rulesResp.status === 403 && classic === null) {
+    return {
+      kind: "unreadable",
+      repo: options.repo,
+      status: 403,
+      scope: "branch-protection",
+      rateLimited: false,
+      defaultBranch,
+      allowAutoMerge,
+      message: responseErrorMessage(
+        rulesResp.body,
+        "GitHub returned HTTP 403 while inspecting repository branch rulesets."
       )
     };
   }
@@ -16217,13 +16279,12 @@ var validatePlanClaimContext = (input) => {
     if (input.allowUnprotectedDefaultBranch !== true && input.env.GITHUB_REF_PROTECTED !== "true") {
       problems.push("Live Plan & Claim requires a protected branch (GITHUB_REF_PROTECTED=true).");
     }
-    if (input.defaultBranch !== void 0 && input.defaultBranch.trim() !== "") {
-      const expectedRef = `refs/heads/${input.defaultBranch.trim()}`;
-      if (input.env.GITHUB_REF !== expectedRef) {
-        problems.push(
-          `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "${expectedRef}".`
-        );
-      }
+    const expectedDefaultBranch = input.defaultBranch !== void 0 && input.defaultBranch.trim() !== "" ? input.defaultBranch.trim() : "main";
+    const expectedRef = `refs/heads/${expectedDefaultBranch}`;
+    if (input.env.GITHUB_REF !== expectedRef) {
+      problems.push(
+        `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "${expectedRef}".`
+      );
     }
     if (input.env.RUNNER_DEBUG === "1") {
       problems.push("Debug logging (RUNNER_DEBUG=1) must be off during live Plan & Claim.");
@@ -16237,7 +16298,9 @@ var formatUnprotectedBranchWarning = (input) => {
   const target = input.repositoryId !== void 0 && input.repositoryId.trim() !== "" ? `${input.repositoryId}@${input.defaultBranch}` : input.defaultBranch;
   const cleanReasons = input.reasons.map((reason) => sanitise(reason, secrets, 500).replace(/\s+/g, " ").trim()).filter((reason) => reason !== "");
   const detail = cleanReasons.join(" ");
-  const text3 = `Unprotected default branch opt-out is active in ${stageLabel} for "${target}" (allowUnprotectedDefaultBranch: true + allow-unprotected-default-branch: true). ${detail} GitHub is not enforcing Main Branch protection on "${input.defaultBranch}"; keep allow_auto_merge disabled and restore branch protection when available.`;
+  const hasUnverifiableAutoMerge = cleanReasons.some((reason) => /allow_auto_merge/i.test(reason));
+  const autoMergeGuidance = hasUnverifiableAutoMerge ? "verify allow_auto_merge is disabled in repository settings" : "keep allow_auto_merge disabled";
+  const text3 = `Unprotected default branch opt-out is active in ${stageLabel} for "${target}" (allowUnprotectedDefaultBranch: true + allow-unprotected-default-branch: true). ${detail} GitHub is not enforcing Main Branch protection on "${input.defaultBranch}"; ${autoMergeGuidance} and restore branch protection when available.`;
   const lines = [
     `> [!WARNING]`,
     `> **Unprotected Main Branch opt-out is active (${stageLabel})**`,
@@ -16245,7 +16308,7 @@ var formatUnprotectedBranchWarning = (input) => {
     `> Running against \`${target}\` with both \`allowUnprotectedDefaultBranch: true\` and \`allow-unprotected-default-branch: true\`.`,
     ...cleanReasons.length > 0 ? [">", ...cleanReasons.map((reason) => `> - ${reason}`)] : [],
     `>`,
-    `> Human-only merge enforcement on \`${input.defaultBranch}\` is not verified by GitHub. Keep \`allow_auto_merge\` disabled, restrict who can push to \`${input.defaultBranch}\`, and re-enable Main Branch protection when your repository supports it.`,
+    `> Human-only merge enforcement on \`${input.defaultBranch}\` is not verified by GitHub. ${hasUnverifiableAutoMerge ? "Verify `allow_auto_merge` is disabled in repository settings" : "Keep `allow_auto_merge` disabled"}, restrict who can push to \`${input.defaultBranch}\`, and re-enable Main Branch protection when your repository supports it.`,
     ""
   ];
   return {
@@ -16586,9 +16649,11 @@ var liveStartProblems = (input) => {
         `GITHUB_REPOSITORY "${input.env.GITHUB_REPOSITORY ?? ""}" does not match expected repository "${input.expectedRepository}".`
       );
     }
-    if (input.defaultBranch !== void 0 && input.env.GITHUB_REF !== `refs/heads/${input.defaultBranch}`) {
+    const expectedDefaultBranch = input.defaultBranch !== void 0 && input.defaultBranch.trim() !== "" ? input.defaultBranch.trim() : "main";
+    const expectedRef = `refs/heads/${expectedDefaultBranch}`;
+    if (input.env.GITHUB_REF !== expectedRef) {
       problems.push(
-        `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "refs/heads/${input.defaultBranch}".`
+        `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "${expectedRef}".`
       );
     }
     if (input.env.RUNNER_DEBUG === "1") {
@@ -85003,6 +85068,7 @@ var runPreflightCommand = async (options) => {
   ];
   const ciAllowUnprotected = options.allowUnprotectedDefaultBranch === true;
   const allowUnprotectedDefaultBranch = allowsUnprotectedDefaultBranchInCi(config2, ciAllowUnprotected);
+  const effectiveDefaultBranch = options.defaultBranch !== void 0 && options.defaultBranch.trim() !== "" ? options.defaultBranch.trim() : profile === "ci" ? "main" : void 0;
   const startProblems = liveStartProblems({
     profile,
     env: options.env,
@@ -85011,12 +85077,12 @@ var runPreflightCommand = async (options) => {
     activeHarnesses,
     registry: config2.registry,
     expectedConfirmation: DEFAULT_LIVE_CONFIRMATION,
-    ...options.defaultBranch !== void 0 ? { defaultBranch: options.defaultBranch } : {},
+    ...effectiveDefaultBranch !== void 0 ? { defaultBranch: effectiveDefaultBranch } : {},
     allowUnprotectedDefaultBranch,
     ...options.confirmation !== void 0 ? { confirmationInput: options.confirmation } : {},
     ...sandboxEnvFile !== void 0 ? { sandboxEnvFile } : {}
   });
-  if (profile === "ci" && startProblems.length > 0 && config2.allowUnprotectedDefaultBranch !== ciAllowUnprotected && options.env.GITHUB_REF_PROTECTED !== "true") {
+  if (profile === "ci" && config2.allowUnprotectedDefaultBranch !== ciAllowUnprotected && startProblems.some((problem) => problem.includes("GITHUB_REF_PROTECTED=true"))) {
     startProblems.push(
       "Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND --allow-unprotected-default-branch (or workflow input allow-unprotected-default-branch: true)."
     );
@@ -85025,7 +85091,7 @@ var runPreflightCommand = async (options) => {
     return formatRefusal("live", startProblems, secrets, asJson);
   }
   const unprotectedWarning = profile === "ci" && allowUnprotectedDefaultBranch && options.env.GITHUB_REF_PROTECTED !== "true" ? formatUnprotectedBranchWarning({
-    defaultBranch: options.defaultBranch ?? "main",
+    defaultBranch: effectiveDefaultBranch ?? "main",
     ...options.env.GITHUB_REPOSITORY !== void 0 ? { repositoryId: options.env.GITHUB_REPOSITORY } : {},
     stageLabel: "Live Preflight",
     reasons: [
@@ -93699,6 +93765,30 @@ var import_yaml = __toESM(require_dist(), 1);
 
 // src/core/doctor.ts
 var ONE_GIB = 1024 * 1024 * 1024;
+var RATE_LIMIT_MESSAGE_PATTERN = /\brate limit\b|\bsecondary rate limit\b|\babuse detection\b/i;
+var autoMergeFindingFor = (repo, allowAutoMerge) => {
+  if (allowAutoMerge === true) {
+    return {
+      id: "branch-protection.auto-merge",
+      category: "branch-protection",
+      status: "fail",
+      code: "DOCTOR_AUTO_MERGE_ENABLED",
+      message: `Repository "${repo}" has "Allow auto-merge" enabled, which weakens strictly human-initiated merges.`,
+      remediation: 'Disable "Allow auto-merge" in GitHub repository settings.'
+    };
+  }
+  if (allowAutoMerge === "unknown") {
+    return {
+      id: "branch-protection.auto-merge-unverifiable",
+      category: "branch-protection",
+      status: "warn",
+      code: "DOCTOR_AUTO_MERGE_UNVERIFIABLE",
+      message: `Repository "${repo}" metadata omitted \`allow_auto_merge\`, so auto-merge status could not be verified with the current token's permissions.`,
+      remediation: 'Verify "Allow auto-merge" is disabled in GitHub repository settings (or audit with a token that exposes repository settings).'
+    };
+  }
+  return void 0;
+};
 var evaluateBranchProtection = (snapshot, options = {}) => {
   const allowUnprotected = options.allowUnprotectedDefaultBranch === true;
   const ciHint = options.includeCiWorkflowHint === true ? " CI runs also require setting `allow-unprotected-default-branch: true` on the `.github/workflows/delivery.yml` call (or `--allow-unprotected-default-branch` for CI live preflight)." : "";
@@ -93741,24 +93831,19 @@ var evaluateBranchProtection = (snapshot, options = {}) => {
   }
   if (snapshot.kind === "unreadable") {
     const unreadableFindings = [];
-    if (snapshot.allowAutoMerge === true) {
-      unreadableFindings.push({
-        id: "branch-protection.auto-merge",
-        category: "branch-protection",
-        status: "fail",
-        code: "DOCTOR_AUTO_MERGE_ENABLED",
-        message: `Repository "${snapshot.repo}" has "Allow auto-merge" enabled, which weakens strictly human-initiated merges.`,
-        remediation: 'Disable "Allow auto-merge" in GitHub repository settings.'
-      });
+    const autoMergeFinding2 = autoMergeFindingFor(snapshot.repo, snapshot.allowAutoMerge);
+    if (autoMergeFinding2 !== void 0) {
+      unreadableFindings.push(autoMergeFinding2);
     }
-    const downgrade403 = allowUnprotected && snapshot.status === 403;
+    const isRateLimited = snapshot.rateLimited === true || RATE_LIMIT_MESSAGE_PATTERN.test(snapshot.message);
+    const downgrade403 = allowUnprotected && snapshot.status === 403 && snapshot.scope !== "repo" && !isRateLimited;
     unreadableFindings.push({
       id: "branch-protection.unreadable",
       category: "branch-protection",
       status: downgrade403 ? "warn" : "fail",
       code: "DOCTOR_BRANCH_PROTECTION_UNREADABLE",
       message: downgrade403 ? `Failed to read default-branch protection for "${snapshot.repo}" (HTTP ${snapshot.status}): ${snapshot.message}.${optOutRiskSuffix}` : `Failed to read default-branch protection for "${snapshot.repo}" (HTTP ${snapshot.status}): ${snapshot.message}`,
-      remediation: downgrade403 ? "Enable default-branch protection (or grant the token administration:read access) and remove `allowUnprotectedDefaultBranch` when your repository supports it." : "Grant the audit token read access to repository administration / branch protection settings and retry."
+      remediation: downgrade403 ? "Enable default-branch protection (or grant the token administration:read access) and remove `allowUnprotectedDefaultBranch` when your repository supports it." : isRateLimited ? "Wait for the GitHub API rate limit to reset and retry." : "Grant the audit token read access to repository administration / branch protection settings and retry."
     });
     return unreadableFindings;
   }
@@ -93772,15 +93857,9 @@ var evaluateBranchProtection = (snapshot, options = {}) => {
       message: allowUnprotected ? `${finding.message}${optOutRiskSuffix}` : finding.message
     });
   };
-  if (snapshot.allowAutoMerge) {
-    findings.push({
-      id: "branch-protection.auto-merge",
-      category: "branch-protection",
-      status: "fail",
-      code: "DOCTOR_AUTO_MERGE_ENABLED",
-      message: `Repository "${snapshot.repo}" has "Allow auto-merge" enabled, which weakens strictly human-initiated merges.`,
-      remediation: 'Disable "Allow auto-merge" in GitHub repository settings.'
-    });
+  const autoMergeFinding = autoMergeFindingFor(snapshot.repo, snapshot.allowAutoMerge);
+  if (autoMergeFinding !== void 0) {
+    findings.push(autoMergeFinding);
   }
   const hasClassic = snapshot.classic !== null;
   const hasRulesets = snapshot.rulesets.length > 0;
@@ -93885,7 +93964,7 @@ var evaluateBranchProtection = (snapshot, options = {}) => {
     }
   }
   const hasBlockingOrDowngradedFinding = findings.some(
-    (finding) => finding.status === "fail" || finding.status === "warn" && finding.code !== "DOCTOR_BRANCH_PROTECTION_STALE_REVIEWS"
+    (finding) => finding.status === "fail" || finding.status === "warn" && finding.code !== "DOCTOR_BRANCH_PROTECTION_STALE_REVIEWS" && finding.code !== "DOCTOR_AUTO_MERGE_UNVERIFIABLE"
   );
   if (!hasBlockingOrDowngradedFinding) {
     findings.push({
@@ -93893,10 +93972,20 @@ var evaluateBranchProtection = (snapshot, options = {}) => {
       category: "branch-protection",
       status: "pass",
       code: "DOCTOR_BRANCH_PROTECTION_OK",
-      message: `Default branch "${target}" enforces human-only PR merges with auto-merge, bypass, force-push, and deletion blocked.`
+      message: snapshot.allowAutoMerge === "unknown" ? `Default branch "${target}" enforces human-only PR merges with bypass, force-push, and deletion blocked (allow_auto_merge was omitted by GitHub and could not be verified with this token).` : `Default branch "${target}" enforces human-only PR merges with auto-merge, bypass, force-push, and deletion blocked.`
     });
   }
   return findings;
+};
+var isOptOutEligibleBranchProtectionFailure = (snapshot) => {
+  const strictFails = evaluateBranchProtection(snapshot, { allowUnprotectedDefaultBranch: false }).filter(
+    (finding) => finding.status === "fail"
+  );
+  if (strictFails.length === 0) return false;
+  const optedInFails = evaluateBranchProtection(snapshot, { allowUnprotectedDefaultBranch: true }).filter(
+    (finding) => finding.status === "fail"
+  );
+  return optedInFails.length === 0;
 };
 
 // src/core/plan-claim-summary.ts
@@ -95082,7 +95171,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     registry: config2.registry
   });
   if (problems.length > 0) {
-    if (partialUnprotectedOptOut && mode === "live" && env.GITHUB_ACTIONS === "true" && env.GITHUB_REF_PROTECTED !== "true") {
+    if (partialUnprotectedOptOut && problems.some((problem) => problem.includes("GITHUB_REF_PROTECTED=true"))) {
       problems.push(
         "Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND allow-unprotected-default-branch: true on the workflow call."
       );
@@ -95149,6 +95238,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
     if (knownRepo === "") return failStage("Missing repository slug for Plan & Claim: set the repo input or GITHUB_REPOSITORY.");
   }
   const unprotectedReasons = [];
+  let autoMergeWarning = "";
   if (allowUnprotectedDefaultBranch && env.GITHUB_ACTIONS === "true" && env.GITHUB_REF_PROTECTED !== "true") {
     unprotectedReasons.push(
       `GITHUB_REF_PROTECTED is "${env.GITHUB_REF_PROTECTED ?? "(unset)"}" for "refs/heads/${defaultBranch}".`
@@ -95160,10 +95250,16 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       repo,
       get: createGitHubReadOnlyTransport(token, fetchFn)
     });
+    const reportedDefaultBranch = protection.kind === "checked" ? protection.defaultBranch : protection.kind === "unreadable" ? protection.defaultBranch : void 0;
+    if (reportedDefaultBranch !== void 0 && reportedDefaultBranch !== defaultBranch) {
+      return failStage(
+        `Refused Plan & Claim: repository default branch "${reportedDefaultBranch}" does not match default-branch input "${defaultBranch}".`
+      );
+    }
     const protectionFindings = evaluateBranchProtection(protection, { allowUnprotectedDefaultBranch });
     const failures3 = protectionFindings.filter((finding) => finding.status === "fail");
     if (failures3.length > 0) {
-      const partialHint = partialUnprotectedOptOut && failures3.some((finding) => finding.code !== "DOCTOR_AUTO_MERGE_ENABLED") ? " Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND allow-unprotected-default-branch: true on the workflow call." : "";
+      const partialHint = partialUnprotectedOptOut && isOptOutEligibleBranchProtectionFailure(protection) ? " Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND allow-unprotected-default-branch: true on the workflow call." : "";
       const detail = `${failures3.map((finding) => finding.message).join(" ")}${partialHint}`;
       return {
         exitCode: 1,
@@ -95178,9 +95274,14 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
           unprotectedReasons.push(finding.message);
         }
       }
+    } else {
+      const unverifiable = protectionFindings.find((finding) => finding.code === "DOCTOR_AUTO_MERGE_UNVERIFIABLE");
+      if (unverifiable !== void 0) {
+        autoMergeWarning = annotationCommand("warning", unverifiable.message);
+      }
     }
   }
-  let unprotectedWarning = "";
+  let unprotectedWarning = autoMergeWarning;
   if (unprotectedReasons.length > 0) {
     const formatted = formatUnprotectedBranchWarning({
       defaultBranch,
@@ -95189,7 +95290,7 @@ var runPlanClaimStage = async ({ cwd, env, fetchFn }) => {
       reasons: unprotectedReasons,
       secrets: secretValuesFrom(env)
     });
-    unprotectedWarning = formatted.annotation;
+    unprotectedWarning = `${formatted.annotation}${autoMergeWarning}`;
     writeRunSummary(formatted.markdown, { env });
   }
   const policy = deliveryQueuePolicy(config2, env);
@@ -95818,7 +95919,7 @@ var runPreflightStage = async ({ cwd, env }) => {
   const scenario = actionInput(env, "scenario");
   const check2 = actionInput(env, "check");
   const confirm = actionInput(env, "confirm");
-  const defaultBranch = actionInput(env, "default-branch");
+  const defaultBranch = actionInput(env, "default-branch") ?? "main";
   const allowUnprotectedDefaultBranch = actionInput(env, "allow-unprotected-default-branch") === "true";
   const requireVerifiedModelsRaw = actionInput(env, "require-verified-models");
   const requireVerifiedModels = requireVerifiedModelsRaw === void 0 ? void 0 : requireVerifiedModelsRaw === "true";
@@ -95831,7 +95932,7 @@ var runPreflightStage = async ({ cwd, env }) => {
     ...scenario !== void 0 ? { scenario } : {},
     ...check2 !== void 0 ? { check: check2 } : {},
     ...confirm !== void 0 ? { confirmation: confirm } : {},
-    ...defaultBranch !== void 0 ? { defaultBranch } : {},
+    defaultBranch,
     ...allowUnprotectedDefaultBranch ? { allowUnprotectedDefaultBranch: true } : {},
     ...requireVerifiedModels !== void 0 ? { requireVerifiedModels } : {}
   });

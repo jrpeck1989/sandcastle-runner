@@ -9,7 +9,7 @@ import type { DoctorReport } from "../src/core/doctor.ts";
 interface FakeBranchApiOptions {
   readonly repo?: string;
   readonly defaultBranch?: string;
-  readonly allowAutoMerge?: boolean;
+  readonly allowAutoMerge?: boolean | "omit";
   readonly protectionStatus?: number;
   readonly protectionBody?: unknown;
   readonly rulesStatus?: number;
@@ -33,7 +33,7 @@ const createBranchProtectionDouble = (options: FakeBranchApiOptions = {}) => {
           JSON.stringify({
             full_name: repo,
             default_branch: defaultBranch,
-            allow_auto_merge: options.allowAutoMerge ?? false,
+            ...(options.allowAutoMerge === "omit" ? {} : { allow_auto_merge: options.allowAutoMerge ?? false }),
           }),
           { status: 200 },
         ),
@@ -441,5 +441,28 @@ describe("CLI doctor subcommand", () => {
     const autoMergeReport = JSON.parse(autoMergeRes.stdout) as DoctorReport;
     expect(autoMergeReport.ok).toBe(false);
     expect(autoMergeReport.findings.some((f) => f.code === "DOCTOR_AUTO_MERGE_ENABLED" && f.status === "fail")).toBe(true);
+
+    // Omitted allow_auto_merge in repo metadata surfaces an explicit DOCTOR_AUTO_MERGE_UNVERIFIABLE warning.
+    const omittedAutoMergeApi = createBranchProtectionDouble({
+      allowAutoMerge: "omit",
+      protectionStatus: 403,
+      protectionBody: { message: "Upgrade to GitHub Pro" },
+      rulesStatus: 200,
+      rulesBody: [],
+    });
+    const omittedRes = await runCliAsync(["doctor", "--profile", "ci", "--repo", omittedAutoMergeApi.repo, "--json"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "test-readonly-audit-token" },
+      fetchFn: omittedAutoMergeApi.fetchFn,
+      checkRuntime: () => Promise.resolve(true),
+    });
+    expect(omittedRes.exitCode).toBe(0);
+    const omittedReport = JSON.parse(omittedRes.stdout) as DoctorReport;
+    expect(omittedReport.ok).toBe(true);
+    expect(
+      omittedReport.findings.some(
+        (f) => f.code === "DOCTOR_AUTO_MERGE_UNVERIFIABLE" && f.status === "warn" && f.message.includes("could not be verified"),
+      ),
+    ).toBe(true);
   });
 });

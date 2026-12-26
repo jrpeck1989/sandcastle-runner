@@ -12,7 +12,11 @@ export const GITHUB_PER_PAGE = 100;
 
 export interface GitHubResponse {
   readonly status: number;
-  readonly headers: { readonly link?: string };
+  readonly headers: {
+    readonly link?: string;
+    readonly rateLimitRemaining?: string;
+    readonly retryAfter?: string;
+  };
   readonly body: unknown;
 }
 
@@ -45,10 +49,16 @@ const assertApiUrl = (url: string, apiBase: string): void => {
 
 const parseResponse = async (response: Response): Promise<GitHubResponse> => {
   const link = response.headers.get("link");
+  const rateLimitRemaining = response.headers.get("x-ratelimit-remaining");
+  const retryAfter = response.headers.get("retry-after");
   const text = await response.text();
   return {
     status: response.status,
-    headers: link === null ? {} : { link },
+    headers: {
+      ...(link === null ? {} : { link }),
+      ...(rateLimitRemaining === null ? {} : { rateLimitRemaining }),
+      ...(retryAfter === null ? {} : { retryAfter }),
+    },
     body: text === "" ? null : (JSON.parse(text) as unknown),
   };
 };
