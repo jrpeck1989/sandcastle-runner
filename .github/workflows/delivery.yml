@@ -177,7 +177,7 @@ jobs:
       - name: Mint short-lived Plan & Claim GitHub App token (read + issues:write only)
         if: inputs.mode == 'live'
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
           private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
@@ -2720,7 +2720,7 @@ jobs:
       - name: Mint short-lived Publish GitHub App token (contents + PR + issues only, NEVER checks)
         if: inputs.mode == 'live'
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
           private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
@@ -2811,7 +2811,7 @@ jobs:
       - name: Mint short-lived Report GitHub App token (checks:write + PR read ONLY)
         if: inputs.mode == 'live'
         id: review-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SANDCASTLE_REVIEW_APP_CLIENT_ID }}
           private-key: ${{ secrets.SANDCASTLE_REVIEW_APP_PRIVATE_KEY }}
@@ -2911,7 +2911,7 @@ jobs:
       - name: Mint short-lived Save Fix Budget GitHub App token (contents:write ONLY)
         if: inputs.mode == 'live'
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
           private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
@@ -3002,7 +3002,7 @@ jobs:
         id: app-token
         # Without a token the next step fails with the ticket and label to set by hand.
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
           private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
@@ -3068,7 +3068,7 @@ jobs:
       - name: Mint short-lived Drain GitHub App token (Publish's writes + check reads, NEVER checks or actions write)
         if: inputs.mode == 'live'
         id: app-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
           private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
@@ -3139,7 +3139,7 @@ jobs:
         id: app-token
         # Without a token the next step fails and names the App permission to add.
         continue-on-error: true
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ secrets.SANDCASTLE_APP_CLIENT_ID }}
           private-key: ${{ secrets.SANDCASTLE_APP_PRIVATE_KEY }}
