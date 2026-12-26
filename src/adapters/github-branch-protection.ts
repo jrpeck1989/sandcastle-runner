@@ -129,6 +129,8 @@ export const readGitHubBranchProtection = async (
       kind: "unreadable",
       repo: options.repo,
       status: protectionResp.status,
+      defaultBranch,
+      allowAutoMerge,
       message: responseErrorMessage(
         protectionResp.body,
         `GitHub returned HTTP ${protectionResp.status} while inspecting branch protection.`,

@@ -68,13 +68,45 @@ Every **Engineer** job runs with `permissions: {}` and zero GitHub credentials.
 
 ## Main Branch protection
 
-Before live `Plan & Claim` claims a `github-issues` ticket (and during `sandcastle-runner doctor`), the runner audits the **Main Branch** via classic branch protection or repository rulesets and refuses to run unless human-only merges are enforced:
+Before live `Plan & Claim` claims a ticket (for both `github-issues` and `linear`) and during `sandcastle-runner doctor`, the runner audits the **Main Branch** via classic branch protection or repository rulesets and fails closed unless human-only merges are enforced:
 
 - At least **1 required approving pull request review**.
 - **No bypasses** (`enforce_admins` enabled and no pull request bypass allowances or ruleset bypass actors).
 - **Force pushes and branch deletions blocked**.
 - **Allow auto-merge disabled** in repository settings.
 - Dismissing stale approvals on new commits is recommended (warned by `doctor` if disabled).
+
+### Opting out on repositories without branch protection
+
+Some repositories cannot enable GitHub branch protection or rulesets (for example, private repositories on GitHub Free, where GitHub reports `GITHUB_REF_PROTECTED=false` and returns HTTP 403 from the branch protection API). To run unattended CI deliveries on those repositories, you must explicitly enable **both** gates:
+
+1. In `sandcastle-runner.config.json`:
+   ```json
+   {
+     "schemaVersion": 1,
+     "allowUnprotectedDefaultBranch": true
+   }
+   ```
+2. On the reusable **Delivery Workflow** call in `.github/workflows/sandcastle-delivery.yml`:
+   ```yaml
+   with:
+     allow-unprotected-default-branch: true
+   ```
+
+**Why both gates are required in CI:** Requiring both the repository config key and the workflow input ensures that neither a stray config commit on an unprotected branch nor an accidental workflow dispatch alone can disable **Main Branch** protection. Setting only one of the two still fails closed in live `Plan & Claim` and live CI `preflight`.
+
+**What changes when both are enabled:**
+
+- `Plan & Claim` and live CI `preflight` skip the `GITHUB_REF_PROTECTED === "true"` check.
+- Missing or HTTP 403 branch protection findings are downgraded from hard failures to prominent warning annotations (`::warning::`) and GitHub Actions run-summary warnings (`GITHUB_STEP_SUMMARY`).
+- `sandcastle-runner doctor` downgrades missing/403/weak branch protection findings from `fail` to `warn` whenever `allowUnprotectedDefaultBranch: true` is set, noting that CI also requires `allow-unprotected-default-branch: true`.
+
+**What remains strictly enforced (trade-offs and hard guardrails):**
+
+- **Allow auto-merge remains forbidden:** Whenever repository metadata is readable and `allow_auto_merge` is `true`, `Plan & Claim` and `doctor` still hard-fail.
+- **Branch, event, actor, and debug guards remain enforced:** Live runs still require `GITHUB_REF === refs/heads/<default-branch>`, an allowed trigger event (`workflow_dispatch`, `schedule`, or `workflow_call`), a valid `GITHUB_ACTOR`, `RUNNER_DEBUG !== "1"`, and strict per-job secret isolation.
+- **Zero direct pushes to the Main Branch:** `Publish` still refuses to push directly to the **Main Branch** or base branch; all work lands on `factory/issue-*` branches via **Runner PR**s.
+- **Accepted risk:** Without GitHub branch protection or rulesets, GitHub itself does not prevent collaborators or admins from pushing directly to the **Main Branch**, force-pushing, deleting it, or merging without review. Restrict write access to the **Main Branch**, keep `allow_auto_merge` disabled, and remove both opt-out flags once branch protection is available.
 
 ## Onboarding, stacking, and CI Drain
 

@@ -46,6 +46,12 @@ export interface LiveStartInput {
   readonly registry?: HarnessRegistry;
   readonly expectedRepository?: string;
   readonly defaultBranch?: string;
+  /**
+   * True only when BOTH `config.allowUnprotectedDefaultBranch` AND the CI
+   * workflow/CLI opt-in flag (`allow-unprotected-default-branch`) are enabled.
+   * Skips `GITHUB_REF_PROTECTED === "true"` while keeping `GITHUB_REF === refs/heads/<defaultBranch>` enforced.
+   */
+  readonly allowUnprotectedDefaultBranch?: boolean;
   readonly expectedConfirmation?: string;
   readonly confirmationInput?: string;
   readonly sandboxEnvFile?: string | undefined;
@@ -72,13 +78,17 @@ export const liveStartProblems = (input: LiveStartInput): string[] => {
     if ((input.env.SANDCASTLE_PROVIDER_MODE ?? "").trim() !== "live") {
       problems.push('SANDCASTLE_PROVIDER_MODE must be "live" for CI live preflight.');
     }
-    const isAllowedActionsRun =
+    const isAllowedEvent =
       input.env.GITHUB_ACTIONS === "true" &&
-      (LIVE_PREFLIGHT_EVENTS as readonly string[]).includes(eventName) &&
-      input.env.GITHUB_REF_PROTECTED === "true";
-    if (!isAllowedActionsRun) {
+      (LIVE_PREFLIGHT_EVENTS as readonly string[]).includes(eventName);
+    if (!isAllowedEvent) {
       problems.push(
-        "CI live preflight requires a manual workflow_dispatch or scheduled run on a protected branch.",
+        "CI live preflight requires a manual workflow_dispatch or scheduled run in GitHub Actions.",
+      );
+    }
+    if (input.allowUnprotectedDefaultBranch !== true && input.env.GITHUB_REF_PROTECTED !== "true") {
+      problems.push(
+        "CI live preflight requires a protected branch (GITHUB_REF_PROTECTED=true).",
       );
     }
     if (input.expectedRepository !== undefined && input.env.GITHUB_REPOSITORY !== input.expectedRepository) {
@@ -88,7 +98,7 @@ export const liveStartProblems = (input: LiveStartInput): string[] => {
     }
     if (input.defaultBranch !== undefined && input.env.GITHUB_REF !== `refs/heads/${input.defaultBranch}`) {
       problems.push(
-        `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match protected default branch "refs/heads/${input.defaultBranch}".`,
+        `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "refs/heads/${input.defaultBranch}".`,
       );
     }
     if (input.env.RUNNER_DEBUG === "1") {

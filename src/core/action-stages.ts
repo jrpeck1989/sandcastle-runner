@@ -20,6 +20,7 @@ import {
 import type { TicketState } from "./dependency-graph.ts";
 import type { ParentSpec, TicketComment } from "./issue-tracker.ts";
 import { isRecord } from "./primitives.ts";
+import { sanitise } from "./redaction.ts";
 import { parsePlannedStackWork, type PlannedStackWork } from "./stack-drain.ts";
 
 export const ACTION_STAGES = [
@@ -281,13 +282,29 @@ export interface PlanClaimGuardInput {
   readonly mode: RunMode;
   readonly env: HostEnv;
   readonly defaultBranch?: string;
+  /**
+   * True only when BOTH `config.allowUnprotectedDefaultBranch` AND the workflow
+   * input `allow-unprotected-default-branch` are explicitly enabled.
+   */
+  readonly allowUnprotectedDefaultBranch?: boolean;
   readonly registry?: HarnessRegistry;
 }
 
 /**
- * Verifies caller, actor, event, protected default branch, and strict secret
- * boundaries for Job 1 (`Plan & Claim`): zero provider secrets and zero
- * checks-only review App keys.
+ * Dual-gate opt-out for CI runs (`Plan & Claim` and live CI `preflight`).
+ * Requires BOTH `config.allowUnprotectedDefaultBranch === true` AND the explicit
+ * workflow/CLI opt-in flag so neither a stray config edit on an unprotected
+ * branch nor an accidental workflow dispatch alone disables Main Branch protection.
+ */
+export const allowsUnprotectedDefaultBranchInCi = (
+  config: Pick<ResolvedRunnerConfig, "allowUnprotectedDefaultBranch">,
+  workflowOrCliOptIn: boolean,
+): boolean => config.allowUnprotectedDefaultBranch && workflowOrCliOptIn;
+
+/**
+ * Verifies caller, actor, event, protected default branch (unless dual opt-out
+ * is active), and strict secret boundaries for Job 1 (`Plan & Claim`): zero
+ * provider secrets and zero checks-only review App keys.
  */
 export const validatePlanClaimContext = (input: PlanClaimGuardInput): string[] => {
   const registry = input.registry ?? getDefaultRegistry();
@@ -319,14 +336,14 @@ export const validatePlanClaimContext = (input: PlanClaimGuardInput): string[] =
     if (actor === "") {
       problems.push("Missing GITHUB_ACTOR: unable to verify triggering actor for Plan & Claim.");
     }
-    if (input.env.GITHUB_REF_PROTECTED !== "true") {
+    if (input.allowUnprotectedDefaultBranch !== true && input.env.GITHUB_REF_PROTECTED !== "true") {
       problems.push("Live Plan & Claim requires a protected branch (GITHUB_REF_PROTECTED=true).");
     }
     if (input.defaultBranch !== undefined && input.defaultBranch.trim() !== "") {
       const expectedRef = `refs/heads/${input.defaultBranch.trim()}`;
       if (input.env.GITHUB_REF !== expectedRef) {
         problems.push(
-          `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match protected default branch "${expectedRef}".`,
+          `GITHUB_REF "${input.env.GITHUB_REF ?? ""}" must match ${input.allowUnprotectedDefaultBranch === true ? "default" : "protected default"} branch "${expectedRef}".`,
         );
       }
     }
@@ -336,6 +353,59 @@ export const validatePlanClaimContext = (input: PlanClaimGuardInput): string[] =
   }
 
   return problems;
+};
+
+export interface UnprotectedBranchWarningInput {
+  readonly defaultBranch: string;
+  readonly repositoryId?: string;
+  readonly stageLabel?: string;
+  readonly reasons: readonly string[];
+  readonly secrets?: readonly string[];
+}
+
+export interface UnprotectedBranchWarning {
+  readonly text: string;
+  readonly annotation: string;
+  readonly markdown: string;
+}
+
+/**
+ * Renders a prominent warning annotation and GitHub Actions step summary block
+ * when the dual unprotected-default-branch opt-out allows a live run to proceed
+ * without verified Main Branch protection.
+ */
+export const formatUnprotectedBranchWarning = (input: UnprotectedBranchWarningInput): UnprotectedBranchWarning => {
+  const secrets = input.secrets ?? [];
+  const stageLabel = input.stageLabel ?? "Plan & Claim";
+  const target =
+    input.repositoryId !== undefined && input.repositoryId.trim() !== ""
+      ? `${input.repositoryId}@${input.defaultBranch}`
+      : input.defaultBranch;
+  const cleanReasons = input.reasons
+    .map((reason) => sanitise(reason, secrets, 500).replace(/\s+/g, " ").trim())
+    .filter((reason) => reason !== "");
+  const detail = cleanReasons.join(" ");
+  const text =
+    `Unprotected default branch opt-out is active in ${stageLabel} for "${target}" ` +
+    `(allowUnprotectedDefaultBranch: true + allow-unprotected-default-branch: true). ` +
+    `${detail} ` +
+    `GitHub is not enforcing Main Branch protection on "${input.defaultBranch}"; keep allow_auto_merge disabled and restore branch protection when available.`;
+
+  const lines = [
+    `> [!WARNING]`,
+    `> **Unprotected Main Branch opt-out is active (${stageLabel})**`,
+    `>`,
+    `> Running against \`${target}\` with both \`allowUnprotectedDefaultBranch: true\` and \`allow-unprotected-default-branch: true\`.`,
+    ...(cleanReasons.length > 0 ? [">", ...cleanReasons.map((reason) => `> - ${reason}`)] : []),
+    `>`,
+    `> Human-only merge enforcement on \`${input.defaultBranch}\` is not verified by GitHub. Keep \`allow_auto_merge\` disabled, restrict who can push to \`${input.defaultBranch}\`, and re-enable Main Branch protection when your repository supports it.`,
+    "",
+  ];
+  return {
+    text,
+    annotation: annotationCommand("warning", text),
+    markdown: `${lines.join("\n")}\n`,
+  };
 };
 
 export interface EngineerGuardInput {

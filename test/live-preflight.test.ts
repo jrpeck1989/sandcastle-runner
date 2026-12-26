@@ -128,6 +128,38 @@ describe("live preflight start guards and trusted workflow verifier", () => {
       const problems = startWith(scheduledEnv(), "local");
       expect(problems.some((p) => p.includes(DEFAULT_LIVE_CONFIRMATION))).toBe(true);
     });
+
+    it("honors allowUnprotectedDefaultBranch for GITHUB_REF_PROTECTED while still enforcing GITHUB_REF, events, and RUNNER_DEBUG", () => {
+      const startOptedIn = (env: Record<string, string | undefined>) =>
+        liveStartProblems({
+          profile: "ci",
+          env,
+          check: "live",
+          defaultBranch: "trunk",
+          allowUnprotectedDefaultBranch: true,
+          requireVerifiedModels: false,
+          activeHarnesses: ["claude-code"],
+          registry,
+          sandboxEnvFile: undefined,
+        });
+
+      expect(startOptedIn(scheduledEnv({ GITHUB_REF_PROTECTED: "false" }))).toEqual([]);
+
+      const wrongBranch = startOptedIn(scheduledEnv({ GITHUB_REF_PROTECTED: "false", GITHUB_REF: "refs/heads/feature" }));
+      expect(wrongBranch.some((p) => p.includes("refs/heads/trunk"))).toBe(true);
+
+      const prEvent = startOptedIn(
+        scheduledEnv({
+          GITHUB_REF_PROTECTED: "false",
+          GITHUB_EVENT_NAME: "pull_request",
+          SANDCASTLE_LIVE_CONFIRM: DEFAULT_LIVE_CONFIRMATION,
+        }),
+      );
+      expect(prEvent.some((p) => p.includes("workflow_dispatch"))).toBe(true);
+
+      const debugOn = startOptedIn(scheduledEnv({ GITHUB_REF_PROTECTED: "false", RUNNER_DEBUG: "1" }));
+      expect(debugOn.some((p) => p.includes("Debug logging"))).toBe(true);
+    });
   });
 
   it("refuses a custom registry credential listed in .sandcastle/.env (STD-12)", () => {

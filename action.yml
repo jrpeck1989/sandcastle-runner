@@ -47,6 +47,10 @@ inputs:
     description: "Expected protected default branch name."
     required: false
     default: main
+  allow-unprotected-default-branch:
+    description: "Set to 'true' alongside allowUnprotectedDefaultBranch: true in config to opt out of default-branch protection checks in plan-claim and preflight."
+    required: false
+    default: "false"
   repo:
     description: "Optional repository slug (owner/name)."
     required: false

@@ -2,8 +2,12 @@
  * High-level preflight command orchestrator backing the `preflight` CLI
  * subcommand in both simulated and live modes.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  allowsUnprotectedDefaultBranchInCi,
+  formatUnprotectedBranchWarning,
+} from "../core/action-stages.ts";
 import type { RunMode } from "../core/claim-gate.ts";
 import type { ContainerRuntime, ResolvedRunnerConfig } from "../core/config-schema.ts";
 import { allProviderCredentialNames } from "../core/credential-guard.ts";
@@ -60,6 +64,7 @@ export interface PreflightCommandOptions {
   readonly configPath?: string;
   readonly provider?: HarnessId;
   readonly defaultBranch?: string;
+  readonly allowUnprotectedDefaultBranch?: boolean;
   readonly confirmation?: string;
   readonly requireVerifiedModels?: boolean;
   readonly json?: boolean;
@@ -286,6 +291,9 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
       : []),
   ];
 
+  const ciAllowUnprotected = options.allowUnprotectedDefaultBranch === true;
+  const allowUnprotectedDefaultBranch = allowsUnprotectedDefaultBranchInCi(config, ciAllowUnprotected);
+
   const startProblems = liveStartProblems({
     profile,
     env: options.env,
@@ -295,11 +303,41 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
     registry: config.registry,
     expectedConfirmation: DEFAULT_LIVE_CONFIRMATION,
     ...(options.defaultBranch !== undefined ? { defaultBranch: options.defaultBranch } : {}),
+    allowUnprotectedDefaultBranch,
     ...(options.confirmation !== undefined ? { confirmationInput: options.confirmation } : {}),
     ...(sandboxEnvFile !== undefined ? { sandboxEnvFile } : {}),
   });
+  if (
+    profile === "ci" &&
+    startProblems.length > 0 &&
+    config.allowUnprotectedDefaultBranch !== ciAllowUnprotected &&
+    options.env.GITHUB_REF_PROTECTED !== "true"
+  ) {
+    startProblems.push(
+      "Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND --allow-unprotected-default-branch (or workflow input allow-unprotected-default-branch: true).",
+    );
+  }
   if (startProblems.length > 0) {
     return formatRefusal("live", startProblems, secrets, asJson);
+  }
+
+  const unprotectedWarning =
+    profile === "ci" && allowUnprotectedDefaultBranch && options.env.GITHUB_REF_PROTECTED !== "true"
+      ? formatUnprotectedBranchWarning({
+          defaultBranch: options.defaultBranch ?? "main",
+          ...(options.env.GITHUB_REPOSITORY !== undefined ? { repositoryId: options.env.GITHUB_REPOSITORY } : {}),
+          stageLabel: "Live Preflight",
+          reasons: [
+            `GITHUB_REF_PROTECTED is "${options.env.GITHUB_REF_PROTECTED ?? "(unset)"}" for "${options.env.GITHUB_REF ?? "(unset)"}".`,
+          ],
+          secrets,
+        })
+      : undefined;
+  if (unprotectedWarning !== undefined) {
+    const summaryPath = options.env.GITHUB_STEP_SUMMARY;
+    if (summaryPath !== undefined && summaryPath !== "") {
+      appendFileSync(summaryPath, unprotectedWarning.markdown, "utf8");
+    }
   }
 
   const runtime: ContainerRuntime =
@@ -343,7 +381,12 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
   const exitCode = expectedPass ? (report.ready ? 0 : 1) : !report.ready ? 0 : 1;
 
   if (asJson) {
-    const payload = formatPreflightDiagnostics(report, secrets, { check, profile, runner: runtime });
+    const payload = formatPreflightDiagnostics(report, secrets, {
+      check,
+      profile,
+      runner: runtime,
+      ...(unprotectedWarning !== undefined ? { warnings: [unprotectedWarning.text] } : {}),
+    });
     return {
       exitCode,
       stdout: `${JSON.stringify(payload, null, 2)}\n`,
@@ -354,9 +397,15 @@ export const runPreflightCommand = async (options: PreflightCommandOptions): Pro
   }
 
   const summary = renderPreflightSummary(report, secrets, `Sandcastle preflight (live: ${check})`);
+  const warningPrefix =
+    unprotectedWarning === undefined
+      ? ""
+      : options.env.GITHUB_ACTIONS === "true"
+        ? unprotectedWarning.annotation
+        : unprotectedWarning.markdown;
   return {
     exitCode,
-    stdout: summary,
+    stdout: `${warningPrefix}${summary}`,
     stderr: "",
     report,
     ...(report.liveProof !== undefined ? { liveProof: report.liveProof } : {}),

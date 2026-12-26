@@ -20,6 +20,8 @@ No job ever holds two providers' credentials, and no job holds a GitHub write to
 
 Every run, manual or scheduled, must start from the default branch, and that branch must be **protected** (a branch protection rule or a ruleset that targets it). If it is not, the first job refuses the run and no provider environment is touched.
 
+For consumer repositories running the `preflight` CLI or bundled `preflight` action stage in CI on an unprotected default branch, the same dual opt-out applies as in the **Delivery Workflow**: set **both** `allowUnprotectedDefaultBranch: true` in `sandcastle-runner.config.json` **and** `--allow-unprotected-default-branch` (CLI) or `allow-unprotected-default-branch: "true"` (action input). Setting only one still fails closed, and `GITHUB_REF === refs/heads/<default-branch>`, allowed events, confirmation, `RUNNER_DEBUG !== "1"`, and zero GitHub credentials remain strictly enforced.
+
 ## Running it by hand
 
 Actions tab → **Live Model Preflight** → **Run workflow**, on the default branch. Choose:

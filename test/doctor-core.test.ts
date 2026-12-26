@@ -296,6 +296,104 @@ describe("runDoctorAudit (pure core)", () => {
     expect(missingTokenInCi.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_NO_TOKEN" && f.status === "fail")).toBe(true);
   });
 
+  it("downgrades missing and HTTP 403 branch protection to warnings when allowUnprotectedDefaultBranch is true while keeping allowAutoMerge as fail", () => {
+    const { configLoadResult, rawConfigText } = makeValidConfigResult({ allowUnprotectedDefaultBranch: true });
+
+    const missingDowngraded = runDoctorAudit(
+      makeHealthyInput({
+        configLoadResult,
+        rawConfigText,
+        branchProtection: {
+          kind: "checked",
+          repo: "example-org/example-repo",
+          defaultBranch: "main",
+          allowAutoMerge: false,
+          classic: null,
+          rulesets: [],
+        },
+      }),
+    );
+    expect(missingDowngraded.ok).toBe(true);
+    expect(missingDowngraded.summary.fail).toBe(0);
+    const missingFinding = missingDowngraded.findings.find((f) => f.code === "DOCTOR_BRANCH_PROTECTION_MISSING");
+    expect(missingFinding?.status).toBe("warn");
+    expect(missingFinding?.message).toContain("allow-unprotected-default-branch: true");
+    expect(missingDowngraded.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_OK")).toBe(false);
+
+    const forbidden403Downgraded = runDoctorAudit(
+      makeHealthyInput({
+        configLoadResult,
+        rawConfigText,
+        branchProtection: {
+          kind: "unreadable",
+          repo: "example-org/example-repo",
+          defaultBranch: "main",
+          allowAutoMerge: false,
+          status: 403,
+          message: "Upgrade to GitHub Pro or make this repository public to enable this feature",
+        },
+      }),
+    );
+    expect(forbidden403Downgraded.ok).toBe(true);
+    expect(forbidden403Downgraded.summary.fail).toBe(0);
+    const forbiddenFinding = forbidden403Downgraded.findings.find((f) => f.code === "DOCTOR_BRANCH_PROTECTION_UNREADABLE");
+    expect(forbiddenFinding?.status).toBe("warn");
+    expect(forbiddenFinding?.message).toContain("allow-unprotected-default-branch: true");
+
+    // Non-403 unreadable errors still fail closed.
+    const serverError500 = runDoctorAudit(
+      makeHealthyInput({
+        configLoadResult,
+        rawConfigText,
+        branchProtection: {
+          kind: "unreadable",
+          repo: "example-org/example-repo",
+          status: 500,
+          message: "Internal Server Error",
+        },
+      }),
+    );
+    expect(serverError500.ok).toBe(false);
+    expect(serverError500.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_UNREADABLE" && f.status === "fail")).toBe(true);
+
+    // allowAutoMerge: true ALWAYS remains fail, both when protection is missing AND when protection API returns 403!
+    const autoMergeMissing = runDoctorAudit(
+      makeHealthyInput({
+        configLoadResult,
+        rawConfigText,
+        branchProtection: {
+          kind: "checked",
+          repo: "example-org/example-repo",
+          defaultBranch: "main",
+          allowAutoMerge: true,
+          classic: null,
+          rulesets: [],
+        },
+      }),
+    );
+    expect(autoMergeMissing.ok).toBe(false);
+    expect(autoMergeMissing.findings.some((f) => f.code === "DOCTOR_AUTO_MERGE_ENABLED" && f.status === "fail")).toBe(true);
+    expect(autoMergeMissing.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_MISSING" && f.status === "warn")).toBe(true);
+
+    const autoMerge403 = runDoctorAudit(
+      makeHealthyInput({
+        configLoadResult,
+        rawConfigText,
+        branchProtection: {
+          kind: "unreadable",
+          repo: "example-org/example-repo",
+          defaultBranch: "main",
+          allowAutoMerge: true,
+          status: 403,
+          message: "Upgrade to GitHub Pro",
+        },
+      }),
+    );
+    expect(autoMerge403.ok).toBe(false);
+    expect(autoMerge403.findings.some((f) => f.code === "DOCTOR_AUTO_MERGE_ENABLED" && f.status === "fail")).toBe(true);
+    expect(autoMerge403.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_UNREADABLE" && f.status === "warn")).toBe(true);
+  });
+
   it("audits container runtime availability, image pinning, egress policy, and project Dockerfile safety", () => {
     const unavailable = runDoctorAudit(makeHealthyInput({ runtimeAvailable: false }));
     expect(unavailable.ok).toBe(false);
