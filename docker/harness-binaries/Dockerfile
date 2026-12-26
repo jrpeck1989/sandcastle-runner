@@ -56,7 +56,7 @@ ADD --checksum=sha256:f540910c70ee7c5e2cc866c2bf7c2877a1f53bdf40e2b110ec0fdc8c64
 FROM opencode-${TARGETARCH} AS opencode
 
 # --- Assemble binaries and version manifest on the native build platform ---
-FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS assemble
+FROM --platform=$BUILDPLATFORM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS assemble
 ARG TARGETARCH
 
 COPY --from=claude /claude /staging/claude
