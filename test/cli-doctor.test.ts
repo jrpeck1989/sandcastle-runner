@@ -332,6 +332,26 @@ describe("CLI doctor subcommand", () => {
     expect(ciReport.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_NO_TOKEN" && f.status === "fail")).toBe(true);
   });
 
+  it.each([
+    [".env\n", undefined, false],
+    ["*\n!.gitignore\n", undefined, false],
+    ["# .env\nlogs/\n", undefined, true],
+    [".env\n!.env\n", undefined, true],
+    ["!.env\n", ".sandcastle/.env\n", true],
+    [undefined, undefined, true],
+  ])("with .sandcastle/.gitignore %j and .gitignore %j, warns about an unignored .sandcastle/.env: %s", async (nested, root, warns) => {
+    const dir = makeTempDir();
+    writeHealthyFixture(dir);
+    mkdirSync(join(dir, ".sandcastle"));
+    writeFileSync(join(dir, ".sandcastle", ".env"), "NODE_ENV=test\n");
+    if (nested !== undefined) writeFileSync(join(dir, ".sandcastle", ".gitignore"), nested);
+    if (root !== undefined) writeFileSync(join(dir, ".gitignore"), root);
+
+    const result = await runCli(["doctor", "--offline", "--json"], dir, {});
+    const codes = (JSON.parse(result.stdout) as DoctorReport).findings.map((finding) => finding.code);
+    expect(codes.includes("DOCTOR_ENV_GITIGNORE_MISSING")).toBe(warns);
+  });
+
   it("reports HTTP 403 unreadable branch protection clearly", async () => {
     const dir = makeTempDir();
     writeHealthyFixture(dir);

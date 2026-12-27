@@ -12,6 +12,7 @@
 import type { ConfigIssue, ResolvedRunnerConfig } from "./config-schema.ts";
 import { allProviderCredentialNames, validateProviderCredentialValue } from "./credential-guard.ts";
 import { checkSandboxEnvFile, GITHUB_APP_KEYS } from "./env-guard.ts";
+import { isIgnoredInDirectory } from "./gitignore.ts";
 import { parseDockerfileInstructions } from "./harness-binaries.ts";
 import {
   getDefaultRegistry,
@@ -173,7 +174,10 @@ export interface DoctorAuditInput {
   readonly rawConfigText?: string | undefined;
   readonly forbiddenConfigFiles: readonly string[];
   readonly sandboxEnvContent?: string | undefined;
+  /** The root `.gitignore`. */
   readonly gitignoreContent?: string | undefined;
+  /** `.sandcastle/.gitignore`. */
+  readonly sandboxGitignoreContent?: string | undefined;
   readonly hostEnv: Readonly<Record<string, string | undefined>>;
   readonly workflows: readonly WorkflowFileInput[];
   /** Runner branch prefix, if the queue policy overrides the default. */
@@ -406,21 +410,16 @@ const auditCredentials = (
   }
 
   if (input.sandboxEnvContent !== undefined) {
-    const ignoresSandboxEnv =
-      input.gitignoreContent !== undefined &&
-      input.gitignoreContent
-        .split("\n")
-        .map((line) => line.trim())
-        .some((line) => line === ".sandcastle/.env" || line === ".sandcastle/*" || line === ".sandcastle/" || line === ".sandcastle");
-    if (!ignoresSandboxEnv) {
+    if (!isIgnoredInDirectory(".sandcastle", ".env", input.gitignoreContent, input.sandboxGitignoreContent)) {
       findings.push({
         id: "credentials.gitignore",
         category: "credentials",
         status: "warn",
         code: "DOCTOR_ENV_GITIGNORE_MISSING",
         location: ".gitignore",
-        message: "`.sandcastle/.env` exists, but `.gitignore` does not ignore `.sandcastle/.env`.",
-        remediation: "Add `.sandcastle/.env` to `.gitignore` so local environment overrides are never committed.",
+        message: "`.sandcastle/.env` exists, but neither `.gitignore` nor `.sandcastle/.gitignore` ignores it.",
+        remediation:
+          "Add `.sandcastle/.env` to `.gitignore` (or `.env` to `.sandcastle/.gitignore`), with no later `!` rule that re-includes it, so local environment overrides are never committed.",
       });
     }
   }
