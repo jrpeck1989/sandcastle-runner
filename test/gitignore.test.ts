@@ -31,6 +31,42 @@ const CASES: readonly (readonly [string | undefined, string | undefined, boolean
   [undefined, ".sandcastle/.env", false],
   [undefined, ".en[v", false],
   [undefined, ".en[z-a]", false],
+  // Character classes.
+  [undefined, ".en[!]", false],
+  [undefined, ".en[^]", false],
+  [undefined, ".en[]", false],
+  [undefined, ".en[]v]", true],
+  [undefined, ".en[!]a]", true],
+  [undefined, ".en[a\\-z]", false],
+  [undefined, ".en[v\\]", false],
+  [undefined, ".en[v\\]]", true],
+  [undefined, ".en[a-\\z]", true],
+  [undefined, ".en[a-\\u]", false],
+  [undefined, ".en[\\a-z]", true],
+  [undefined, ".en[v-]", true],
+  [undefined, ".en[a-c-z]", false],
+  [undefined, ".en[[:alpha:]]", true],
+  [undefined, ".en[![:digit:]]", true],
+  [undefined, ".en[[:nope:]v]", false],
+  [undefined, ".en[[:v]", true],
+  [".sandcastle[!a].env", undefined, false],
+  // A trailing backslash escapes nothing, so the pattern is malformed.
+  [undefined, ".env\\", false],
+  // Consecutive and partial double stars.
+  [undefined, "**/env", false],
+  [undefined, "**/**/.env", true],
+  ["**/**/.env", undefined, true],
+  ["/**/**/.env", undefined, true],
+  ["/**/**/**/.env", undefined, true],
+  ["**/andcastle/.env", undefined, false],
+  [".sandcastle/**/.env", undefined, true],
+  [".sandcastle/**/**/.env", undefined, true],
+  ["/.s**.env", undefined, false],
+  ["*\n!/.sand**", undefined, false],
+  // Trailing spaces after an escaped backslash are not escaped themselves.
+  [undefined, "foo\\\\ ", false],
+  [undefined, "*\n!.env\\\\ ", true],
+  [undefined, "*\n!.en\\v ", false],
   // Comments.
   [undefined, "# .env", false],
   [undefined, ".env # local overrides", false],
@@ -85,5 +121,41 @@ describe("isIgnoredInDirectory", () => {
     });
     expect(git.status).toBe(ignored ? 0 : 1);
     expect(isIgnoredInDirectory(".sandcastle", ".env", root, nested)).toBe(ignored);
+  });
+
+  it.each([
+    ["foo\\\\ ", "foo\\", true],
+    ["foo\\\\ ", "foo\\ ", false],
+    ["foo\\ ", "foo ", true],
+    ["foo\\ ", "foo", false],
+    ["foo\\   ", "foo ", true],
+    ["foo\\\\\\  ", "foo\\ ", true],
+  ])("trims trailing spaces of %j like git: matches %j is %s", (pattern, file, ignored) => {
+    writeFileSync(join(repo, ".gitignore"), "");
+    writeFileSync(join(repo, ".sandcastle", ".gitignore"), pattern);
+    const git = spawnSync("git", ["check-ignore", "--quiet", `.sandcastle/${file}`], {
+      cwd: repo,
+      env: { ...process.env, ...ISOLATED_GIT_ENV },
+    });
+    expect(git.status).toBe(ignored ? 0 : 1);
+    expect(isIgnoredInDirectory(".sandcastle", file, undefined, pattern)).toBe(ignored);
+  });
+
+  it.each([
+    ["unclosed brackets", "[".repeat(50_000)],
+    ["unclosed classes", "[[:".repeat(50_000)],
+    ["repeated class openers", `[${"[:".repeat(50_000)}]`],
+    ["alternating wildcards", `${"*?".repeat(20)}x`],
+    ["many alternating wildcards", `${"*?".repeat(50_000)}x`],
+    ["many double stars", `${"**/".repeat(50_000)}x`],
+    ["escaped space before many spaces", `\\ ${" ".repeat(50_000)}x`],
+    ["trailing spaces", `x${" ".repeat(50_000)}`],
+    ["trailing backslashes", `${"\\".repeat(50_000)} `],
+  ])("handles %s without crashing or stalling, and still applies the next rule", (_, line) => {
+    const started = performance.now();
+    expect(isIgnoredInDirectory(".sandcastle", ".env", line, line)).toBe(false);
+    expect(isIgnoredInDirectory(".sandcastle", ".env", line, `${line}\n.env`)).toBe(true);
+    // Takes milliseconds; the limit only has to catch exponential and quadratic work on a busy machine.
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 });

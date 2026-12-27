@@ -88709,9 +88709,9 @@ var evaluateImplementScenario = (name, result2, observed, labels = DEFAULT_LABEL
       mismatches.push("Expected the remote branch to point at the verified commit.");
     }
   } else if (result2.outcome === "blocked" && expected.outcome === "blocked") {
-    const codes = result2.reasons.map((reason) => reason.code);
-    if (codes.join(",") !== expected.reasons.join(",")) {
-      mismatches.push(`Expected reasons [${expected.reasons.join(", ")}] but got [${codes.join(", ")}].`);
+    const codes2 = result2.reasons.map((reason) => reason.code);
+    if (codes2.join(",") !== expected.reasons.join(",")) {
+      mismatches.push(`Expected reasons [${expected.reasons.join(", ")}] but got [${codes2.join(", ")}].`);
     }
     if (observed.remoteTip !== result2.head) {
       mismatches.push("Expected the remote branch to hold the blocked run's preserved commits.");
@@ -93760,6 +93760,26 @@ var runSimulateCommand = async (args2, options = {}) => {
   }
   return { exitCode, stdout: markdown, stderr: "" };
 };
+
+// src/core/gitignore.ts
+var codes = (from, to = from) => [from.charCodeAt(0), to.charCodeAt(0)];
+var LOWER = codes("a", "z");
+var UPPER = codes("A", "Z");
+var DIGIT = codes("0", "9");
+var POSIX_CLASSES = /* @__PURE__ */ new Map([
+  ["alnum", [LOWER, UPPER, DIGIT]],
+  ["alpha", [LOWER, UPPER]],
+  ["blank", [codes(" "), codes("	")]],
+  ["cntrl", [[0, 31], [127, 127]]],
+  ["digit", [DIGIT]],
+  ["graph", [codes("!", "~")]],
+  ["lower", [LOWER]],
+  ["print", [codes(" ", "~")]],
+  ["punct", [codes("!", "/"), codes(":", "@"), codes("[", "`"), codes("{", "~")]],
+  ["space", [codes(" "), codes("	"), codes("\n"), codes("\r")]],
+  ["upper", [UPPER]],
+  ["xdigit", [DIGIT, codes("a", "f"), codes("A", "F")]]
+]);
 
 // src/core/workflow-audit.ts
 var import_yaml = __toESM(require_dist(), 1);
