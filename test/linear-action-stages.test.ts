@@ -114,7 +114,54 @@ const excludedReconciliationWorld = async (
   );
 };
 
+/** Tickets Linear closed natively. Every one has a merged Runner PR, but only ENG-1's labels may change. */
+const nativelyClosedWorld = (mainSha: string): LinearOnGitHub =>
+  createLinearOnGitHub(
+    [
+      awaitingTicket("ENG-1", { stateType: "completed", labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "backend"] }),
+      awaitingTicket("ENG-2", { stateType: "canceled" }),
+      queuedTicket("ENG-3", { stateType: "completed", labels: ["ready-for-agent", "factory:awaiting-human", "factory:done"] }),
+      queuedTicket("ENG-4", { stateType: "completed" }),
+    ],
+    {
+      defaultBranchSha: mainSha,
+      pulls: [41, 42, 43, 44].map((number) =>
+        runnerPull(number, `ENG-${String(number - 40)}`, { state: "closed", merged: true, baseRef: "main", baseSha: mainSha }),
+      ),
+    },
+  );
+
+const expectOnlyStaleCompletedReconciled = (world: LinearOnGitHub): void => {
+  const issues = [...world.linear.issuesById.values()].map((issue) => [
+    issue.id,
+    issue.stateType,
+    issue.labels.map((label) => label.name),
+  ]);
+  expect(issues).toEqual([
+    ["ENG-1", "completed", ["ready-for-agent", "backend", "factory:done"]],
+    ["ENG-2", "canceled", ["ready-for-agent", "factory:run", "factory:awaiting-human"]],
+    ["ENG-3", "completed", ["ready-for-agent", "factory:awaiting-human", "factory:done"]],
+    ["ENG-4", "completed", ["ready-for-agent", "factory:run"]],
+  ]);
+  expect(world.linear.mutations.filter((mutation) => mutation.operation === "SetLabels")).toHaveLength(1);
+};
+
 describe("live Plan & Claim for Linear", () => {
+  it.each([
+    ["the next ticket", {}],
+    ["a completed ticket by ID", { INPUT_TICKET: "ENG-4" }],
+    ["the reconciled ticket by ID", { INPUT_TICKET: "ENG-1" }],
+  ])("reconciles a natively completed ticket's stale labels, and claims nothing when asked for %s", async (_, input) => {
+    const project = await createProject({ mode: "branch", autoDrain: false });
+    const world = nativelyClosedWorld(await project.remoteTip("main"));
+
+    const planned = await runStage(project, world, { ...PLAN_ENV, ...input, GITHUB_TOKEN, GITHUB_REPOSITORY: TEST_REPO });
+
+    expect(planned.exitCode, planned.stdout).toBe(0);
+    expect(planned.outputs.should_run).toBe("false");
+    expectOnlyStaleCompletedReconciled(world);
+  });
+
   it("claims a dependent ticket on top of its parent's approved PR", async () => {
     const project = await createProject({ mode: "branch" });
     const mainSha = await project.remoteTip("main");
@@ -441,6 +488,28 @@ describe("live Drain for Linear", () => {
     expect(world.github.pull(42).baseRef).toBe("main");
     expect(drained.stdout).toContain("PR #42 was restacked onto `main`");
     expect(drained.outputs.continue).toBe("true");
+  });
+
+  it("reconciles a ticket that Linear completed when its PR merged, and leaves the other natively closed tickets alone", async () => {
+    const project = await createProject({ mode: "github-native", autoDrain: true });
+    const mainSha = await project.remoteTip("main");
+    const before = createLinearOnGitHub([], { defaultBranchSha: mainSha });
+    const planned = await runStage(project, before, { ...PLAN_ENV, GITHUB_TOKEN, GITHUB_REPOSITORY: TEST_REPO });
+    expect(planned.exitCode, planned.stdout).toBe(0);
+
+    const world = nativelyClosedWorld(mainSha);
+    const drained = await runStage(project, world, {
+      INPUT_STAGE: "drain",
+      "INPUT_REVIEW-APP": REVIEW_APP,
+      LINEAR_API_KEY: LINEAR_KEY,
+      GITHUB_PUBLISH_TOKEN: GITHUB_TOKEN,
+      GITHUB_REPOSITORY: TEST_REPO,
+      "INPUT_ARTIFACT-DIR": planned.artifacts,
+    });
+
+    expect(drained.exitCode, drained.stdout).toBe(0);
+    expect(drained.outputs.continue).not.toBe("true");
+    expectOnlyStaleCompletedReconciled(world);
   });
 
   it("leaves non-main merges, closed unmerged PRs, open-PR duplicates, blocked, conflicting, unlabelled, and already-done tickets untouched during Drain", async () => {

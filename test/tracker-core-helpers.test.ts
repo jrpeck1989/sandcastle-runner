@@ -277,6 +277,14 @@ describe("pure Linear tracker domain helpers", () => {
         makeTicket("ENG-12", { labels: ["ready-for-agent", "factory:awaiting-human"] }), // Eligible: awaiting-human without run label
         makeTicket("ENG-13"), // Excluded: conflicting duplicate ticket entries in snapshot
         makeTicket("ENG-13", { title: "Different title" }),
+        makeTicket("ENG-14", { state: "closed", nativeStateType: "completed" }), // Eligible: Linear completed it on merge, labels are stale
+        makeTicket("ENG-15", { state: "closed", nativeStateType: "canceled" }), // Excluded: canceled
+        makeTicket("ENG-16", { state: "closed", nativeStateType: "completed", labels: ["factory:awaiting-human", "factory:done"] }), // Excluded: already done
+        makeTicket("ENG-17", { state: "closed", nativeStateType: "completed" }), // Excluded: still has an open Runner PR
+        makeTicket("ENG-18", { state: "closed", nativeStateType: "completed" }), // Excluded: completed by hand, no merged Runner PR
+        makeTicket("ENG-19", { state: "closed", nativeStateType: "completed", labels: ["ready-for-agent", "factory:run"] }), // Excluded: completed, but never awaiting-human
+        makeTicket("ENG-20", { state: "closed" }), // Excluded: closed for an unknown reason
+        makeTicket("ENG-21", { state: "closed", nativeStateType: "completed" }), // Excluded: merged only into a non-main branch
       ],
       pulls: loaded([
         makePull(41, "factory/issue-ENG-1"),
@@ -293,12 +301,21 @@ describe("pure Linear tracker domain helpers", () => {
         makePull(52, "feat/manual-eng-11"),
         makePull(53, "factory/issue-ENG-12"),
         makePull(54, "factory/issue-ENG-13"),
+        makePull(55, "factory/issue-ENG-14"),
+        makePull(56, "factory/issue-ENG-15"),
+        makePull(57, "factory/issue-ENG-16"),
+        makePull(58, "factory/issue-ENG-17"),
+        makePull(59, "factory/issue-ENG-17", { state: "open", merged: false }),
+        makePull(60, "factory/issue-ENG-19"),
+        makePull(61, "factory/issue-ENG-20"),
+        makePull(62, "factory/issue-ENG-21", { baseRef: "factory/issue-ENG-1" }),
       ]),
     };
 
     expect(findReconcilableLinearTickets(snapshot)).toEqual([
       { ticketId: "ENG-1", displayId: "ENG-1", mergedPullNumbers: [41] },
       { ticketId: "ENG-12", displayId: "ENG-12", mergedPullNumbers: [53] },
+      { ticketId: "ENG-14", displayId: "ENG-14", mergedPullNumbers: [55] },
     ]);
 
     // Never reconciles non-Linear snapshots or snapshots with missing Main Branch / pulls evidence.
@@ -323,8 +340,8 @@ describe("pure Linear tracker domain helpers", () => {
         },
       },
     });
-    expect(marked).toEqual(["ENG-1", "ENG-12"]);
-    expect(reconciled.map((entry) => entry.ticketId)).toEqual(["ENG-1", "ENG-12"]);
+    expect(marked).toEqual(["ENG-1", "ENG-12", "ENG-14"]);
+    expect(reconciled.map((entry) => entry.ticketId)).toEqual(["ENG-1", "ENG-12", "ENG-14"]);
   });
 });
 

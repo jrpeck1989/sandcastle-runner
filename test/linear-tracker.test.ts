@@ -432,7 +432,7 @@ describe("Linear IssueTracker adapter", () => {
     await expect(tracker.markDone("ENG-999")).rejects.toThrow(/not found/i);
   });
 
-  it("refuses as a zero-mutation no-op when markDone sees a concurrent blocked, active, conflicting, unlabelled, or natively closed issue", async () => {
+  it("refuses as a zero-mutation no-op when markDone sees a concurrent blocked, active, conflicting, unlabelled, natively canceled, or already-done issue", async () => {
     const server = createFakeLinearServer(
       [
         {
@@ -466,9 +466,23 @@ describe("Linear IssueTracker adapter", () => {
         {
           id: "ENG-24",
           uuid: "uuid-eng-24",
-          title: "Completed natively",
-          stateType: "completed",
+          title: "Canceled natively",
+          stateType: "canceled",
           labels: ["ready-for-agent", "factory:run", "factory:awaiting-human"],
+        },
+        {
+          id: "ENG-25",
+          uuid: "uuid-eng-25",
+          title: "Completed natively and already done",
+          stateType: "completed",
+          labels: ["ready-for-agent", "factory:awaiting-human", "factory:done"],
+        },
+        {
+          id: "ENG-26",
+          uuid: "uuid-eng-26",
+          title: "Completed natively while blocked",
+          stateType: "completed",
+          labels: ["ready-for-agent", "factory:run", "factory:blocked"],
         },
       ],
       { apiKey: API_KEY, teamKey: "ENG" },
@@ -479,11 +493,55 @@ describe("Linear IssueTracker adapter", () => {
       request: createLinearTransport(API_KEY, { fetchFn: server.fetchFn }),
     });
 
-    for (const id of ["ENG-20", "ENG-21", "ENG-22", "ENG-23", "ENG-24"]) {
+    for (const id of ["ENG-20", "ENG-21", "ENG-22", "ENG-23", "ENG-24", "ENG-25", "ENG-26"]) {
       const res = await tracker.markDone(id);
       expect(res).toEqual({ ticketId: id, changed: false, addedLabels: [], removedLabels: [] });
     }
     expect(server.mutations).toEqual([]);
+  });
+
+  it("reads natively completed issues in queue discovery and marks a stale awaiting-human one done without touching its native state", async () => {
+    const server = createFakeLinearServer(
+      [
+        {
+          id: "ENG-30",
+          uuid: "uuid-eng-30",
+          title: "Completed by Linear's GitHub integration",
+          stateType: "completed",
+          labels: ["ready-for-agent", "factory:run", "factory:awaiting-human", "backend"],
+        },
+        { id: "ENG-31", title: "Canceled", stateType: "canceled", labels: ["ready-for-agent", "factory:awaiting-human"] },
+      ],
+      { apiKey: API_KEY, teamKey: "ENG" },
+    );
+    const queries: string[] = [];
+    const tracker = createLinearIssueTracker({
+      teamKey: "ENG",
+      request: createLinearTransport(API_KEY, {
+        fetchFn: (input, init) => {
+          if (typeof init?.body === "string") queries.push((JSON.parse(init.body) as { query: string }).query);
+          return server.fetchFn(input, init);
+        },
+      }),
+    });
+
+    const snapshot = await tracker.readQueueSnapshot();
+    expect(snapshot.tickets.map(({ id, state, nativeStateType }) => ({ id, state, nativeStateType }))).toEqual([
+      { id: "ENG-30", state: "closed", nativeStateType: "completed" },
+      { id: "ENG-31", state: "closed", nativeStateType: "canceled" },
+    ]);
+    // The double ignores filters, but Linear would hide these issues if the query filtered on the workflow state.
+    expect(queries.find((query) => query.includes("GetTeamIssues"))).toContain("filter: { team: { key: { eq: $teamKey } } }");
+
+    expect(await tracker.markDone("ENG-30")).toEqual({
+      ticketId: "ENG-30",
+      changed: true,
+      addedLabels: ["factory:done"],
+      removedLabels: ["factory:run", "factory:awaiting-human"],
+    });
+    expect(server.issuesById.get("ENG-30")?.labels.map((label) => label.name)).toEqual(["ready-for-agent", "backend", "factory:done"]);
+    expect(server.issuesById.get("ENG-30")?.stateType).toBe("completed");
+    expect(server.mutations.map((mutation) => mutation.operation).sort()).toEqual(["CreateLabel", "SetLabels"]);
   });
 
   it("auto-discovers a single-team workspace during queue discovery and caches the team ID for subsequent reads and writes", async () => {

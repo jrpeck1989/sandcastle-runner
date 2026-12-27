@@ -120,6 +120,11 @@ export const formatLinearAttachmentTitle = (pull: PullRequestLinkInput): string 
   return prNumber !== undefined ? `Pull Request #${prNumber}` : "Pull Request";
 };
 
+const normalizeNativeStateType = (nativeStateType: string | null | undefined): string =>
+  nativeStateType?.trim().toLowerCase() ?? "";
+
+const isCanceledStateType = (normalized: string): boolean => normalized === "canceled" || normalized === "cancelled";
+
 /**
  * Resolves a Linear issue's open/closed state.
  *
@@ -134,12 +139,23 @@ export const resolveLinearTicketState = (
   doneLabel: string,
 ): TicketState => {
   if (labels.includes(doneLabel)) return "closed";
-  const normalized = nativeStateType?.trim().toLowerCase() ?? "";
-  if (normalized === "completed" || normalized === "canceled" || normalized === "cancelled") {
-    return "closed";
-  }
-  return "open";
+  const normalized = normalizeNativeStateType(nativeStateType);
+  return normalized === "completed" || isCanceledStateType(normalized) ? "closed" : "open";
 };
+
+/**
+ * Whether a ticket's state still allows reconciling its labels to `done`.
+ *
+ * Linear's GitHub integration can move an issue to native `completed` when its
+ * PR merges, before the runner has swapped `awaiting-human` for `done`. Such a
+ * ticket is closed to planning and claiming, but its labels are still stale.
+ * Tickets already labelled `done` and native `canceled` tickets never qualify.
+ */
+export const isLinearStateReconcilable = (
+  nativeStateType: string | null | undefined,
+  labels: readonly string[],
+  doneLabel: string,
+): boolean => !labels.includes(doneLabel) && !isCanceledStateType(normalizeNativeStateType(nativeStateType));
 
 export interface LinearStageTransitionOptions {
   readonly doneLabel: string;
@@ -235,10 +251,11 @@ export interface LinearReconciliationOptions {
 const REPO_SLUG_PATTERN = /^[a-z0-9-]+\/[a-z0-9._-]+$/;
 
 /**
- * Identifies open Linear tickets eligible for automatic post-merge reconciliation
- * to `done`. A ticket qualifies only when it is open (not already `done`/closed),
- * carries exactly one stage label and it is `awaiting-human`, has zero open
- * Runner PRs, and has at least one merged Runner PR targeting the Main Branch.
+ * Identifies Linear tickets eligible for automatic post-merge reconciliation to
+ * `done`. A ticket qualifies only when it is open or natively `completed` (never
+ * already `done` or `canceled`), carries exactly one stage label and it is
+ * `awaiting-human`, has zero open Runner PRs, and has at least one merged Runner
+ * PR targeting the Main Branch.
  */
 export const findReconcilableLinearTickets = (
   snapshot: QueueSnapshot,
@@ -299,8 +316,9 @@ export const findReconcilableLinearTickets = (
       const shapes = new Set(copies.map((copy) => JSON.stringify({ ...copy, labels: [...copy.labels].sort() })));
       if (shapes.size > 1) continue;
     }
-    if (first.state !== "open") continue;
-    if (first.labels.includes(doneLabel)) continue;
+    // A closed ticket needs positive evidence that it was completed; an unknown reason fails closed.
+    if (first.state !== "open" && normalizeNativeStateType(first.nativeStateType) !== "completed") continue;
+    if (!isLinearStateReconcilable(first.nativeStateType, first.labels, doneLabel)) continue;
     if (conflictingTickets.has(ticketId)) continue;
 
     const stages = stagesOfLabels(first.labels, vocabulary);

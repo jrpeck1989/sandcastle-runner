@@ -15407,14 +15407,14 @@ var formatLinearAttachmentTitle = (pull) => {
   const prNumber = /\/pull\/(\d+)(?:[/?#]|$)/.exec(pull.url.trim())?.[1];
   return prNumber !== void 0 ? `Pull Request #${prNumber}` : "Pull Request";
 };
+var normalizeNativeStateType = (nativeStateType) => nativeStateType?.trim().toLowerCase() ?? "";
+var isCanceledStateType = (normalized) => normalized === "canceled" || normalized === "cancelled";
 var resolveLinearTicketState = (nativeStateType, labels, doneLabel) => {
   if (labels.includes(doneLabel)) return "closed";
-  const normalized = nativeStateType?.trim().toLowerCase() ?? "";
-  if (normalized === "completed" || normalized === "canceled" || normalized === "cancelled") {
-    return "closed";
-  }
-  return "open";
+  const normalized = normalizeNativeStateType(nativeStateType);
+  return normalized === "completed" || isCanceledStateType(normalized) ? "closed" : "open";
 };
+var isLinearStateReconcilable = (nativeStateType, labels, doneLabel) => !labels.includes(doneLabel) && !isCanceledStateType(normalizeNativeStateType(nativeStateType));
 var planLinearStageLabelTransition = (currentLabels, targetStage, vocabulary, options) => {
   if (currentLabels.includes(options.doneLabel) && options.allowMutateDone !== true) {
     throw new Error(
@@ -15511,8 +15511,8 @@ var findReconcilableLinearTickets = (snapshot, options = {}) => {
       const shapes = new Set(copies.map((copy4) => JSON.stringify({ ...copy4, labels: [...copy4.labels].sort() })));
       if (shapes.size > 1) continue;
     }
-    if (first.state !== "open") continue;
-    if (first.labels.includes(doneLabel)) continue;
+    if (first.state !== "open" && normalizeNativeStateType(first.nativeStateType) !== "completed") continue;
+    if (!isLinearStateReconcilable(first.nativeStateType, first.labels, doneLabel)) continue;
     if (conflictingTickets.has(ticketId)) continue;
     const stages = stagesOfLabels(first.labels, vocabulary);
     if (stages.length !== 1 || stages[0] !== "awaiting-human") continue;
@@ -91120,6 +91120,7 @@ var buildReadOnlyLinearIssueTracker = (options, cache) => {
           displayId: issue.id,
           title: issue.title,
           state,
+          ...issue.stateType !== null ? { nativeStateType: issue.stateType } : {},
           labels: labelNames,
           parentId: issue.parent?.id ?? null,
           subIssueCount: Math.max(issue.subIssueCount, childCounts.get(issue.id) ?? 0),
@@ -91261,7 +91262,7 @@ var createLinearIssueTracker = (options) => {
         throw new Error(`Linear issue not found: ${ticketId}`);
       }
       const currentNames = issue.labels.map((label) => label.name);
-      if (resolveLinearTicketState(issue.stateType, currentNames, doneLabel) !== "open") {
+      if (!isLinearStateReconcilable(issue.stateType, currentNames, doneLabel)) {
         return {
           ticketId: issue.id,
           changed: false,

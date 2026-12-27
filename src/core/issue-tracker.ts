@@ -200,6 +200,11 @@ export interface TrackedTicket extends GraphTicket {
   readonly displayId: string;
   readonly title: string;
   readonly state: TicketState;
+  /**
+   * The tracker's own workflow state type (for example Linear's `completed` or
+   * `canceled`), when it has one. `state` alone cannot tell those two apart.
+   */
+  readonly nativeStateType?: string;
   readonly labels: readonly string[];
   /** Parent ticket ID, or null when the ticket has no parent specification. */
   readonly parentId: TicketId | null;

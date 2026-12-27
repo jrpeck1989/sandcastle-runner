@@ -73,6 +73,7 @@ sandcastle-runner init --tracker linear --drain-after-merge --review-app my-revi
 ```
 
 - For multi-team Linear workspaces, also pass `--team-key PLAT` (without `--team-key`, `init` writes `"teamKey": "ENG"`, which you can change to your team key or remove in a single-team workspace).
+- Pass `--credential-mode subscription` to bill model usage to a subscription instead of an API key. See [Scaffolding with `init --tracker`](issue-trackers.md#scaffolding-with-init---tracker).
 - Pass `--runner-ref <40-hex-sha>` to pin `.github/workflows/delivery.yml` immediately.
 
 ### Required secrets in the caller workflow
@@ -132,13 +133,13 @@ When a ticket settles to `factory:awaiting-human` (in CI `Settle Ticket` or afte
 
 ## Automatic post-merge reconciliation to `factory:done`
 
-Merging a **Runner PR** on GitHub does not automatically update labels on the linked Linear issue. To keep the queue moving without manual label cleanup, live `Plan & Claim` and **Drain** (`Drain Stack Queue` in CI and local stack automation) automatically reconcile merged **Runner PR**s before selecting the next ticket.
+Merging a **Runner PR** on GitHub does not automatically update labels on the linked Linear issue, even when Linear's own GitHub integration moves the issue to a `completed` state. To keep the queue moving without manual label cleanup, live `Plan & Claim` and **Drain** (`Drain Stack Queue` in CI and local stack automation) automatically reconcile merged **Runner PR**s before selecting the next ticket.
 
 ### Qualification rules
 
 A Linear ticket is reconciled to `factory:done` only when **all** of the following hold:
 
-1. The ticket is open (neither already carrying `factory:done` nor in a Linear `completed` / `canceled` state).
+1. The ticket does not carry `factory:done` and is not in a Linear `canceled` state. A ticket in a native `completed` state still qualifies, because Linear's GitHub integration can complete it before the runner updates its labels. Only its labels change: a `completed` ticket is never claimed or run again.
 2. Its only **Ticket Stage** label is `factory:awaiting-human`.
 3. It has **zero** open **Runner PR**s.
 4. It has at least one merged **Runner PR** from the same repository whose base branch was the **Main Branch**.
