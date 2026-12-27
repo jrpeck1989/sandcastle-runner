@@ -66,7 +66,13 @@ import {
   type RemoteTipRead,
 } from "../core/publish-plan.ts";
 import { localProcessCheckRunner } from "./check-container.ts";
-import { git, gitTry, type GitOptions } from "./git.ts";
+import {
+  disableRepoAutoMaintenance,
+  git,
+  GIT_NO_AUTO_MAINTENANCE_FLAGS,
+  gitTry,
+  type GitOptions,
+} from "./git.ts";
 import { removeTree } from "./remove-tree.ts";
 
 export interface GitWorkspaceOptions {
@@ -107,6 +113,7 @@ export const ORCHESTRATOR_GIT_FLAGS = [
   "commit.gpgsign=false",
   "-c",
   "tag.gpgsign=false",
+  ...GIT_NO_AUTO_MAINTENANCE_FLAGS,
 ] as const;
 export const ORCHESTRATOR_IDENTITY = [
   ...ORCHESTRATOR_GIT_FLAGS,
@@ -124,6 +131,7 @@ const FETCH_FROM_AGENT = [
   "--no-tags",
   "--no-recurse-submodules",
   "--no-write-fetch-head",
+  "--no-auto-maintenance",
 ] as const;
 
 const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
@@ -291,7 +299,7 @@ export const gitWorkspace = (options: GitWorkspaceOptions): GitWorkspace => {
 
   return {
     inspect: async (ticketId, base) => {
-      await git([...ORCHESTRATOR_GIT_FLAGS, "fetch", "--prune", REMOTE], inRepo);
+      await git([...ORCHESTRATOR_GIT_FLAGS, "fetch", "--prune", "--no-auto-maintenance", REMOTE], inRepo);
       const branch = factoryBranch(ticketId, options.branchPrefix);
       const tip = await tipOf(remoteRef(branch));
       const baseTip = await tipOf(remoteRef(base.branch));
@@ -364,12 +372,14 @@ export const gitWorkspace = (options: GitWorkspaceOptions): GitWorkspace => {
         await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", candidate, startTip], inRepo);
         const inAgentDir: GitOptions = { ...inRepo, cwd: paths.dir };
         await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, paths.dir], inRepo);
+        await disableRepoAutoMaintenance(paths.dir, options.gitEnv === undefined ? {} : { env: options.gitEnv });
         await git(
           [
             ...ORCHESTRATOR_GIT_FLAGS,
             "fetch",
             "--quiet",
             "--no-tags",
+            "--no-auto-maintenance",
             options.repoDir,
             `+${candidate}:${remoteRef(branch)}`,
             `+${remoteRef(base.branch)}:${remoteRef(base.branch)}`,
@@ -716,12 +726,14 @@ const session = (ctx: SessionContext): WorkSession => {
         await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", reviewRef, tip], inRepo);
         await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", baseTempRef, base.sha], inRepo);
         await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, reviewDir], inRepo);
+        await disableRepoAutoMaintenance(reviewDir, ctx.gitEnv === undefined ? {} : { env: ctx.gitEnv });
         await git(
           [
             ...ORCHESTRATOR_GIT_FLAGS,
             "fetch",
             "--quiet",
             "--no-tags",
+            "--no-auto-maintenance",
             ctx.repoDir,
             `+${reviewRef}:refs/remotes/${REMOTE}/${branch}`,
             `+${baseTempRef}:refs/remotes/${REMOTE}/${base.branch}`,

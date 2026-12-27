@@ -5,7 +5,13 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { git, gitTry, type GitOptions } from "./git.ts";
+import {
+  disableRepoAutoMaintenance,
+  git,
+  GIT_NO_AUTO_MAINTENANCE_FLAGS,
+  gitTry,
+  type GitOptions,
+} from "./git.ts";
 
 /** Keeps a developer's personal git config (e.g. GPG signing) out of isolated tests by default. */
 export const ISOLATED_GIT_ENV = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } as const;
@@ -54,19 +60,26 @@ export const createTempProject = async (options: CreateTempProjectOptions = {}):
   const gitEnv = options.gitEnv ?? ISOLATED_GIT_ENV;
   const setupAt = (cwd: string): GitOptions => ({ cwd, env: ISOLATED_GIT_ENV });
 
-  await git(["init", "--quiet", "--bare", "--initial-branch=main", remoteDir], setupAt(root));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "init", "--quiet", "--bare", "--initial-branch=main", remoteDir], setupAt(root));
+  await disableRepoAutoMaintenance(remoteDir, { env: ISOLATED_GIT_ENV });
   // Keep the simulated remote server's hooks independent of any client-side global core.hooksPath.
-  await git(["config", "core.hooksPath", join(remoteDir, "hooks")], setupAt(remoteDir));
-  await git(["clone", "--quiet", remoteDir, personDir], setupAt(root));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "config", "core.hooksPath", join(remoteDir, "hooks")], setupAt(remoteDir));
+  await git(
+    [...GIT_NO_AUTO_MAINTENANCE_FLAGS, "clone", "--quiet", ...GIT_NO_AUTO_MAINTENANCE_FLAGS, remoteDir, personDir],
+    setupAt(root),
+  );
   for (const [path, content] of Object.entries(FILES)) {
     mkdirSync(dirname(join(personDir, path)), { recursive: true });
     writeFileSync(join(personDir, path), content);
   }
-  await git(["checkout", "--quiet", "-B", "main"], setupAt(personDir));
-  await git(["add", "--all"], setupAt(personDir));
-  await git([...PERSON, "commit", "--quiet", "-m", "Start the greeting tools project"], setupAt(personDir));
-  await git(["push", "--quiet", "origin", "main"], setupAt(personDir));
-  await git(["clone", "--quiet", remoteDir, repoDir], setupAt(root));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "checkout", "--quiet", "-B", "main"], setupAt(personDir));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "add", "--all"], setupAt(personDir));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, ...PERSON, "commit", "--quiet", "-m", "Start the greeting tools project"], setupAt(personDir));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "push", "--quiet", "origin", "main"], setupAt(personDir));
+  await git(
+    [...GIT_NO_AUTO_MAINTENANCE_FLAGS, "clone", "--quiet", ...GIT_NO_AUTO_MAINTENANCE_FLAGS, remoteDir, repoDir],
+    setupAt(root),
+  );
 
   const remoteTip = (branch: string) => git(["rev-parse", "--verify", `refs/heads/${branch}^{commit}`], setupAt(remoteDir));
 
@@ -93,22 +106,22 @@ export const createTempProject = async (options: CreateTempProjectOptions = {}):
         });
     },
     pushAsPerson: async (branch, file, content, pushOptions = {}) => {
-      await git(["fetch", "--quiet", "--prune", "origin"], setupAt(personDir));
+      await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "fetch", "--quiet", "--prune", "--no-auto-maintenance", "origin"], setupAt(personDir));
       const exists =
         (await gitTry(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], setupAt(personDir))).code === 0;
       await git(
-        ["checkout", "--quiet", "-B", branch, exists ? `origin/${branch}` : (pushOptions.from ?? "origin/main")],
+        [...GIT_NO_AUTO_MAINTENANCE_FLAGS, "checkout", "--quiet", "-B", branch, exists ? `origin/${branch}` : (pushOptions.from ?? "origin/main")],
         setupAt(personDir),
       );
       mkdirSync(dirname(join(personDir, file)), { recursive: true });
       writeFileSync(join(personDir, file), content);
-      await git(["add", "--all"], setupAt(personDir));
-      await git([...PERSON, "commit", "--quiet", "-m", `Change ${file} by hand`], setupAt(personDir));
-      await git(["push", "--quiet", "origin", `${branch}:${branch}`], setupAt(personDir));
+      await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "add", "--all"], setupAt(personDir));
+      await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, ...PERSON, "commit", "--quiet", "-m", `Change ${file} by hand`], setupAt(personDir));
+      await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "push", "--quiet", "origin", `${branch}:${branch}`], setupAt(personDir));
       return remoteTip(branch);
     },
     gitAsPerson: (args, stdin) =>
-      git([...PERSON, ...args], { ...setupAt(personDir), ...(stdin === undefined ? {} : { stdin }) }),
+      git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, ...PERSON, ...args], { ...setupAt(personDir), ...(stdin === undefined ? {} : { stdin }) }),
     cleanup: () => {
       rmSync(root, { recursive: true, force: true });
     },

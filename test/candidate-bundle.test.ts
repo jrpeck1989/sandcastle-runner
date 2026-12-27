@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,7 +7,9 @@ import {
   importAndPushCandidateBundle,
   unpackEngineerOrigin,
 } from "../src/adapters/candidate-bundle.ts";
-import { git } from "../src/adapters/git.ts";
+import { GIT_NO_AUTO_MAINTENANCE_CONFIG, git } from "../src/adapters/git.ts";
+import { ORCHESTRATOR_GIT_FLAGS } from "../src/adapters/git-workspace.ts";
+import { createTempProject } from "../src/adapters/temp-project.ts";
 
 const tempDirs: string[] = [];
 const makeTemp = (prefix: string): string => {
@@ -257,5 +259,82 @@ describe("candidate-bundle adapter", () => {
     if (res.ok) return;
     expect(res.code).toBe("base-drift");
     expect(await sh(["for-each-ref", "refs/heads/factory/issue-19"], remote)).toBe("");
+  }, 30_000);
+
+  it("disables automatic git maintenance and GC on orchestrator flags and disposable repos", async () => {
+    for (const [key, value] of GIT_NO_AUTO_MAINTENANCE_CONFIG) {
+      expect(ORCHESTRATOR_GIT_FLAGS).toContain(`${key}=${value}`);
+    }
+
+    const root = makeTemp("sandcastle-bundle-no-gc-");
+    const { dev, baseSha, baseBundlePath } = await makeBaseRepo(root);
+
+    await sh(["checkout", "--quiet", "-b", "factory/issue-19"], dev);
+    writeFileSync(join(dev, "work.txt"), "candidate commit\n");
+    await sh(["add", "work.txt"], dev);
+    await sh(["commit", "--quiet", "-m", "Add candidate work"], dev);
+    const headSha = await sh(["rev-parse", "HEAD"], dev);
+    const candidateBundlePath = join(root, "candidate.bundle");
+    await sh(["bundle", "create", candidateBundlePath, "refs/heads/factory/issue-19"], dev);
+
+    // Force an aggressive global git config that triggers detached background GC on 2 packs.
+    const xdgDir = join(root, "xdg");
+    mkdirSync(join(xdgDir, "git"), { recursive: true });
+    writeFileSync(
+      join(xdgDir, "git", "config"),
+      [
+        "[maintenance]",
+        "\tauto = true",
+        "\tautoDetach = true",
+        "[gc]",
+        "\tauto = 1",
+        "\tautoPackLimit = 1",
+        "\tautoDetach = true",
+        "[receive]",
+        "\tautogc = true",
+        "",
+      ].join("\n"),
+    );
+
+    const prevXdg = process.env.XDG_CONFIG_HOME;
+    process.env.XDG_CONFIG_HOME = xdgDir;
+    try {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const unpacked = await unpackEngineerOrigin({
+          workDir: join(root, `engineer-${String(attempt)}`),
+          baseBundlePath,
+          baseBranch: "main",
+          baseSha,
+          candidateBundlePath,
+          branch: "factory/issue-19",
+          expectedHeadSha: headSha,
+        });
+        expect(unpacked.ok, unpacked.ok ? "" : unpacked.reason).toBe(true);
+        if (!unpacked.ok) return;
+
+        // Both base and candidate bundles stay unpacked without background GC repacking them mid-clone.
+        const packs = readdirSync(join(unpacked.originDir, "objects", "pack")).filter((name) => name.endsWith(".pack"));
+        expect(packs.length).toBeGreaterThanOrEqual(2);
+
+        if (attempt === 0) {
+          for (const repo of [unpacked.originDir, unpacked.repoDir]) {
+            for (const [key, value] of GIT_NO_AUTO_MAINTENANCE_CONFIG) {
+              expect(await sh(["config", "--local", "--get", key], repo)).toBe(value);
+            }
+          }
+        }
+      }
+    } finally {
+      if (prevXdg === undefined) Reflect.deleteProperty(process.env, "XDG_CONFIG_HOME");
+      else process.env.XDG_CONFIG_HOME = prevXdg;
+    }
+
+    const project = await createTempProject();
+    tempDirs.push(project.root);
+    for (const repo of [project.remoteDir, project.personDir, project.repoDir]) {
+      for (const [key, value] of GIT_NO_AUTO_MAINTENANCE_CONFIG) {
+        expect(await sh(["config", "--local", "--get", key], repo)).toBe(value);
+      }
+    }
   }, 30_000);
 });

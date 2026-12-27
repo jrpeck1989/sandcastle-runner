@@ -200,8 +200,15 @@ describe("GitHub Actions stack drain: repairs", { timeout: 120_000 }, () => {
 
     const runs = await ci.start();
     expect(runs).toHaveLength(1);
-    expect(runs[0]?.job("publish").result).toBe("skipped");
-    ci.takeCalls();
+    const first = runs[0];
+    expect(first?.started, first?.job("settle").log).toEqual([
+      "plan-claim", "engineer-implement-claude", "engineer-review-codex", "engineer-fix-claude", "engineer-rereview-codex",
+      "engineer-fix-2-claude", "stack-record", "settle", "stack-drain",
+    ]);
+    expect(first?.job("engineer-fix-2-claude").result, first?.job("engineer-fix-2-claude").log).toBe(result);
+    expect(first?.job("engineer-fix-2-claude").outputs.fix_cycles_run, first?.job("engineer-fix-2-claude").log).toBe("1");
+    expect(first?.job("publish").result).toBe("skipped");
+    expect(ci.takeCalls()).toEqual(["implement 1", "review 1", "fix 1", "review 1", "fix 1"]);
 
     ci.github.removeLabel(1, "factory:blocked");
     await ci.start();

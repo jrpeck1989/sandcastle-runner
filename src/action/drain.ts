@@ -16,7 +16,7 @@ import { gitHttpAuthEnv } from "../adapters/candidate-bundle.ts";
 import { createGitRepairStateStore } from "../adapters/git-repair-state-store.ts";
 import { createGitRestacker } from "../adapters/git-restack.ts";
 import { ORCHESTRATOR_GIT_FLAGS } from "../adapters/git-workspace.ts";
-import { git } from "../adapters/git.ts";
+import { disableRepoAutoMaintenance, git, GIT_NO_AUTO_MAINTENANCE_FLAGS } from "../adapters/git.ts";
 import { createGitHubHttpClient, GITHUB_API_BASE } from "../adapters/github-http.ts";
 import {
   createGitHubChangeRequestReader,
@@ -84,7 +84,8 @@ export const saveDelivery = async (options: {
   try {
     // Only the budget refs are ever fetched into this repository, never a branch.
     await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", "--bare", repoDir], { cwd: repoDir });
-    await git(["remote", "add", "origin", remoteUrl], { cwd: repoDir });
+    await disableRepoAutoMaintenance(repoDir);
+    await git([...ORCHESTRATOR_GIT_FLAGS, "remote", "add", "origin", remoteUrl], { cwd: repoDir });
     const states = createGitRepairStateStore({ repoDir, gitEnv: gitHttpAuthEnv(token, remoteUrl) });
     const state = (await states.load(repositoryId, ticketId)) ?? emptyRepairState(repositoryId, ticketId);
     await states.save(recordDelivery(state, stackWork, delivery));
@@ -104,7 +105,10 @@ export const runDrain = async (options: DrainOptions): Promise<CliResult> => {
   try {
     // Objects only: nothing from the repository is checked out, so none of it can run here.
     const repoDir = join(workDir, "repo");
-    await git([...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--no-checkout", options.remoteUrl, repoDir], { cwd: workDir, env: gitEnv });
+    await git(
+      [...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--no-checkout", ...GIT_NO_AUTO_MAINTENANCE_FLAGS, options.remoteUrl, repoDir],
+      { cwd: workDir, env: gitEnv },
+    );
     const repairStates = createGitRepairStateStore({ repoDir, gitEnv });
 
     const refused = new Map<TicketId, string>();

@@ -7535,6 +7535,16 @@ var gitEnvironment = (host, extra = {}) => {
 };
 
 // src/adapters/git.ts
+var GIT_NO_AUTO_MAINTENANCE_CONFIG = [
+  ["maintenance.auto", "false"],
+  ["maintenance.autoDetach", "false"],
+  ["gc.auto", "0"],
+  ["gc.autoDetach", "false"],
+  ["receive.autogc", "false"]
+];
+var GIT_NO_AUTO_MAINTENANCE_FLAGS = GIT_NO_AUTO_MAINTENANCE_CONFIG.flatMap(
+  ([key, value2]) => ["-c", `${key}=${value2}`]
+);
 var gitTry = (args2, { cwd, env, stdin: stdin4 }) => new Promise((resolve12, reject) => {
   const child = spawn("git", [...args2], {
     cwd,
@@ -7559,6 +7569,14 @@ var git = async (args2, options) => {
     throw new Error(`git ${subcommand} failed: ${result2.stderr.trim() || `exit code ${String(result2.code)}`}`);
   }
   return result2.stdout.trimEnd();
+};
+var disableRepoAutoMaintenance = async (repoDir, options = {}) => {
+  for (const [key, value2] of GIT_NO_AUTO_MAINTENANCE_CONFIG) {
+    await git(["-c", "core.hooksPath=/dev/null", ...GIT_NO_AUTO_MAINTENANCE_FLAGS, "config", "--local", key, value2], {
+      ...options,
+      cwd: repoDir
+    });
+  }
 };
 
 // src/adapters/git-workspace.ts
@@ -11105,7 +11123,8 @@ var ORCHESTRATOR_GIT_FLAGS = [
   "-c",
   "commit.gpgsign=false",
   "-c",
-  "tag.gpgsign=false"
+  "tag.gpgsign=false",
+  ...GIT_NO_AUTO_MAINTENANCE_FLAGS
 ];
 var ORCHESTRATOR_IDENTITY = [
   ...ORCHESTRATOR_GIT_FLAGS,
@@ -11122,7 +11141,8 @@ var FETCH_FROM_AGENT = [
   "--quiet",
   "--no-tags",
   "--no-recurse-submodules",
-  "--no-write-fetch-head"
+  "--no-write-fetch-head",
+  "--no-auto-maintenance"
 ];
 var oneLine = (text3) => text3.replace(/\s+/g, " ").trim();
 var parseCommitLog = (stdout2) => stdout2.split("\0").slice(0, -1).map((entry) => {
@@ -11266,7 +11286,7 @@ var gitWorkspace = (options) => {
   };
   return {
     inspect: async (ticketId, base) => {
-      await git([...ORCHESTRATOR_GIT_FLAGS, "fetch", "--prune", REMOTE], inRepo);
+      await git([...ORCHESTRATOR_GIT_FLAGS, "fetch", "--prune", "--no-auto-maintenance", REMOTE], inRepo);
       const branch = factoryBranch(ticketId, options.branchPrefix);
       const tip = await tipOf2(remoteRef(branch));
       const baseTip = await tipOf2(remoteRef(base.branch));
@@ -11326,12 +11346,14 @@ var gitWorkspace = (options) => {
         await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", candidate, startTip], inRepo);
         const inAgentDir = { ...inRepo, cwd: paths.dir };
         await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, paths.dir], inRepo);
+        await disableRepoAutoMaintenance(paths.dir, options.gitEnv === void 0 ? {} : { env: options.gitEnv });
         await git(
           [
             ...ORCHESTRATOR_GIT_FLAGS,
             "fetch",
             "--quiet",
             "--no-tags",
+            "--no-auto-maintenance",
             options.repoDir,
             `+${candidate}:${remoteRef(branch)}`,
             `+${remoteRef(base.branch)}:${remoteRef(base.branch)}`
@@ -11587,12 +11609,14 @@ var session = (ctx) => {
         await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", reviewRef, tip], inRepo);
         await git([...ORCHESTRATOR_GIT_FLAGS, "update-ref", baseTempRef, base.sha], inRepo);
         await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", `--initial-branch=${branch}`, reviewDir], inRepo);
+        await disableRepoAutoMaintenance(reviewDir, ctx.gitEnv === void 0 ? {} : { env: ctx.gitEnv });
         await git(
           [
             ...ORCHESTRATOR_GIT_FLAGS,
             "fetch",
             "--quiet",
             "--no-tags",
+            "--no-auto-maintenance",
             ctx.repoDir,
             `+${reviewRef}:refs/remotes/${REMOTE}/${branch}`,
             `+${baseTempRef}:refs/remotes/${REMOTE}/${base.branch}`
@@ -11686,7 +11710,8 @@ var BUNDLE_FETCH_FLAGS = [
   "--quiet",
   "--no-tags",
   "--no-recurse-submodules",
-  "--no-write-fetch-head"
+  "--no-write-fetch-head",
+  "--no-auto-maintenance"
 ];
 var gitHttpAuthEnv = (token, remoteUrl) => {
   const trimmed2 = token?.trim() ?? "";
@@ -11757,6 +11782,11 @@ var unpackEngineerOrigin = async (options) => {
   if (init.code !== 0) {
     return { ok: false, reason: `Failed to initialise local Engineer origin: ${init.stderr.trim()}` };
   }
+  try {
+    await disableRepoAutoMaintenance(originDir);
+  } catch (error3) {
+    return { ok: false, reason: `Failed to configure local Engineer origin: ${errorMessage(error3)}` };
+  }
   const fetchOpts = { cwd: originDir, env: { GIT_NO_LAZY_FETCH: "1" } };
   const baseRef = `refs/heads/${baseBranch}`;
   const fetchedBase = await gitTry([...BUNDLE_FETCH_FLAGS, baseBundlePath, `${baseRef}:${baseRef}`], fetchOpts);
@@ -11798,7 +11828,16 @@ var unpackEngineerOrigin = async (options) => {
     }
   }
   const cloned = await gitTry(
-    [...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--branch", baseBranch, originDir, repoDir],
+    [
+      ...ORCHESTRATOR_GIT_FLAGS,
+      "clone",
+      "--quiet",
+      "--branch",
+      baseBranch,
+      ...GIT_NO_AUTO_MAINTENANCE_FLAGS,
+      originDir,
+      repoDir
+    ],
     { cwd: workDir }
   );
   if (cloned.code !== 0) {
@@ -11858,6 +11897,11 @@ var importAndPushCandidateBundle = async (options) => {
     const init = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", "--bare", tempRepo], { cwd: tempRepo });
     if (init.code !== 0) {
       return { ok: false, code: "bundle-invalid", reason: `Failed to initialise publish staging repo: ${init.stderr.trim()}` };
+    }
+    try {
+      await disableRepoAutoMaintenance(tempRepo);
+    } catch (error3) {
+      return { ok: false, code: "bundle-invalid", reason: `Failed to configure publish staging repo: ${errorMessage(error3)}` };
     }
     const bundleEnv = { cwd: tempRepo, env: { GIT_NO_LAZY_FETCH: "1" } };
     if (baseBundlePath !== void 0 && existsSync2(baseBundlePath)) {
@@ -89806,11 +89850,11 @@ var createRecoveryGitHost = ({ repoDir, gitEnv }) => {
         return { ok: false, detail: `refused to write recovery branch onto default branch "${defaultBranch}"` };
       }
       const targetRef = recoveryBranch.startsWith("refs/heads/") ? recoveryBranch : `refs/heads/${recoveryBranch}`;
-      const existing = await gitTry(["ls-remote", "origin", targetRef], inRepo);
+      const existing = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "ls-remote", "origin", targetRef], inRepo);
       if (existing.code === 0 && existing.stdout.trim() !== "") {
         return { ok: false, detail: `recovery ref "${targetRef}" already exists` };
       }
-      const pushed = await gitTry(["-c", "core.hooksPath=/dev/null", "push", "origin", `${commitSha}:${targetRef}`], inRepo);
+      const pushed = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "push", "origin", `${commitSha}:${targetRef}`], inRepo);
       if (pushed.code !== 0) {
         return { ok: false, detail: pushed.stderr.trim() || `git push exited with ${String(pushed.code)}` };
       }
@@ -89850,18 +89894,25 @@ var createTempProject = async (options = {}) => {
   const personDir = join15(root, "person");
   const gitEnv = options.gitEnv ?? ISOLATED_GIT_ENV;
   const setupAt = (cwd) => ({ cwd, env: ISOLATED_GIT_ENV });
-  await git(["init", "--quiet", "--bare", "--initial-branch=main", remoteDir], setupAt(root));
-  await git(["config", "core.hooksPath", join15(remoteDir, "hooks")], setupAt(remoteDir));
-  await git(["clone", "--quiet", remoteDir, personDir], setupAt(root));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "init", "--quiet", "--bare", "--initial-branch=main", remoteDir], setupAt(root));
+  await disableRepoAutoMaintenance(remoteDir, { env: ISOLATED_GIT_ENV });
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "config", "core.hooksPath", join15(remoteDir, "hooks")], setupAt(remoteDir));
+  await git(
+    [...GIT_NO_AUTO_MAINTENANCE_FLAGS, "clone", "--quiet", ...GIT_NO_AUTO_MAINTENANCE_FLAGS, remoteDir, personDir],
+    setupAt(root)
+  );
   for (const [path2, content] of Object.entries(FILES)) {
     mkdirSync5(dirname6(join15(personDir, path2)), { recursive: true });
     writeFileSync2(join15(personDir, path2), content);
   }
-  await git(["checkout", "--quiet", "-B", "main"], setupAt(personDir));
-  await git(["add", "--all"], setupAt(personDir));
-  await git([...PERSON, "commit", "--quiet", "-m", "Start the greeting tools project"], setupAt(personDir));
-  await git(["push", "--quiet", "origin", "main"], setupAt(personDir));
-  await git(["clone", "--quiet", remoteDir, repoDir], setupAt(root));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "checkout", "--quiet", "-B", "main"], setupAt(personDir));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "add", "--all"], setupAt(personDir));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, ...PERSON, "commit", "--quiet", "-m", "Start the greeting tools project"], setupAt(personDir));
+  await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "push", "--quiet", "origin", "main"], setupAt(personDir));
+  await git(
+    [...GIT_NO_AUTO_MAINTENANCE_FLAGS, "clone", "--quiet", ...GIT_NO_AUTO_MAINTENANCE_FLAGS, remoteDir, repoDir],
+    setupAt(root)
+  );
   const remoteTip = (branch) => git(["rev-parse", "--verify", `refs/heads/${branch}^{commit}`], setupAt(remoteDir));
   return {
     root,
@@ -89881,20 +89932,20 @@ var createTempProject = async (options = {}) => {
       });
     },
     pushAsPerson: async (branch, file, content, pushOptions = {}) => {
-      await git(["fetch", "--quiet", "--prune", "origin"], setupAt(personDir));
+      await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "fetch", "--quiet", "--prune", "--no-auto-maintenance", "origin"], setupAt(personDir));
       const exists5 = (await gitTry(["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`], setupAt(personDir))).code === 0;
       await git(
-        ["checkout", "--quiet", "-B", branch, exists5 ? `origin/${branch}` : pushOptions.from ?? "origin/main"],
+        [...GIT_NO_AUTO_MAINTENANCE_FLAGS, "checkout", "--quiet", "-B", branch, exists5 ? `origin/${branch}` : pushOptions.from ?? "origin/main"],
         setupAt(personDir)
       );
       mkdirSync5(dirname6(join15(personDir, file)), { recursive: true });
       writeFileSync2(join15(personDir, file), content);
-      await git(["add", "--all"], setupAt(personDir));
-      await git([...PERSON, "commit", "--quiet", "-m", `Change ${file} by hand`], setupAt(personDir));
-      await git(["push", "--quiet", "origin", `${branch}:${branch}`], setupAt(personDir));
+      await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "add", "--all"], setupAt(personDir));
+      await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, ...PERSON, "commit", "--quiet", "-m", `Change ${file} by hand`], setupAt(personDir));
+      await git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, "push", "--quiet", "origin", `${branch}:${branch}`], setupAt(personDir));
       return remoteTip(branch);
     },
-    gitAsPerson: (args2, stdin4) => git([...PERSON, ...args2], { ...setupAt(personDir), ...stdin4 === void 0 ? {} : { stdin: stdin4 } }),
+    gitAsPerson: (args2, stdin4) => git([...GIT_NO_AUTO_MAINTENANCE_FLAGS, ...PERSON, ...args2], { ...setupAt(personDir), ...stdin4 === void 0 ? {} : { stdin: stdin4 } }),
     cleanup: () => {
       rmSync6(root, { recursive: true, force: true });
     }
@@ -92809,7 +92860,8 @@ var agentRunner = (config2, runner) => async (cwd, request2) => {
 };
 var createProbeDir = async (stateDir) => {
   const dir3 = mkdtempSync5(join18(stateDir, "probe-"));
-  await git(["init", "--quiet", dir3], { cwd: stateDir });
+  await git([...NO_HOOKS, ...GIT_NO_AUTO_MAINTENANCE_FLAGS, "init", "--quiet", dir3], { cwd: stateDir });
+  await disableRepoAutoMaintenance(dir3);
   writeFileSync4(join18(dir3, "AGENTS.md"), "# Preflight\n\nThis directory is only a connection test. Do not change anything.\n");
   return dir3;
 };
@@ -92885,7 +92937,10 @@ ${repoDir}`) : resolve9(options.cwd, options.stateDir);
   let probeDir;
   try {
     probeDir = await createProbeDir(stateDir);
-    await git([...NO_HOOKS, "fetch", "--quiet", "--no-tags", "origin", defaultBranch.value.name], { cwd: repoDir });
+    await git(
+      [...NO_HOOKS, ...GIT_NO_AUTO_MAINTENANCE_FLAGS, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "origin", defaultBranch.value.name],
+      { cwd: repoDir }
+    );
     const instructions = await gitTry(["show", `${defaultBranch.value.sha}:AGENTS.md`], { cwd: repoDir });
     const assignments = activeAssignments2(config2);
     for (const { role, harness } of assignments) {
@@ -94100,7 +94155,16 @@ var createGitRepairStateStore = (options) => {
   const inRepo = { cwd: options.repoDir, ...options.gitEnv === void 0 ? {} : { env: options.gitEnv } };
   const run6 = (args2, stdin4) => git([...ORCHESTRATOR_GIT_FLAGS, ...args2], { ...inRepo, ...stdin4 === void 0 ? {} : { stdin: stdin4 } });
   let fetched;
-  const fetchOnce = () => fetched ??= run6(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "origin", `+${REF_ROOT2}/*:${REF_ROOT2}/*`]);
+  const fetchOnce = () => fetched ??= run6([
+    "fetch",
+    "--quiet",
+    "--no-tags",
+    "--prune",
+    "--no-write-fetch-head",
+    "--no-auto-maintenance",
+    "origin",
+    `+${REF_ROOT2}/*:${REF_ROOT2}/*`
+  ]);
   const tipOf2 = async (ref) => {
     const found = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], inRepo);
     return found.code === 0 ? found.stdout.trim() : null;
@@ -94219,7 +94283,7 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
   const verifyAgainstPublished = async (request2, tip, baseTip) => {
     const { branch, baseBranch } = request2;
     const no = (detail) => ({ ok: false, detail });
-    await run6(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "origin", PUBLISHED_HEADS_REFSPEC]);
+    await run6(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "--no-auto-maintenance", "origin", PUBLISHED_HEADS_REFSPEC]);
     const publishedTip = await tipOf2(publishedHeadRef(branch));
     if (publishedTip === null) return no("there is no saved copy of what the runner last published to compare them with");
     const published = await publishedCommits(request2, publishedTip, baseTip);
@@ -94290,7 +94354,7 @@ var createGitRestacker = ({ repoDir, gitEnv, readOnly = false }) => {
   };
   const restack = async (request2) => {
     const { branch, baseBranch, ticketId } = request2;
-    await run6(["fetch", "--quiet", "--prune", "origin"]);
+    await run6(["fetch", "--quiet", "--prune", "--no-auto-maintenance", "origin"]);
     const tip = await tipOf2(`refs/remotes/origin/${branch}`);
     const baseTip = await tipOf2(`refs/remotes/origin/${baseBranch}`);
     const refused = (detail) => ({ status: "refused", tip, detail });
@@ -94357,7 +94421,10 @@ var NO_CHECKPOINTS = {
   clear: () => Promise.resolve()
 };
 var remoteHasBranch = async (repoDir, branch, gitEnv) => {
-  const found = await gitTry(["ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${branch}`], { cwd: repoDir, env: gitEnv });
+  const found = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${branch}`], {
+    cwd: repoDir,
+    env: gitEnv
+  });
   if (found.code !== 0 && found.code !== 2) throw new Error(`could not read ${branch} from origin: ${found.stderr.trim()}`);
   return found.code === 0;
 };
@@ -94454,7 +94521,7 @@ var planStackWork = async (options) => {
 var exportStartingBranch = async (options) => {
   const { cwd, branch, headSha: headSha2, outDir } = options;
   const bundlePath = join21(outDir, "candidate.bundle");
-  const pinned = await gitTry(["update-ref", `refs/heads/${branch}`, headSha2], { cwd });
+  const pinned = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "update-ref", `refs/heads/${branch}`, headSha2], { cwd });
   if (pinned.code !== 0) return { ok: false, reason: `Could not point ${branch} at ${headSha2}: ${pinned.stderr.trim()}` };
   const exported = await exportCandidateBundle({ originDir: cwd, branch, bundlePath });
   if (exported.ok && exported.headSha === headSha2) return { ok: true };
@@ -94470,7 +94537,8 @@ var saveDelivery = async (options) => {
   const repoDir = mkdtempSync6(join23(tmpdir8(), "sandcastle-record-"));
   try {
     await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", "--bare", repoDir], { cwd: repoDir });
-    await git(["remote", "add", "origin", remoteUrl], { cwd: repoDir });
+    await disableRepoAutoMaintenance(repoDir);
+    await git([...ORCHESTRATOR_GIT_FLAGS, "remote", "add", "origin", remoteUrl], { cwd: repoDir });
     const states = createGitRepairStateStore({ repoDir, gitEnv: gitHttpAuthEnv(token, remoteUrl) });
     const state = await states.load(repositoryId, ticketId) ?? emptyRepairState(repositoryId, ticketId);
     await states.save(recordDelivery(state, stackWork, delivery));
@@ -94487,7 +94555,10 @@ var runDrain2 = async (options) => {
   const workDir = mkdtempSync6(join23(tmpdir8(), "sandcastle-drain-"));
   try {
     const repoDir = join23(workDir, "repo");
-    await git([...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--no-checkout", options.remoteUrl, repoDir], { cwd: workDir, env: gitEnv });
+    await git(
+      [...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--no-checkout", ...GIT_NO_AUTO_MAINTENANCE_FLAGS, options.remoteUrl, repoDir],
+      { cwd: workDir, env: gitEnv }
+    );
     const repairStates = createGitRepairStateStore({ repoDir, gitEnv });
     const refused = /* @__PURE__ */ new Map();
     const finish = (input, result2) => {
@@ -94694,7 +94765,8 @@ var createOfflineTicketTracker = (trackerType, repositoryId, context5) => {
 };
 var createProbeDir2 = async (workDir) => {
   const dir3 = mkdtempSync7(join24(workDir, "probe-"));
-  await git(["-c", "core.hooksPath=/dev/null", "init", "--quiet", dir3], { cwd: workDir });
+  await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", dir3], { cwd: workDir });
+  await disableRepoAutoMaintenance(dir3);
   writeFileSync6(join24(dir3, "AGENTS.md"), "# Preflight\n\nThis directory is only a connection test. Do not change anything.\n");
   return dir3;
 };
@@ -94831,7 +94903,7 @@ var runLiveEngineer = async (options) => {
     if (!unpacked.ok) {
       return failClosed(unpacked.reason);
     }
-    const bundledSandboxEnv = await gitTry(["-c", "core.hooksPath=/dev/null", "show", `${plan.baseSha}:.sandcastle/.env`], {
+    const bundledSandboxEnv = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "show", `${plan.baseSha}:.sandcastle/.env`], {
       cwd: unpacked.originDir
     });
     if (bundledSandboxEnv.code === 0) {
@@ -94840,7 +94912,7 @@ var runLiveEngineer = async (options) => {
         return failClosed(envProblems.join(" "));
       }
     }
-    const instructions = await gitTry(["-c", "core.hooksPath=/dev/null", "show", `${plan.baseSha}:AGENTS.md`], {
+    const instructions = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "show", `${plan.baseSha}:AGENTS.md`], {
       cwd: unpacked.originDir
     });
     const scopedRoles = rolesForEngineerScope(roleScope, effectiveConfig);
@@ -94944,7 +95016,7 @@ var runLiveEngineer = async (options) => {
     }
     const succeeded = result2.outcome === "approved" || result2.outcome === "ready-for-review" || result2.outcome === "needs-fix" || result2.outcome === "published";
     const branchRefCheck = await gitTry(
-      ["-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "--quiet", `refs/heads/${plan.branch}^{commit}`],
+      [...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--verify", "--quiet", `refs/heads/${plan.branch}^{commit}`],
       { cwd: unpacked.originDir }
     );
     if (branchRefCheck.code === 0) {
@@ -95114,9 +95186,12 @@ var createBaseBundle = async (options) => {
   const { cwd, bundlePath, baseBranch, baseSha, token } = options;
   const authEnv = gitHttpAuthEnv(token);
   const authOpts = Object.keys(authEnv).length === 0 ? {} : { env: authEnv };
-  const shallow = await gitTry(["rev-parse", "--is-shallow-repository"], { cwd });
+  const shallow = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--is-shallow-repository"], { cwd });
   if (shallow.code === 0 && shallow.stdout.trim() === "true") {
-    const unshallowed = await gitTry(["fetch", "--quiet", "--no-tags", "--unshallow", "origin"], { cwd, ...authOpts });
+    const unshallowed = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--unshallow", "origin"],
+      { cwd, ...authOpts }
+    );
     if (unshallowed.code !== 0) {
       return {
         ok: false,
@@ -95124,12 +95199,12 @@ var createBaseBundle = async (options) => {
       };
     }
   }
-  const hasBase = async () => (await gitTry(["cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
+  const hasBase = async () => (await gitTry([...ORCHESTRATOR_GIT_FLAGS, "cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
   if (!await hasBase()) {
-    const fetched = await gitTry(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseBranch}`], {
-      cwd,
-      ...authOpts
-    });
+    const fetched = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "origin", `refs/heads/${baseBranch}`],
+      { cwd, ...authOpts }
+    );
     if (!await hasBase()) {
       return {
         ok: false,
@@ -95138,17 +95213,17 @@ var createBaseBundle = async (options) => {
     }
   }
   const ref = `refs/heads/${baseBranch}`;
-  const checkedOut = await gitTry(["symbolic-ref", "--quiet", "HEAD"], { cwd });
+  const checkedOut = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "symbolic-ref", "--quiet", "HEAD"], { cwd });
   if (checkedOut.code === 0 && checkedOut.stdout.trim() === ref) {
     const head5 = await readHeadSha(cwd);
     if (head5 !== baseSha) {
       return { ok: false, reason: `The checked-out "${baseBranch}" is at ${head5}, not the verified base ${baseSha}.` };
     }
   } else {
-    const pinned = await gitTry(["update-ref", ref, baseSha], { cwd });
+    const pinned = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "update-ref", ref, baseSha], { cwd });
     if (pinned.code !== 0) return { ok: false, reason: `Could not point ${ref} at ${baseSha}: ${pinned.stderr.trim()}` };
   }
-  const bundled = await gitTry(["bundle", "create", bundlePath, ref], { cwd });
+  const bundled = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "bundle", "create", bundlePath, ref], { cwd });
   return bundled.code === 0 ? { ok: true } : { ok: false, reason: `Failed to create base git bundle for Engineer: ${bundled.stderr.trim()}` };
 };
 var failStage = (reason) => ({ exitCode: 1, stdout: errorCommand(reason), stderr: "" });

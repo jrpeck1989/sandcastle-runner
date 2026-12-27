@@ -26,6 +26,7 @@ import { dirname, join, resolve } from "node:path";
 import { gitHttpAuthEnv, importAndPushCandidateBundle } from "../adapters/candidate-bundle.ts";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
 import { gitTry } from "../adapters/git.ts";
+import { ORCHESTRATOR_GIT_FLAGS } from "../adapters/git-workspace.ts";
 import { readGitHubBranchProtection } from "../adapters/github-branch-protection.ts";
 import { createGitHubHttpClient, createGitHubReadOnlyTransport } from "../adapters/github-http.ts";
 import { createGitHubPullEvidenceReader } from "../adapters/github-pull-evidence.ts";
@@ -282,9 +283,12 @@ export const createBaseBundle = async (options: {
   const authEnv = gitHttpAuthEnv(token);
   const authOpts = Object.keys(authEnv).length === 0 ? {} : { env: authEnv };
   // Shallow checkouts (e.g. default actions/checkout fetch-depth: 1) produce incomplete git bundles that fail to unpack.
-  const shallow = await gitTry(["rev-parse", "--is-shallow-repository"], { cwd });
+  const shallow = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--is-shallow-repository"], { cwd });
   if (shallow.code === 0 && shallow.stdout.trim() === "true") {
-    const unshallowed = await gitTry(["fetch", "--quiet", "--no-tags", "--unshallow", "origin"], { cwd, ...authOpts });
+    const unshallowed = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--unshallow", "origin"],
+      { cwd, ...authOpts },
+    );
     if (unshallowed.code !== 0) {
       return {
         ok: false,
@@ -292,12 +296,13 @@ export const createBaseBundle = async (options: {
       };
     }
   }
-  const hasBase = async (): Promise<boolean> => (await gitTry(["cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
+  const hasBase = async (): Promise<boolean> =>
+    (await gitTry([...ORCHESTRATOR_GIT_FLAGS, "cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
   if (!(await hasBase())) {
-    const fetched = await gitTry(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseBranch}`], {
-      cwd,
-      ...authOpts,
-    });
+    const fetched = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "origin", `refs/heads/${baseBranch}`],
+      { cwd, ...authOpts },
+    );
     if (!(await hasBase())) {
       return {
         ok: false,
@@ -306,17 +311,17 @@ export const createBaseBundle = async (options: {
     }
   }
   const ref = `refs/heads/${baseBranch}`;
-  const checkedOut = await gitTry(["symbolic-ref", "--quiet", "HEAD"], { cwd });
+  const checkedOut = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "symbolic-ref", "--quiet", "HEAD"], { cwd });
   if (checkedOut.code === 0 && checkedOut.stdout.trim() === ref) {
     const head = await readHeadSha(cwd);
     if (head !== baseSha) {
       return { ok: false, reason: `The checked-out "${baseBranch}" is at ${head}, not the verified base ${baseSha}.` };
     }
   } else {
-    const pinned = await gitTry(["update-ref", ref, baseSha], { cwd });
+    const pinned = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "update-ref", ref, baseSha], { cwd });
     if (pinned.code !== 0) return { ok: false, reason: `Could not point ${ref} at ${baseSha}: ${pinned.stderr.trim()}` };
   }
-  const bundled = await gitTry(["bundle", "create", bundlePath, ref], { cwd });
+  const bundled = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "bundle", "create", bundlePath, ref], { cwd });
   return bundled.code === 0
     ? { ok: true }
     : { ok: false, reason: `Failed to create base git bundle for Engineer: ${bundled.stderr.trim()}` };
