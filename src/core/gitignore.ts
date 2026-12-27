@@ -103,16 +103,14 @@ const parseSet = (glob: string, start: number): { readonly token: GlobToken; rea
 /** Parses a glob, or returns null when it is malformed. Git never matches a malformed glob. */
 const parseGlob = (glob: string): Glob | null => {
   const tokens: GlobToken[] = [];
-  // Git compares the text before the first special character literally and starts its glob matching
-  // after it, so a `**` there counts as the start of a segment, as in `foo**`.
-  const literalLength = glob.search(/[*?[\\]/);
   let at = 0;
   while (at < glob.length) {
     const char = glob.charAt(at);
     if (char === "*") {
       const start = at;
       while (glob[at] === "*") at += 1;
-      const startsSegment = start === 0 || start === literalLength || glob[start - 1] === "/";
+      // Per gitignore(5), `**` crosses `/` only when it forms a full path segment.
+      const startsSegment = start === 0 || glob[start - 1] === "/";
       const endsSegment = at === glob.length || glob[at] === "/" || glob.startsWith("\\/", at);
       const crossesSlash = at - start > 1 && startsSegment && endsSegment;
       if (crossesSlash && glob[at] === "/") tokens.push({ kind: "optional-segments" });

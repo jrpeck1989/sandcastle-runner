@@ -62,7 +62,6 @@ const CASES: readonly (readonly [string | undefined, string | undefined, boolean
   [".sandcastle/**/.env", undefined, true],
   [".sandcastle/**/**/.env", undefined, true],
   ["/.s**.env", undefined, false],
-  ["*\n!/.sand**", undefined, false],
   // Trailing spaces after an escaped backslash are not escaped themselves.
   [undefined, "foo\\\\ ", false],
   [undefined, "*\n!.env\\\\ ", true],
@@ -157,5 +156,12 @@ describe("isIgnoredInDirectory", () => {
     expect(isIgnoredInDirectory(".sandcastle", ".env", line, `${line}\n.env`)).toBe(true);
     // Takes milliseconds; the limit only has to catch exponential and quadratic work on a busy machine.
     expect(performance.now() - started).toBeLessThan(2_000);
+  });
+
+  it("treats non-segment ** as a single-segment wildcard per gitignore(5)", () => {
+    // Git < 2.48 had a prefix-stripping quirk where `!/.sand**` un-ignored `.sandcastle/.env`;
+    // Git 2.56+ fixed it to match gitignore(5) so `!/.sand**` only un-ignores `.sandcastle` itself.
+    expect(isIgnoredInDirectory(".sandcastle", ".env", "*\n!/.sand**", undefined)).toBe(true);
+    expect(isIgnoredInDirectory(".sandcastle", ".env", "*\n!/.sand**\n!.sandcastle/.env", undefined)).toBe(false);
   });
 });
