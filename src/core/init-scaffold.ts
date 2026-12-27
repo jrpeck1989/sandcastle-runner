@@ -19,10 +19,13 @@ import {
 } from "./config-schema.ts";
 import { collectDisableAutoUpdateEnv, getHarnessBinariesManifest } from "./harness-binaries.ts";
 import {
+  CREDENTIAL_MODES,
   getDefaultRegistry,
   HARNESS_IDS,
+  isCredentialMode,
   isHarnessId,
   sameUnderlyingModel,
+  type CredentialMode,
   type HarnessId,
   type HarnessRegistry,
   type ModelPreset,
@@ -53,6 +56,8 @@ export interface InitScaffoldOptions {
   readonly ticketsDir?: string;
   readonly implementHarness?: HarnessId;
   readonly reviewHarness?: HarnessId;
+  /** Billing mode for every role. Each chosen harness must support it. Defaults to each harness's own default. */
+  readonly credentialMode?: CredentialMode;
   readonly checkCommand?: string;
   readonly runtime?: ContainerRuntime;
   readonly image?: string;
@@ -149,10 +154,23 @@ const pickReviewPreset = (
   return Object.values(registry.models).find((preset) => preset.allowedRoles.includes("review") && isDistinct(preset));
 };
 
+/** Why a harness cannot use a credential mode, or null. */
+const credentialModeProblem = (
+  registry: HarnessRegistry,
+  harness: HarnessId,
+  credentialMode: CredentialMode,
+): string | null => {
+  const supported = registry.harnesses[harness].supportedCredentialModes;
+  return supported.includes(credentialMode)
+    ? null
+    : `Harness "${harness}" does not support credential mode "${credentialMode}". Supported: ${supported.join(", ")}.`;
+};
+
 const buildCallerWorkflow = (params: {
   readonly configPath: string;
   readonly tracker: TrackerType;
   readonly harnesses: readonly HarnessId[];
+  readonly credentialMode?: CredentialMode;
   readonly runnerRepo: string;
   readonly runnerRef: string;
   readonly reviewApp?: string;
@@ -182,12 +200,13 @@ const buildCallerWorkflow = (params: {
   const seenSecrets = new Set<string>(secretEntries.map((entry) => entry.name));
   for (const harnessId of params.harnesses) {
     const def = params.registry.harnesses[harnessId];
-    const slot = def.credentials[def.defaultCredentialMode];
+    const credentialMode = params.credentialMode ?? def.defaultCredentialMode;
+    const slot = def.credentials[credentialMode];
     if (slot !== undefined && !seenSecrets.has(slot.hostEnvVar)) {
       seenSecrets.add(slot.hostEnvVar);
       secretEntries.push({
         name: slot.hostEnvVar,
-        comment: `${def.label} (${def.defaultCredentialMode}) credential — keep exclusively one mode set`,
+        comment: `${def.label} (${credentialMode}) credential — keep exclusively one mode set`,
       });
     }
   }
@@ -399,6 +418,19 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
     errors.push(`Unsupported review harness "${String(reviewHarness)}". Supported: ${HARNESS_IDS.join(", ")}.`);
   }
 
+  const credentialMode = options.credentialMode;
+  if (credentialMode !== undefined) {
+    if (!isCredentialMode(credentialMode)) {
+      errors.push(`Unsupported credential mode "${String(credentialMode)}". Supported: ${CREDENTIAL_MODES.join(", ")}.`);
+    } else {
+      for (const harness of new Set([implementHarness, reviewHarness])) {
+        if (!isHarnessId(harness)) continue;
+        const problem = credentialModeProblem(registry, harness, credentialMode);
+        if (problem !== null) errors.push(problem);
+      }
+    }
+  }
+
   const includeWorkflow = options.includeWorkflow ?? tracker !== "local-markdown";
   const workflowPath = normalizeRelativePath(options.workflowPath ?? DEFAULT_WORKFLOW_PATH);
   if (includeWorkflow && !isSafeRelativePath(workflowPath)) {
@@ -472,6 +504,16 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
     };
   }
 
+  // Without --review-harness the reviewer is picked above, so its harness is only known now.
+  const reviewerProblem =
+    credentialMode === undefined ? null : credentialModeProblem(registry, reviewPreset.harness, credentialMode);
+  if (reviewerProblem !== null) {
+    return {
+      ok: false,
+      errors: [`${reviewerProblem} It was selected as the default reviewer; choose a different --review-harness.`],
+    };
+  }
+
   const prWriterPresetKey =
     registry.defaultPrWriterPresets?.[implementPreset.harness] ?? registry.defaultRolePresets["pr-writer"];
   const prWriterPreset = registry.models[prWriterPresetKey];
@@ -499,18 +541,23 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
     implementPreset.key === registry.defaultRolePresets.implement &&
     reviewPreset.key === registry.defaultRolePresets.review;
 
+  const roleConfig = (preset: ModelPreset): Record<string, unknown> => ({
+    preset: preset.key,
+    ...(credentialMode !== undefined ? { credentialMode } : {}),
+  });
+
   const rawConfig: Record<string, unknown> = {
     schemaVersion: CONFIG_SCHEMA_VERSION,
     requireDistinctReviewer: true,
     prCopyMode: "llm",
     tracker: trackerConfig,
     ...(checksConfig !== undefined ? { checks: checksConfig } : {}),
-    ...(!usesDefaultRoleAssignments
+    ...(!usesDefaultRoleAssignments || credentialMode !== undefined
       ? {
           roles: {
-            implement: { preset: implementPreset.key },
-            fix: { preset: implementPreset.key },
-            review: { preset: reviewPreset.key },
+            implement: roleConfig(implementPreset),
+            fix: roleConfig(implementPreset),
+            review: roleConfig(reviewPreset),
           },
         }
       : {}),
@@ -550,6 +597,7 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
         configPath,
         tracker,
         harnesses: activeHarnesses,
+        ...(credentialMode !== undefined ? { credentialMode } : {}),
         runnerRepo,
         runnerRef,
         ...(reviewApp !== undefined ? { reviewApp } : {}),

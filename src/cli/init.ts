@@ -15,7 +15,14 @@ import {
   type ContainerRuntime,
   type TrackerType,
 } from "../core/config-schema.ts";
-import { HARNESS_IDS, isHarnessId, type HarnessId } from "../core/harness-registry.ts";
+import {
+  CREDENTIAL_MODES,
+  HARNESS_IDS,
+  isCredentialMode,
+  isHarnessId,
+  type CredentialMode,
+  type HarnessId,
+} from "../core/harness-registry.ts";
 import {
   buildInitScaffold,
   renderInitSummary,
@@ -51,6 +58,7 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
   let ticketsDir: string | undefined;
   let implementHarness: HarnessId | undefined;
   let reviewHarness: HarnessId | undefined;
+  let credentialMode: CredentialMode | undefined;
   let checkCommand: string | undefined;
   let runtime: ContainerRuntime | undefined;
   let image: string | undefined;
@@ -114,6 +122,13 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
       }
       reviewHarness = value;
       i += 1;
+    } else if (arg === "--credential-mode") {
+      const value = takeFlagValue(args, i, "--credential-mode");
+      if (!isCredentialMode(value)) {
+        throw new Error(`--credential-mode must be one of: ${CREDENTIAL_MODES.join(", ")}.`);
+      }
+      credentialMode = value;
+      i += 1;
     } else if (arg === "--check-command" || arg === "--check") {
       checkCommand = takeFlagValue(args, i, arg);
       detectCheckCommand = false;
@@ -162,6 +177,7 @@ const parseInitArgs = (args: readonly string[]): ParsedInitArgs => {
       ...(ticketsDir !== undefined ? { ticketsDir } : {}),
       ...(implementHarness !== undefined ? { implementHarness } : {}),
       ...(reviewHarness !== undefined ? { reviewHarness } : {}),
+      ...(credentialMode !== undefined ? { credentialMode } : {}),
       ...(checkCommand !== undefined ? { checkCommand } : {}),
       ...(runtime !== undefined ? { runtime } : {}),
       ...(image !== undefined ? { image } : {}),

@@ -31,6 +31,7 @@ const USAGE = [
   "Usage:",
   "  sandcastle-runner init [--tracker <github-issues|linear|local-markdown>] [--team-key <key>]",
   "                         [--implement-harness <harness>] [--review-harness <harness>]",
+  "                         [--credential-mode <api-key|subscription>]",
   "                         [--check-command <cmd>] [--runtime <docker|podman>] [--image <ref>]",
   "                         [--config <path>] [--workflow-path <path> | --no-workflow]",
   "                         [--runner-repo <owner/name>] [--runner-ref <40-hex-sha>] [--review-app <slug>]",
