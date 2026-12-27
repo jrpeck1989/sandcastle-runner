@@ -29,6 +29,7 @@ import {
   type HarnessId,
   type HarnessRegistry,
   type ModelPreset,
+  type Role,
 } from "./harness-registry.ts";
 import { DEFAULT_BRANCH_PREFIX } from "./pull-evidence.ts";
 import { trackerSupportsCiDrain } from "./stack-drain.ts";
@@ -108,7 +109,7 @@ const isSafeRelativePath = (value: string): boolean => {
 
 const normalizeRelativePath = (value: string): string => value.replace(/\\/g, "/").trim();
 
-const presetsForHarness = (registry: HarnessRegistry, harness: HarnessId, role: "implement" | "review"): ModelPreset[] =>
+const presetsForHarness = (registry: HarnessRegistry, harness: HarnessId, role: Role): ModelPreset[] =>
   Object.values(registry.models).filter((preset) => preset.harness === harness && preset.allowedRoles.includes(role));
 
 const pickImplementPreset = (registry: HarnessRegistry, harness: HarnessId): ModelPreset | undefined => {
@@ -514,9 +515,23 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
     };
   }
 
+  // The same order in which the config resolver picks a PR writer that the config leaves out.
   const prWriterPresetKey =
-    registry.defaultPrWriterPresets?.[implementPreset.harness] ?? registry.defaultRolePresets["pr-writer"];
+    registry.defaultPrWriterPresets?.[implementPreset.harness] ??
+    presetsForHarness(registry, implementPreset.harness, "pr-writer")[0]?.key ??
+    registry.defaultRolePresets["pr-writer"];
   const prWriterPreset = registry.models[prWriterPresetKey];
+  // The PR writer inherits the implementer's credential only on the same harness; a custom registry can map it elsewhere.
+  const separatePrWriter =
+    prWriterPreset !== undefined && prWriterPreset.harness !== implementPreset.harness ? prWriterPreset : undefined;
+  const prWriterProblem =
+    credentialMode === undefined || separatePrWriter === undefined
+      ? null
+      : credentialModeProblem(registry, separatePrWriter.harness, credentialMode);
+  if (prWriterProblem !== null) {
+    return { ok: false, errors: [`${prWriterProblem} The registry assigns it to the pr-writer role.`] };
+  }
+
   const usesUnverifiedModel =
     !implementPreset.verified || !reviewPreset.verified || (prWriterPreset !== undefined && !prWriterPreset.verified);
 
@@ -558,6 +573,9 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
             implement: roleConfig(implementPreset),
             fix: roleConfig(implementPreset),
             review: roleConfig(reviewPreset),
+            ...(credentialMode !== undefined && separatePrWriter !== undefined
+              ? { "pr-writer": roleConfig(separatePrWriter) }
+              : {}),
           },
         }
       : {}),
@@ -589,7 +607,13 @@ export const buildInitScaffold = (options: InitScaffoldOptions = {}): InitScaffo
   ];
 
   if (includeWorkflow) {
-    const activeHarnesses = [...new Set<HarnessId>([implementPreset.harness, reviewPreset.harness])];
+    const activeHarnesses = [
+      ...new Set<HarnessId>([
+        implementPreset.harness,
+        reviewPreset.harness,
+        ...(separatePrWriter !== undefined ? [separatePrWriter.harness] : []),
+      ]),
+    ];
     files.push({
       path: workflowPath,
       kind: "workflow",

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
 import { parseDockerfileInstructions } from "../src/core/harness-binaries.ts";
+import { getDefaultRegistry } from "../src/core/harness-registry.ts";
 import {
   buildInitScaffold,
   DEFAULT_CONFIG_PATH,
@@ -204,6 +205,36 @@ describe("buildInitScaffold", () => {
     it("leaves credentialMode out of the config when it is not given", () => {
       expect(scaffold({}).config.roles).toBeUndefined();
       expect(JSON.stringify(scaffold({ implementHarness: "codex" }).config)).not.toContain("credentialMode");
+    });
+
+    it("covers a custom registry's PR writer on another harness", () => {
+      const defaults = getDefaultRegistry();
+      const writerOn = (preset: string) => ({
+        ...defaults,
+        defaultPrWriterPresets: { ...defaults.defaultPrWriterPresets, "claude-code": preset },
+      });
+
+      const { config, providerSecrets } = scaffold({ registry: writerOn("codex-luna"), credentialMode: "subscription" });
+      expect(config.roles?.["pr-writer"]).toEqual({ preset: "codex-luna", credentialMode: "subscription" });
+      expect(providerSecrets).toEqual(["SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN", "SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN"]);
+
+      const withoutMode = scaffold({ registry: writerOn("codex-luna") });
+      expect(withoutMode.config.roles).toBeUndefined();
+      expect(withoutMode.providerSecrets).toEqual(["SANDCASTLE_CLAUDE_API_KEY", "SANDCASTLE_CODEX_API_KEY"]);
+
+      expect(buildInitScaffold({ registry: writerOn("antigravity-hydrogen"), credentialMode: "subscription" })).toEqual({
+        ok: false,
+        errors: [
+          'Harness "antigravity" does not support credential mode "subscription". Supported: api-key. The registry assigns it to the pr-writer role.',
+        ],
+      });
+    });
+
+    it("picks the same PR writer as the config resolver when the registry maps none for the harness", () => {
+      const registry = { ...getDefaultRegistry(), defaultPrWriterPresets: {} };
+      const { config, providerSecrets } = scaffold({ registry, implementHarness: "codex", credentialMode: "subscription" });
+      expect(config.roles).not.toHaveProperty("pr-writer");
+      expect(providerSecrets).toEqual(["SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN"]);
     });
 
     it("refuses a mode that the author or the reviewer harness does not support, and unknown modes", () => {
