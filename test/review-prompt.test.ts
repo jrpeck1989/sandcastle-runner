@@ -174,6 +174,27 @@ describe("buildFixPrompt and extractAddressedFindingIds", () => {
     expect(built.prompt).toContain("cycle 1 of 3");
   });
 
+  it("asks the fixer for one full check after the last edit, with its exit code and output kept", () => {
+    const built = buildFixPrompt({
+      cycle: 1,
+      maxFixCycles: 3,
+      ticket: sampleTicket,
+      skills,
+      branch: "factory/issue-7",
+      baseBranch: "main",
+      checkCommand: "sh check.sh",
+      findings: [sampleFinding],
+    });
+
+    expect(built.ok).toBe(true);
+    if (!built.ok) return;
+    const prompt = built.prompt.replace(/\s+/g, " ");
+    expect(prompt).toMatch(/Finish every edit, including documentation, and then run .*`sh check\.sh` once/);
+    expect(prompt).toContain("It must pass before you finish");
+    expect(prompt).toContain('( sh check.sh ) > /tmp/check.log 2>&1; echo "exit code: $?"');
+    expect(prompt).toContain("do not run it again unless you change a file");
+  });
+
   it("extracts which expected finding IDs were addressed in the fixer's response", () => {
     const response = [
       "F-1 — fixed — updated greeting.sh:2 to use printf",
