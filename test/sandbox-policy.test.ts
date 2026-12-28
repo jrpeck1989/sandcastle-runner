@@ -78,6 +78,22 @@ describe("sandbox policy and hardening", () => {
     });
   });
 
+  it("allows only the hosts of the active Antigravity credential mode", () => {
+    const hostsFor = (env: Record<string, string>, credentialMode?: "api-key" | "subscription") => {
+      const built = buildSandboxSpec({
+        env,
+        credentialPolicy: { kind: "harness", harness: "antigravity", ...(credentialMode === undefined ? {} : { credentialMode }) },
+      });
+      if (!built.ok) throw new Error(built.problems.join(" "));
+      return built.spec.egress.allowedHosts;
+    };
+    const subscriptionHosts = ["oauth2.googleapis.com", "www.googleapis.com", "daily-cloudcode-pa.googleapis.com"];
+    expect(hostsFor({ GEMINI_API_KEY: "key" }, "api-key")).toEqual(["generativelanguage.googleapis.com"]);
+    expect(hostsFor({ ANTIGRAVITY_OAUTH_TOKEN: "sign-in" }, "subscription")).toEqual(subscriptionHosts);
+    // Without an explicit mode, the credential that is present decides.
+    expect(hostsFor({ ANTIGRAVITY_OAUTH_TOKEN: "sign-in" })).toEqual(subscriptionHosts);
+  });
+
   it("rejects privilege-weakening runArgs, forbidden mounts, and leaked credentials", () => {
     const built = buildSandboxSpec({
       runtime: "docker",

@@ -267,7 +267,7 @@ describe("CLI init subcommand", () => {
   });
 
   it.each([
-    [["--harness", "antigravity", "--credential-mode", "subscription"], 'Harness "antigravity" does not support credential mode "subscription"'],
+    [["--harness", "opencode", "--credential-mode", "subscription"], 'Harness "opencode" does not support credential mode "subscription"'],
     [["--credential-mode", "oauth"], "--credential-mode must be one of: subscription, api-key."],
     [["--credential-mode"], "Flag --credential-mode requires a value."],
   ])("refuses init %j without writing any files", async (args, message) => {

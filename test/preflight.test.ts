@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
 import { createLiveProofAuthority } from "../src/core/live-proof.ts";
 import { runPreflight } from "../src/core/preflight.ts";
+import { simulatedHostEnvForConfig, preflightScenarioPlan } from "../src/core/preflight-scenarios.ts";
 import { PROBE_ANSWER } from "../src/core/probe-prompt.ts";
 import { SIMULATION_REPORT } from "../src/core/simulated-clients.ts";
 
@@ -39,6 +40,32 @@ describe("preflight pipeline", () => {
     expect(report.probeSource).toBe("simulated");
     expect(report.liveProof).toBeUndefined();
     expect(report.roles.every((r) => r.status === "pass")).toBe(true);
+  });
+
+  it("gives simulated Antigravity subscription roles a dummy sign-in that passes the access stage", async () => {
+    const role = { harness: "antigravity", credentialMode: "subscription" };
+    const config = makeConfig({
+      roles: {
+        implement: { ...role, model: "gemini-4-neon" },
+        fix: { ...role, model: "gemini-4-neon" },
+        review: { ...role, model: "gemini-4-hydrogen" },
+      },
+      registry: { models: { "antigravity-hydrogen": { allowedRoles: ["review", "pr-writer"] } } },
+      verifiedCapabilities: { requireVerifiedModels: false },
+    });
+    const containerVars = new Set<string>();
+    const report = await runPreflight({
+      mode: "simulated",
+      config,
+      hostEnv: simulatedHostEnvForConfig(config, preflightScenarioPlan("success")),
+      requireVerifiedModels: false,
+      probe: ({ env }) => {
+        for (const name of Object.keys(env)) containerVars.add(name);
+        return Promise.resolve({ lines: [], exitCode: 0, timedOut: false });
+      },
+    });
+    expect(report.stage).not.toBe("access");
+    expect([...containerVars]).toEqual(["ANTIGRAVITY_OAUTH_TOKEN"]);
   });
 
   it("stops at access stage with zero probe calls when credentials are ambiguous or missing", async () => {

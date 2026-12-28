@@ -25,6 +25,7 @@ export * from "./local-markdown.ts";
 export * from "./queue-preview.ts";
 export * from "./env-guard.ts";
 export * from "./gitignore.ts";
+export * from "./antigravity-credential.ts";
 export * from "./credential-guard.ts";
 export * from "./teardown.ts";
 export * from "./bounded-sandbox.ts";

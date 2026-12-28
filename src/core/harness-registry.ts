@@ -45,6 +45,8 @@ export interface ExecutionLimits {
 export interface HarnessCredentialSlot {
   readonly containerEnvVar: string;
   readonly hostEnvVar: string;
+  /** Hosts this mode talks to, when they differ from the harness's `defaultEgressHosts`. */
+  readonly egressHosts?: readonly string[];
 }
 
 export interface LimitEnforcement {
@@ -331,6 +333,9 @@ const parseLimits = (raw: unknown, path: string, issues: RegistryIssue[]): Execu
   return { timeoutMs, maxTurns, maxBudgetUsd };
 };
 
+const isHostList = (value: unknown): value is readonly string[] =>
+  Array.isArray(value) && value.every((host) => typeof host === "string" && HOSTNAME_PATTERN.test(host));
+
 const parseHarnessDefinition = (id: HarnessId, raw: unknown, issues: RegistryIssue[]): HarnessDefinition | undefined => {
   const path = `harnesses.${id}`;
   if (!isRecord(raw)) {
@@ -394,7 +399,19 @@ const parseHarnessDefinition = (id: HarnessId, raw: unknown, issues: RegistryIss
       });
       return undefined;
     }
-    credentials[mode] = { containerEnvVar: slot.containerEnvVar, hostEnvVar: slot.hostEnvVar };
+    if (slot.egressHosts !== undefined && !isHostList(slot.egressHosts)) {
+      issues.push({
+        code: "REGISTRY_INVALID_HARNESS",
+        path: `${path}.credentials.${mode}.egressHosts`,
+        message: `"egressHosts" must be an array of valid hostnames.`,
+      });
+      return undefined;
+    }
+    credentials[mode] = {
+      containerEnvVar: slot.containerEnvVar,
+      hostEnvVar: slot.hostEnvVar,
+      ...(slot.egressHosts !== undefined ? { egressHosts: [...slot.egressHosts] } : {}),
+    };
   }
   if (typeof raw.effortSupport !== "string" || !(EFFORT_SUPPORT_LEVELS as readonly string[]).includes(raw.effortSupport)) {
     issues.push({ code: "REGISTRY_INVALID_HARNESS", path: `${path}.effortSupport`, message: `Invalid effortSupport value.` });
@@ -417,10 +434,7 @@ const parseHarnessDefinition = (id: HarnessId, raw: unknown, issues: RegistryIss
     issues.push({ code: "REGISTRY_INVALID_HARNESS", path: `${path}.structuredOutput`, message: `Invalid structuredOutput mode.` });
     return undefined;
   }
-  if (
-    !Array.isArray(raw.defaultEgressHosts) ||
-    !raw.defaultEgressHosts.every((host): host is string => typeof host === "string" && HOSTNAME_PATTERN.test(host))
-  ) {
+  if (!isHostList(raw.defaultEgressHosts)) {
     issues.push({
       code: "REGISTRY_INVALID_HARNESS",
       path: `${path}.defaultEgressHosts`,
@@ -652,6 +666,17 @@ export const getDefaultRegistry = (): HarnessRegistry => {
   return cachedDefaultRegistry;
 };
 
+const withoutEgressHosts = (credentials: HarnessDefinition["credentials"]): HarnessDefinition["credentials"] =>
+  Object.fromEntries(
+    Object.entries(credentials).map(([mode, { containerEnvVar, hostEnvVar }]) => [mode, { containerEnvVar, hostEnvVar }]),
+  );
+
+/** Hosts a harness must reach to sign in and answer in one credential mode. */
+export const egressHostsFor = (
+  harness: HarnessDefinition,
+  credentialMode: CredentialMode = harness.defaultCredentialMode,
+): readonly string[] => harness.credentials[credentialMode]?.egressHosts ?? harness.defaultEgressHosts;
+
 /** Applies project-level harness, model preset, and default role overrides without code changes. */
 export const applyRegistryOverrides = (base: HarnessRegistry, overrides?: RegistryOverrides): RegistryParseResult => {
   if (overrides === undefined) return { ok: true, registry: base };
@@ -700,6 +725,8 @@ export const applyRegistryOverrides = (base: HarnessRegistry, overrides?: Regist
         supportedCredentialModes: [...nextModes],
         defaultCredentialMode: nextDefaultMode,
         ...(patch.effortSupport !== undefined ? { effortSupport: patch.effortSupport } : {}),
+        // A project's own host list applies to every credential mode.
+        ...(patch.defaultEgressHosts !== undefined ? { credentials: withoutEgressHosts(existing.credentials) } : {}),
         defaultEgressHosts: [...nextHosts],
       };
     }

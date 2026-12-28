@@ -8,6 +8,7 @@ import {
   validateProviderCredentialValue,
 } from "../src/core/credential-guard.ts";
 import { getDefaultRegistry } from "../src/core/harness-registry.ts";
+import { antigravitySignIn, base64, FAKE_REFRESH_TOKEN } from "./helpers/antigravity-sign-in.ts";
 
 const join = (...parts: string[]): string => parts.join("");
 
@@ -58,6 +59,18 @@ describe("credential guard", () => {
       hostVar: "SANDCASTLE_ANTIGRAVITY_API_KEY",
       env: { GEMINI_API_KEY: "test-gemini-key" },
     });
+
+    for (const value of [antigravitySignIn(), base64(antigravitySignIn())]) {
+      expect(
+        credentialPlan("antigravity", { SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: value }, { registry, credentialMode: "subscription" }),
+      ).toEqual({
+        ok: true,
+        mode: "subscription",
+        containerVar: "ANTIGRAVITY_OAUTH_TOKEN",
+        hostVar: "SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN",
+        env: { ANTIGRAVITY_OAUTH_TOKEN: value },
+      });
+    }
 
     expect(
       credentialPlan("opencode", { SANDCASTLE_OPENROUTER_API_KEY: "test-openrouter-key" }, { registry }),
@@ -111,8 +124,8 @@ describe("credential guard", () => {
 
   it("refuses unsupported credential modes and swapped Claude credential prefixes", () => {
     const unsupported = credentialPlan(
-      "antigravity",
-      { SANDCASTLE_ANTIGRAVITY_API_KEY: "gemini-key" },
+      "opencode",
+      { SANDCASTLE_OPENROUTER_API_KEY: "openrouter-key" },
       { registry, credentialMode: "subscription" },
     );
     expect(unsupported.ok).toBe(false);
@@ -128,6 +141,27 @@ describe("credential guard", () => {
 
     const swappedSubInApi = validateProviderCredentialValue("claude-code", "api-key", join("sk-", "ant-oat-wrongslot"));
     expect(swappedSubInApi).toContain("subscription token");
+  });
+
+  it("keeps the two Antigravity billing modes apart", () => {
+    const API_SLOT = "SANDCASTLE_ANTIGRAVITY_API_KEY";
+    const SUB_SLOT = "SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN";
+    const signIn = antigravitySignIn();
+    const codeFor = (env: Record<string, string>, credentialMode?: "api-key" | "subscription") => {
+      const plan = credentialPlan("antigravity", env, { registry, ...(credentialMode === undefined ? {} : { credentialMode }) });
+      if (plan.ok) return "ok";
+      expect(plan.reason).not.toContain(FAKE_REFRESH_TOKEN);
+      return plan.code;
+    };
+    expect(codeFor({ [API_SLOT]: "gemini-key", [SUB_SLOT]: signIn })).toBe("ambiguous-access");
+    expect(codeFor({ [API_SLOT]: "gemini-key", [SUB_SLOT]: signIn }, "subscription")).toBe("ambiguous-access");
+    expect(codeFor({ [API_SLOT]: "gemini-key" }, "subscription")).toBe("billing-mode-mismatch");
+    expect(codeFor({ [SUB_SLOT]: signIn }, "api-key")).toBe("billing-mode-mismatch");
+    expect(codeFor({ [SUB_SLOT]: join("AI", "za", "x".repeat(35)) })).toBe("swapped-credential");
+    expect(codeFor({ [SUB_SLOT]: FAKE_REFRESH_TOKEN })).toBe("swapped-credential");
+    for (const value of [signIn, base64(signIn)]) expect(codeFor({ [API_SLOT]: value })).toBe("swapped-credential");
+    expect(checkContainerEnv("antigravity", { GEMINI_API_KEY: "a", ANTIGRAVITY_OAUTH_TOKEN: signIn }, { registry })).toHaveLength(1);
+    expect(checkContainerEnv("codex", { CODEX_API_KEY: "a", ANTIGRAVITY_OAUTH_TOKEN: "" }, { registry })).toHaveLength(1);
   });
 
   it("rejects forbidden, empty-string, foreign, secret-like, missing, or dual credentials in container env", () => {
@@ -201,6 +235,8 @@ describe("credential guard", () => {
         "CODEX_API_KEY",
         "CODEX_ACCESS_TOKEN",
         "GEMINI_API_KEY",
+        "ANTIGRAVITY_OAUTH_TOKEN",
+        "SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN",
         "OPENROUTER_API_KEY",
       ]),
     );

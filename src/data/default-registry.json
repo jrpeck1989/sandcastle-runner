@@ -53,12 +53,17 @@
     "antigravity": {
       "label": "Antigravity",
       "liveSupported": true,
-      "supportedCredentialModes": ["api-key"],
+      "supportedCredentialModes": ["subscription", "api-key"],
       "defaultCredentialMode": "api-key",
       "credentials": {
         "api-key": {
           "containerEnvVar": "GEMINI_API_KEY",
           "hostEnvVar": "SANDCASTLE_ANTIGRAVITY_API_KEY"
+        },
+        "subscription": {
+          "containerEnvVar": "ANTIGRAVITY_OAUTH_TOKEN",
+          "hostEnvVar": "SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN",
+          "egressHosts": ["oauth2.googleapis.com", "www.googleapis.com", "daily-cloudcode-pa.googleapis.com"]
         }
       },
       "effortSupport": "unverified",

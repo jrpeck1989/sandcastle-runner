@@ -464,7 +464,7 @@ const auditCredentials = (
             status: "fail",
             code: "DOCTOR_CREDENTIALS_SWAPPED",
             message: `Invalid ${harnessId} credential in ${varName}: ${prefixProblem}.`,
-            remediation: `Move the credential into the matching ${harnessId} slot so billing mode and token type agree.`,
+            remediation: `Store a valid credential in the matching ${harnessId} slot so billing mode and token type agree.`,
           });
         }
       }

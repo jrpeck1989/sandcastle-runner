@@ -7,6 +7,7 @@ import {
   type BranchProtectionSnapshot,
   type DoctorAuditInput,
 } from "../src/core/doctor.ts";
+import { antigravitySignIn, FAKE_REFRESH_TOKEN } from "./helpers/antigravity-sign-in.ts";
 
 const makeValidConfigResult = (overrides: Record<string, unknown> = {}) => {
   const raw = {
@@ -206,6 +207,21 @@ describe("runDoctorAudit (pure core)", () => {
     );
     expect(ciCoexistence.ok).toBe(false);
     expect(ciCoexistence.findings.some((f) => f.status === "fail" && f.code === "DOCTOR_CREDENTIALS_FORBIDDEN_COEXISTENCE")).toBe(true);
+  });
+
+  it("audits the Antigravity subscription credential without leaking it", () => {
+    const codesFor = (hostEnv: Record<string, string>): string[] => {
+      const report = runDoctorAudit(makeHealthyInput({ hostEnv }));
+      expect(JSON.stringify(report)).not.toContain(FAKE_REFRESH_TOKEN);
+      return report.findings.filter((f) => f.status === "fail").map((f) => f.code);
+    };
+    const signIn = antigravitySignIn();
+    expect(codesFor({ SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: signIn })).not.toContain("DOCTOR_CREDENTIALS_SWAPPED");
+    expect(codesFor({ SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: FAKE_REFRESH_TOKEN })).toContain("DOCTOR_CREDENTIALS_SWAPPED");
+    expect(codesFor({ SANDCASTLE_ANTIGRAVITY_API_KEY: signIn })).toContain("DOCTOR_CREDENTIALS_SWAPPED");
+    expect(codesFor({ SANDCASTLE_ANTIGRAVITY_API_KEY: "key", SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: signIn })).toContain(
+      "DOCTOR_CREDENTIALS_AMBIGUOUS",
+    );
   });
 
   it("audits branch protection for human-only merges, admin bypass, auto-merge, rulesets, and offline/local modes", () => {

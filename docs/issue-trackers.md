@@ -124,7 +124,7 @@ sandcastle-runner init --tracker local-markdown --tickets-dir tickets
 
 Pass `--runner-ref <40-hex-sha>` to pin `.github/workflows/delivery.yml` immediately, `--team-key <KEY>` to set `tracker.teamKey` for multi-team Linear workspaces, and `--check-command "<cmd>"` if your project check command cannot be auto-detected. Run `sandcastle-runner doctor` afterward to audit the repository before enabling live writes.
 
-Pass `--credential-mode <api-key|subscription>` to choose how the model providers bill you. It sets `credentialMode` on the `implement`, `fix`, and `review` roles (the PR writer inherits it) and wires the matching secret into the caller workflow, for example `SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN` instead of `SANDCASTLE_CLAUDE_API_KEY`. Every harness you choose must support the mode: `claude-code` and `codex` support both, while `antigravity` and `opencode` support only `api-key`. Without the flag, each harness uses its default mode (`api-key`).
+Pass `--credential-mode <api-key|subscription>` to choose how the model providers bill you. It sets `credentialMode` on the `implement`, `fix`, and `review` roles (the PR writer inherits it) and wires the matching secret into the caller workflow, for example `SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN` instead of `SANDCASTLE_CLAUDE_API_KEY`. Every harness you choose must support the mode: `claude-code`, `codex`, and `antigravity` support both, while `opencode` supports only `api-key`. Without the flag, each harness uses its default mode (`api-key`).
 
 ## Local Markdown
 

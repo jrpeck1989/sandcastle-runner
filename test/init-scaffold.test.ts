@@ -207,6 +207,15 @@ describe("buildInitScaffold", () => {
       expect(JSON.stringify(scaffold({ implementHarness: "codex" }).config)).not.toContain("credentialMode");
     });
 
+    it("wires only the subscription secret for Antigravity", () => {
+      const { providerSecrets } = scaffold({
+        implementHarness: "antigravity",
+        reviewHarness: "claude-code",
+        credentialMode: "subscription",
+      });
+      expect(providerSecrets).toEqual(["SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN", "SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN"]);
+    });
+
     it("covers a custom registry's PR writer on another harness", () => {
       const defaults = getDefaultRegistry();
       const writerOn = (preset: string) => ({
@@ -222,10 +231,10 @@ describe("buildInitScaffold", () => {
       expect(withoutMode.config.roles).toBeUndefined();
       expect(withoutMode.providerSecrets).toEqual(["SANDCASTLE_CLAUDE_API_KEY", "SANDCASTLE_CODEX_API_KEY"]);
 
-      expect(buildInitScaffold({ registry: writerOn("antigravity-hydrogen"), credentialMode: "subscription" })).toEqual({
+      expect(buildInitScaffold({ registry: writerOn("opencode-deepseek"), credentialMode: "subscription" })).toEqual({
         ok: false,
         errors: [
-          'Harness "antigravity" does not support credential mode "subscription". Supported: api-key. The registry assigns it to the pr-writer role.',
+          'Harness "opencode" does not support credential mode "subscription". Supported: api-key. The registry assigns it to the pr-writer role.',
         ],
       });
     });
@@ -240,9 +249,9 @@ describe("buildInitScaffold", () => {
     it("refuses a mode that the author or the reviewer harness does not support, and unknown modes", () => {
       const unsupported = (harness: string): string =>
         `Harness "${harness}" does not support credential mode "subscription". Supported: api-key.`;
-      expect(buildInitScaffold({ implementHarness: "antigravity", credentialMode: "subscription" })).toEqual({
+      expect(buildInitScaffold({ implementHarness: "opencode", credentialMode: "subscription" })).toEqual({
         ok: false,
-        errors: [unsupported("antigravity")],
+        errors: [unsupported("opencode")],
       });
       expect(buildInitScaffold({ reviewHarness: "opencode", credentialMode: "subscription" })).toEqual({
         ok: false,

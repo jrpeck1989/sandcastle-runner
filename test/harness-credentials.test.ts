@@ -6,6 +6,7 @@ import {
   resolveHostCredentials,
   validateContainerEnv,
 } from "../src/core/harness-credentials.ts";
+import { antigravitySignIn } from "./helpers/antigravity-sign-in.ts";
 
 const registry = getDefaultRegistry();
 const DUMMY = "dummy-credential-for-tests";
@@ -50,6 +51,14 @@ describe("resolveHostCredentials", () => {
       ok: true,
       credentialMode: "api-key",
       env: { GEMINI_API_KEY: DUMMY },
+    });
+
+    expect(
+      resolveHostCredentials("antigravity", { SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: antigravitySignIn() }, "subscription", registry),
+    ).toEqual({
+      ok: true,
+      credentialMode: "subscription",
+      env: { ANTIGRAVITY_OAUTH_TOKEN: antigravitySignIn() },
     });
   });
 
@@ -111,18 +120,27 @@ describe("resolveHostCredentials", () => {
     }
   });
 
-  it("explicitly refuses subscription mode for Antigravity", () => {
-    const result = resolveHostCredentials(
-      "antigravity",
-      { SANDCASTLE_ANTIGRAVITY_API_KEY: DUMMY },
-      "subscription",
-      registry,
-    );
+  it("explicitly refuses subscription mode for OpenCode", () => {
+    const result = resolveHostCredentials("opencode", { SANDCASTLE_OPENROUTER_API_KEY: DUMMY }, "subscription", registry);
     expect(result.ok).toBe(false);
     if (!result.ok) {
-      expect(result.reason).toContain("antigravity");
+      expect(result.reason).toContain("opencode");
       expect(result.reason).toContain("subscription");
     }
+  });
+
+  it("refuses both Antigravity credentials at once, a fallback between them, and either one in the other's slot", () => {
+    const API_SLOT = "SANDCASTLE_ANTIGRAVITY_API_KEY";
+    const SUB_SLOT = "SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN";
+    const reasonFor = (env: Record<string, string>, mode?: "api-key" | "subscription"): string => {
+      const result = resolveHostCredentials("antigravity", env, mode, registry);
+      return result.ok ? "accepted" : result.reason;
+    };
+    expect(reasonFor({ [API_SLOT]: DUMMY, [SUB_SLOT]: antigravitySignIn() })).toContain("ambiguous access");
+    expect(reasonFor({ [API_SLOT]: DUMMY }, "subscription")).toContain("refusing to silently fall back");
+    expect(reasonFor({ [SUB_SLOT]: antigravitySignIn() }, "api-key")).toContain("refusing to silently fall back");
+    expect(reasonFor({ [SUB_SLOT]: `${["AI", "za"].join("")}${"x".repeat(35)}` })).toContain("an API key is stored in the subscription");
+    expect(reasonFor({ [API_SLOT]: antigravitySignIn() })).toContain("a subscription token is stored in the API key slot");
   });
 
   it("refuses missing or whitespace-only credentials and never falls back to container or foreign env vars", () => {
@@ -166,6 +184,9 @@ describe("validateContainerEnv", () => {
     expect(validateContainerEnv("codex", { CODEX_API_KEY: DUMMY }, "api-key", registry)).toEqual([]);
     expect(validateContainerEnv("codex", { CODEX_ACCESS_TOKEN: DUMMY }, "subscription", registry)).toEqual([]);
     expect(validateContainerEnv("antigravity", { GEMINI_API_KEY: DUMMY }, "api-key", registry)).toEqual([]);
+    expect(
+      validateContainerEnv("antigravity", { ANTIGRAVITY_OAUTH_TOKEN: antigravitySignIn() }, "subscription", registry),
+    ).toEqual([]);
     expect(validateContainerEnv("opencode", { OPENROUTER_API_KEY: DUMMY }, "api-key", registry)).toEqual([]);
   });
 
@@ -192,15 +213,17 @@ describe("validateContainerEnv", () => {
     expect(problems.join(" ")).toContain("CODEX_ACCESS_TOKEN");
   });
 
-  it("explicitly rejects subscription mode for Antigravity", () => {
-    const problems = validateContainerEnv(
-      "antigravity",
-      { GEMINI_API_KEY: DUMMY },
-      "subscription",
-      registry,
-    );
+  it("explicitly rejects subscription mode for OpenCode, and an unusable Antigravity sign-in without quoting it", () => {
+    const problems = validateContainerEnv("opencode", { OPENROUTER_API_KEY: DUMMY }, "subscription", registry);
     expect(problems.length).toBeGreaterThan(0);
     expect(problems.join(" ")).toContain("subscription");
+
+    for (const mode of ["subscription", undefined] as const) {
+      const malformed = validateContainerEnv("antigravity", { ANTIGRAVITY_OAUTH_TOKEN: "just-a-token" }, mode, registry);
+      expect(malformed).toHaveLength(1);
+      expect(malformed[0]).toContain("token.refresh_token");
+      expect(malformed[0]).not.toContain("just-a-token");
+    }
   });
 
   it("rejects GitHub credentials, foreign provider keys, and other secret-like names even when empty", () => {

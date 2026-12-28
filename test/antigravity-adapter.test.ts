@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHarnessRunner, type HarnessCommandExecutor, type HarnessInvocation } from "../src/core/harness-runner.ts";
 import { antigravityAdapter, parseAntigravityStreamLine } from "../src/adapters/antigravity.ts";
+import { antigravitySignIn, FAKE_REFRESH_TOKEN } from "./helpers/antigravity-sign-in.ts";
 import { antigravityTranscript, type AntigravityTranscript } from "./helpers/antigravity-transcripts.ts";
 
 const REVIEW_SCHEMA = {
@@ -86,7 +87,49 @@ describe("antigravityAdapter", () => {
     );
   });
 
-  it("explicitly refuses subscription mode with zero execution", async () => {
+  describe("in subscription mode", () => {
+    const commandFor = (overrides: Partial<HarnessInvocation> = {}): string => {
+      const prepared = antigravityAdapter.prepareCommand(
+        baseInvocation({ credentialMode: "subscription", env: { ANTIGRAVITY_OAUTH_TOKEN: antigravitySignIn() }, ...overrides }),
+      );
+      if (!prepared.ok) throw new Error(prepared.detail);
+      expect(prepared.prepared.env).toEqual({ ANTIGRAVITY_OAUTH_TOKEN: antigravitySignIn() });
+      return prepared.prepared.command;
+    };
+
+    it("never selects the Gemini API provider, and keeps deny rules for read-only roles", () => {
+      for (const mode of ["implement", "fix"] as const) {
+        const command = commandFor({ mode, effort: "high" });
+        expect(command).not.toContain("modelProvider");
+        expect(command).not.toContain("--settings");
+        expect(command).toContain("--effort high");
+        expect(command).toContain("--mode auto --dangerously-skip-permissions");
+      }
+      for (const mode of ["probe", "review", "pr-writer"] as const) {
+        const command = commandFor({ mode, outputSchema: REVIEW_SCHEMA });
+        expect(command).not.toContain("modelProvider");
+        expect(command).toContain(`--settings '{"permissions":{"deny":["command(*)","write_file(*)"`);
+        expect(command).toContain("--disable-slash-commands");
+        expect(command).toContain("--json-schema");
+      }
+    });
+
+    it("signs in from the environment without putting the credential in the command", () => {
+      const command = commandFor();
+      expect(command).not.toContain(FAKE_REFRESH_TOKEN);
+      expect(command).toContain("antigravity-oauth-token-unified");
+      expect(command.indexOf("unset ANTIGRAVITY_OAUTH_TOKEN")).toBeGreaterThan(0);
+      expect(command.indexOf("unset ANTIGRAVITY_OAUTH_TOKEN")).toBeLessThan(command.indexOf("agy --input-format"));
+    });
+
+    it("leaves the api-key command free of sign-in files", () => {
+      expect(commandFor()).toContain("agy_auth");
+      const apiKey = antigravityAdapter.prepareCommand(baseInvocation());
+      expect(apiKey.ok && apiKey.prepared.command).not.toContain("agy_auth");
+    });
+  });
+
+  it("refuses an API key in subscription mode with zero execution", async () => {
     const executor = vi.fn<HarnessCommandExecutor>();
     const runner = createHarnessRunner(antigravityAdapter, executor);
     const result = await runner.run(

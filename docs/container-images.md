@@ -18,6 +18,8 @@
 > **Runtime compatibility note:** The bundled binaries target glibc-based Linux distributions (Debian, Ubuntu, and official Debian-based language images).
 >
 > **Antigravity needs Node.js 24 in the image.** `agy` does not print which model answered, so the runner reads it from `agy`'s conversation store with a short Node script after each run. Without Node (the `go` and `python` images do not include it), live preflight fails with a message saying so. When you move the `agy` pin, run a live Antigravity preflight, because the store's format is undocumented.
+>
+> **Antigravity subscriptions need a writable home directory** and `base64` in the image (part of coreutils). The runner writes the sign-in file under `$HOME/.gemini` for the length of each run. See [Antigravity on a personal subscription](live-preflight.md#antigravity-on-a-personal-subscription).
 
 ## Adopting in a Polyglot Project (`COPY --from`)
 

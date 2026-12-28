@@ -4,11 +4,11 @@
  * Every harness receives exclusively its own active credential under the exact
  * environment variable name that CLI reads. Ambiguous dual-credential setups
  * (both API key and subscription token set), silent fallbacks between billing
- * modes, unsupported subscription modes (e.g., Antigravity until an unattended
- * path is verified), swapped Claude key/token prefixes, GitHub credentials,
- * and foreign provider/secret variables are all refused before any execution.
+ * modes, unsupported credential modes, API keys and subscription tokens stored in
+ * each other's slots, GitHub credentials, and foreign provider/secret variables
+ * are all refused before any execution.
  */
-import { allProviderCredentialNames } from "./credential-guard.ts";
+import { allProviderCredentialNames, validateProviderCredentialValue } from "./credential-guard.ts";
 import {
   checkSandboxEnvFile,
   GITHUB_APP_KEYS,
@@ -42,24 +42,16 @@ export const KNOWN_PROVIDER_CONTAINER_KEYS: readonly string[] = [
   "CODEX_API_KEY",
   "CODEX_ACCESS_TOKEN",
   "GEMINI_API_KEY",
+  "ANTIGRAVITY_OAUTH_TOKEN",
   "GOOGLE_API_KEY",
   "OPENROUTER_API_KEY",
 ];
 
 const hasValue = (value: string | undefined): value is string => value !== undefined && value.trim() !== "";
 
-const CLAUDE_API_KEY_PREFIX = ["sk", "ant", "api"].join("-");
-const CLAUDE_OAUTH_TOKEN_PREFIX = ["sk", "ant", "oat"].join("-");
-
-const checkClaudePrefixMismatch = (mode: CredentialMode, value: string): string | undefined => {
-  const trimmed = value.trim();
-  if (mode === "subscription" && trimmed.startsWith(CLAUDE_API_KEY_PREFIX)) {
-    return "credential mismatch: an API key is stored in the subscription token slot";
-  }
-  if (mode === "api-key" && trimmed.startsWith(CLAUDE_OAUTH_TOKEN_PREFIX)) {
-    return "credential mismatch: a subscription token is stored in the API key slot";
-  }
-  return undefined;
+const checkCredentialMismatch = (harness: HarnessId, mode: CredentialMode, value: string): string | undefined => {
+  const problem = validateProviderCredentialValue(harness, mode, value);
+  return problem === undefined ? undefined : `credential mismatch: ${problem}`;
 };
 
 /** All container variable names declared by a harness definition. */
@@ -77,10 +69,10 @@ export type HostCredentialResolution =
  * Resolves a harness's single container credential from the host environment.
  *
  * Refuses:
- * - unsupported credential modes (for example, Antigravity subscription mode),
+ * - unsupported credential modes (for example, OpenCode subscription mode),
  * - ambiguous dual-credential setups (both API key and subscription set on host),
  * - missing requested mode (never silently falls back between subscription and API key),
- * - swapped Claude API key / OAuth token prefixes.
+ * - swapped or malformed API keys and subscription tokens.
  */
 export const resolveHostCredentials = (
   harnessId: HarnessId,
@@ -136,10 +128,8 @@ export const resolveHostCredentials = (
         reason: `missing access: ${expectedSlot.hostEnvVar} is not available for "${harnessId}" (${requestedMode} mode)`,
       };
     }
-    if (harnessId === "claude-code") {
-      const prefixProblem = checkClaudePrefixMismatch(requestedMode, matched.value);
-      if (prefixProblem !== undefined) return { ok: false, reason: prefixProblem };
-    }
+    const mismatch = checkCredentialMismatch(harnessId, requestedMode, matched.value);
+    if (mismatch !== undefined) return { ok: false, reason: mismatch };
     return {
       ok: true,
       credentialMode: requestedMode,
@@ -159,10 +149,8 @@ export const resolveHostCredentials = (
     };
   }
 
-  if (harnessId === "claude-code") {
-    const prefixProblem = checkClaudePrefixMismatch(only.mode, only.value);
-    if (prefixProblem !== undefined) return { ok: false, reason: prefixProblem };
-  }
+  const mismatch = checkCredentialMismatch(harnessId, only.mode, only.value);
+  if (mismatch !== undefined) return { ok: false, reason: mismatch };
 
   return {
     ok: true,
@@ -220,9 +208,9 @@ export const validateContainerEnv = (
         );
       } else if (!(expectedVar in env) || !hasValue(env[expectedVar])) {
         problems.push(`${expectedVar} is missing or empty, so ${harnessId} cannot authenticate in "${requestedMode}" mode.`);
-      } else if (harnessId === "claude-code") {
-        const prefixProblem = checkClaudePrefixMismatch(requestedMode, env[expectedVar]);
-        if (prefixProblem !== undefined) problems.push(`${expectedVar}: ${prefixProblem}.`);
+      } else {
+        const mismatch = checkCredentialMismatch(harnessId, requestedMode, env[expectedVar]);
+        if (mismatch !== undefined) problems.push(`${expectedVar}: ${mismatch}.`);
       }
     }
   } else if (presentOwn.length === 0) {
@@ -231,10 +219,10 @@ export const validateContainerEnv = (
     const activeVar = presentOwn[0];
     if (activeVar !== undefined && !hasValue(env[activeVar])) {
       problems.push(`${activeVar} is empty, so ${harnessId} cannot authenticate.`);
-    } else if (harnessId === "claude-code" && activeVar !== undefined) {
+    } else if (activeVar !== undefined) {
       const mode: CredentialMode = activeVar === harness.credentials.subscription?.containerEnvVar ? "subscription" : "api-key";
-      const prefixProblem = checkClaudePrefixMismatch(mode, env[activeVar] ?? "");
-      if (prefixProblem !== undefined) problems.push(`${activeVar}: ${prefixProblem}.`);
+      const mismatch = checkCredentialMismatch(harnessId, mode, env[activeVar] ?? "");
+      if (mismatch !== undefined) problems.push(`${activeVar}: ${mismatch}.`);
     }
   }
 

@@ -17,6 +17,7 @@ import {
   type HarnessCommandExecutor,
   type HarnessInvocation,
 } from "../src/core/harness-runner.ts";
+import { antigravitySignIn } from "./helpers/antigravity-sign-in.ts";
 import { antigravityTranscript } from "./helpers/antigravity-transcripts.ts";
 
 const REVIEW_SCHEMA = {
@@ -36,6 +37,8 @@ interface HarnessFixtureSpec {
   readonly substitutedModel: string;
   readonly apiKeyVar: string;
   readonly subscriptionVar?: string;
+  /** A valid subscription credential, for harnesses that check its shape. */
+  readonly subscriptionValue?: string;
   readonly expectedExtraEnvKeys?: readonly string[];
   readonly expectedMaxTurnsEnforcement: "client-flag" | "not-supported";
   readonly expectedMaxBudgetEnforcement: "client-flag" | "not-supported";
@@ -219,6 +222,8 @@ const HARNESS_FIXTURES: readonly HarnessFixtureSpec[] = [
     normalizedAnsweringModel: "models/gemini-4-neon-high",
     substitutedModel: "gemini-4-flash",
     apiKeyVar: "GEMINI_API_KEY",
+    subscriptionVar: "ANTIGRAVITY_OAUTH_TOKEN",
+    subscriptionValue: antigravitySignIn(),
     expectedMaxTurnsEnforcement: "not-supported",
     expectedMaxBudgetEnforcement: "not-supported",
     expectedTimeoutEnforcement: "orchestrator-and-client-flag",
@@ -470,12 +475,12 @@ describe.each(HARNESS_FIXTURES)("harness adapter contract: $id", (spec) => {
       const validSub = adapter.prepareCommand(
         invocationFor(spec, {
           credentialMode: "subscription",
-          env: { [spec.subscriptionVar]: "dummy-sub" },
+          env: { [spec.subscriptionVar]: spec.subscriptionValue ?? "dummy-sub" },
         }),
       );
       expect(validSub.ok).toBe(true);
     } else {
-      // Antigravity explicitly refuses subscription mode
+      // OpenCode explicitly refuses subscription mode
       expect(
         await runner.run(
           invocationFor(spec, {

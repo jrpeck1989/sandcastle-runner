@@ -63,7 +63,7 @@ describe("sandbox .env file guard", () => {
       expect(isGitHubCredentialName(key), `${key} should be classified as GitHub credential`).toBe(true);
     }
     expect(PROVIDER_KEYS).toEqual(
-      expect.arrayContaining(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "GEMINI_API_KEY", "OPENROUTER_API_KEY"]),
+      expect.arrayContaining(["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "GEMINI_API_KEY", "ANTIGRAVITY_OAUTH_TOKEN", "OPENROUTER_API_KEY"]),
     );
   });
 });

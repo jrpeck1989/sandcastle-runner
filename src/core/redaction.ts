@@ -2,6 +2,7 @@
  * Secret extraction, ANSI stripping, and redact-before-truncate helpers for
  * logs, diagnostics, and summaries.
  */
+import { antigravityTokensWithin } from "./antigravity-credential.ts";
 import { SECRET_NAME } from "./secret-names.ts";
 
 const MIN_SECRET_LENGTH = 6;
@@ -18,6 +19,9 @@ const FALLBACK_SECRET_SHAPES: readonly RegExp[] = [
   /\bsk-proj-[A-Za-z0-9_-]{16,}/g,
   /\blin_api_[A-Za-z0-9]{16,}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  // Google OAuth access and refresh tokens. `agy` mints new access tokens that no stored secret contains.
+  /\bya29\.[A-Za-z0-9._-]{20,}/g,
+  /\b1\/\/0[A-Za-z0-9_-]{20,}/g,
   /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
 ];
@@ -69,7 +73,8 @@ export const collectRedactableValues = ({
  */
 export const redactSecrets = (text: string, secrets: readonly string[]): string => {
   let out = text.replace(ANSI, "");
-  const uniqueSecrets = [...new Set(secrets.filter((value) => value.trim().length >= MIN_SECRET_LENGTH))].sort(
+  const all = secrets.flatMap((value) => [value, ...antigravityTokensWithin(value)]);
+  const uniqueSecrets = [...new Set(all.filter((value) => value.trim().length >= MIN_SECRET_LENGTH))].sort(
     (a, b) => b.length - a.length,
   );
   for (const secret of uniqueSecrets) {

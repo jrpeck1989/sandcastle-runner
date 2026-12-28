@@ -123,7 +123,7 @@ export const dummyHostEnvForConfig = (config: ResolvedRunnerConfig): Record<stri
   for (const assignment of assignments) {
     const slot = config.registry.harnesses[assignment.harness].credentials[assignment.credentialMode];
     if (slot !== undefined) {
-      env[slot.hostEnvVar] = dummyCredentialFor(assignment.harness);
+      env[slot.hostEnvVar] = dummyCredentialFor(assignment.harness, assignment.credentialMode);
     }
   }
   return env;
