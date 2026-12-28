@@ -61,6 +61,7 @@ import {
   formatElapsedDuration,
   formatGroupEnd,
   formatGroupStart,
+  formatJsonlTranscriptLine,
   formatLiveProgressLine,
   renderStageSummaryTable,
   transcriptFileName,
@@ -279,6 +280,9 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
   const { cwd, env, config, plan, roleScope, provider, artifactDir, diagnosticsDir, writeLog, writeOutputs } = options;
   const secrets = secretValuesFrom(env);
   const stageMetrics: EngineerStageMetric[] = [];
+  const recordStage = (metric: EngineerStageMetric): void => {
+    stageMetrics.push({ ...metric, durationMs: Math.round(metric.durationMs) });
+  };
   const log = (chunk: string): void => {
     writeLog?.(chunk);
   };
@@ -311,7 +315,8 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
 
   const appendTranscriptLine = (filePath: string | undefined, line: string): void => {
     if (filePath === undefined) return;
-    appendFileSync(filePath, `${redactSecrets(line, secrets)}\n`, "utf8");
+    const safe = filePath.endsWith(".jsonl") ? formatJsonlTranscriptLine(line, secrets) : redactSecrets(line, secrets);
+    appendFileSync(filePath, `${safe}\n`, "utf8");
   };
 
   const writeDiagnosticsSummary = (): void => {
@@ -432,7 +437,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       log(formatLiveProgressLine("image-pull", performance.now() - pullStarted, line, secrets));
     },
   });
-  stageMetrics.push({
+  recordStage({
     stage: "image-pull",
     label: "image-pull",
     status: ensured.ok ? "ok" : ensured.timedOut ? "timed-out" : "failed",
@@ -557,7 +562,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
         const res = await rawCheckRunner(input);
         const durationMs = performance.now() - started;
         const status = res.timedOut ? "timed-out" : res.exitCode === 0 ? "ok" : "failed";
-        stageMetrics.push({ stage: "check", label, status, durationMs });
+        recordStage({ stage: "check", label, status, durationMs });
         log(
           formatLiveProgressLine(
             label,
@@ -628,7 +633,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
           : run.sandboxFailed === true || (run.exitCode !== undefined && run.exitCode !== 0)
             ? "failed"
             : "ok";
-        stageMetrics.push({
+        recordStage({
           stage: stageKind,
           label,
           status,
@@ -699,7 +704,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
           : run.sandboxFailed === true || (run.exitCode !== undefined && run.exitCode !== 0)
             ? "failed"
             : "ok";
-        stageMetrics.push({
+        recordStage({
           stage: "preflight",
           label,
           status,
