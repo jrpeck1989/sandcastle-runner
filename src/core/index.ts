@@ -45,6 +45,7 @@ export * from "./implement-prompt.ts";
 export * from "./review-verdict.ts";
 export * from "./review-prompt.ts";
 export * from "./pr-copywriter.ts";
+export * from "./pr-copy-refresh.ts";
 export * from "./publish-report.ts";
 export * from "./simulated-git-host.ts";
 export * from "./checkpoint.ts";

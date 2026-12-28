@@ -35,8 +35,11 @@ export interface ReviewDiffContext {
   readonly diffStat: string;
   readonly diff: string;
   readonly changedFiles: readonly string[];
-  /** Work commit messages between `baseSha` and `headSha` (oldest first), excluding internal base-record commits. */
-  readonly commitMessages?: readonly string[];
+  /**
+   * One message per work commit between `baseSha` and `headSha` (oldest first), excluding internal base-record commits.
+   * Its length is the number of commits ahead of base, whichever session made them.
+   */
+  readonly commitMessages: readonly string[];
 }
 
 export interface ReviewRunOutcome {
@@ -63,6 +66,7 @@ export type AgentBranchStatus = "ok" | "history-rewritten" | "branch-renamed";
 
 export interface BranchState {
   readonly head: string;
+  /** Commits made in this session only: 0 on a resumed branch the agent did not add to. */
   readonly newCommits: number;
   readonly differsFromBase: boolean;
   readonly uncommitted: readonly string[];

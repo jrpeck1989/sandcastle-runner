@@ -728,9 +728,28 @@ describe("independent review isolation, diff scoping, mutation detection, and mu
     expect(diff.changedFiles).toEqual(["greeting.sh", "tests/greeting.sh"]);
     expect(diff.diff).toContain("greeting.sh");
     expect(diff.diff).not.toContain("parent-only.txt");
-    expect(diff.commitMessages).toBeDefined();
-    expect(diff.commitMessages?.length).toBe(2);
-    expect(diff.commitMessages?.every((msg) => !msg.includes("Factory-Base-Commit:"))).toBe(true);
+    expect(diff.commitMessages).toEqual(["Add a failing test", "Add greeting.sh"]);
+  });
+
+  it("lists every work commit ahead of base on a resumed branch even when this session added none", async () => {
+    const p = await start();
+    const first = await openSession(p);
+    await runAgent(first, FAILING_TEST);
+    expect(await first.state()).toMatchObject({ newCommits: 1 });
+    expect((await first.diffAgainstBase()).commitMessages).toEqual(["Add a failing test"]);
+    await runAgent(first, [...CODE, `${COMMIT} '' --allow-empty --allow-empty-message`]);
+    await first.state();
+    expect(await first.publish()).toEqual({ status: "pushed" });
+    await first.close();
+
+    const resumed = await openSession(p);
+    await runAgent(resumed, ["true"]);
+    const state = await resumed.state();
+    const diff = await resumed.diffAgainstBase();
+    await resumed.close();
+
+    expect(state.newCommits).toBe(0);
+    expect(diff.commitMessages).toEqual(["Add a failing test", "Add greeting.sh", "(no commit message)"]);
   });
 
   it("runs reviewer in a fresh isolated directory and rejects file edits, untracked files, commits, or branch mutations", async () => {

@@ -30,6 +30,8 @@ export interface FakeRuntimeOptions {
   readonly images?: readonly string[];
   readonly behaviour?: AgentBehaviour;
   readonly pullBehaviour?: PullBehaviour;
+  /** Lines the stand-in harness writes to stderr on every invocation. */
+  readonly harnessStderr?: readonly string[];
 }
 
 export interface FakeContainerRuntime {
@@ -118,7 +120,7 @@ const { readFileSync, mkdirSync, writeFileSync } = require("node:fs");
 const { execFileSync } = require("node:child_process");
 const { join, dirname } = require("node:path");
 const root = dirname(dirname(process.argv[1]));
-const { behaviour } = JSON.parse(readFileSync(join(root, "state.json"), "utf8"));
+const { behaviour, harnessStderr } = JSON.parse(readFileSync(join(root, "state.json"), "utf8"));
 const args = process.argv.slice(2);
 const model = args[args.indexOf("--model") + 1];
 const prompt = readFileSync(0, "utf8");
@@ -131,6 +133,7 @@ const finish = (result) => {
   });
 };
 say({ type: "system", subtype: "init", model });
+for (const line of harnessStderr) process.stderr.write(line + "\n");
 if (prompt.includes("SANDCASTLE-PREFLIGHT-OK")) finish("SANDCASTLE-PREFLIGHT-OK");
 else if (prompt.includes("Role: pr-writer")) finish(JSON.stringify({
   title: "Add a greeting command (#7)",
@@ -169,7 +172,13 @@ export const createFakeContainerRuntime = (root: string, options: FakeRuntimeOpt
     mkdirSync(root, { recursive: true });
     writeFileSync(
       stateFile,
-      JSON.stringify({ images: [...images], behaviour, down: options.down ?? [], pullBehaviour: options.pullBehaviour ?? "ok" }),
+      JSON.stringify({
+        images: [...images],
+        behaviour,
+        down: options.down ?? [],
+        pullBehaviour: options.pullBehaviour ?? "ok",
+        harnessStderr: options.harnessStderr ?? [],
+      }),
     );
   };
   setBehaviour(options.behaviour ?? "complete");

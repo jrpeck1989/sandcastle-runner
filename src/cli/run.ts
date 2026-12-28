@@ -387,6 +387,7 @@ export const runPublishCommand = async (
     policyDigest: checkpoint.policyDigest,
     approval,
     prCopy: { title: prCopyState.title, body: prCopyState.body },
+    keepExistingCopy: checkpoint.keepCopyOfPull !== undefined,
     secrets: hostSecrets,
   });
 
@@ -403,8 +404,8 @@ export const runPublishCommand = async (
     baseBranch: result.pull.baseRef,
     baseSha: result.pull.baseSha,
     headSha: result.pull.headSha,
-    title: prCopyState.title,
-    bodyDigest: prCopyState.bodyDigest,
+    title: result.keptCopy?.title ?? prCopyState.title,
+    bodyDigest: result.keptCopy?.bodyDigest ?? prCopyState.bodyDigest,
     action: result.action,
     checkReported: checkpoint.publicationState?.checkReported ?? false,
     ...(checkpoint.publicationState?.checkName === undefined ? {} : { checkName: checkpoint.publicationState.checkName }),

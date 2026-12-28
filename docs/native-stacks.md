@@ -145,6 +145,17 @@ This is the only place where the runner force-pushes. These rules protect your c
 
 An independent approval covers one exact base and head commit. A restack changes both, so every restacked PR is reviewed again. Each review counts towards `maxTicketsPerDrain`.
 
+### The pull request description after a restack
+
+If the review approves the moved commits as they are, no agent has changed the work, so the title and description still fit. The runner does not call the `pr-writer` model. Publish reads the description from GitHub just before it writes, and refreshes only the runner's own evidence:
+
+- the check result, independent review and pipeline run bullets in `## Checks`. A `Not checked:` bullet stays as it is
+- the two collapsed blocks: "Changed files, diff stat, and reviewed commits" and "Pipeline review record"
+
+Everything else stays, including your edits, notes you add behind an evidence bullet, and closing keywords such as `Closes #12` that you add yourself. Text you type inside one of the two collapsed blocks is replaced, unless it is a `<details>` block of its own. If you removed or rewrote a runner part, the runner leaves your text alone and adds the current evidence again. If the description is too long, the collapsed blocks are shortened or left out, never your text.
+
+If an implementer or a fix agent ran, the description is written again and replaces the old one, title included. That is also what happens when the branch has no open pull request yet.
+
 ## When GitHub rebases a stack itself
 
 When you merge the bottom PR of a stack, GitHub points the next PR at the merged-into branch and force-pushes a rebase of it. That rebase drops empty commits, and the runner's base record is one. The record says where a ticket's own commits begin, so the runner has to prove that in another way before it goes on.

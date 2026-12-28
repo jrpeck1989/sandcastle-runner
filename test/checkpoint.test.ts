@@ -72,6 +72,12 @@ describe("versioned checkpoints", () => {
     const badAttempt = parseCheckpointRecord({ ...valid, attempt: 0 });
     expect(badAttempt.ok).toBe(false);
 
+    const kept = makeCheckpoint({ keepCopyOfPull: 12 });
+    expect(parseCheckpointRecord(JSON.parse(JSON.stringify(kept)))).toEqual({ ok: true, record: kept });
+    for (const keepCopyOfPull of [0, -1, 1.5, "12", null, true]) {
+      expect(parseCheckpointRecord({ ...valid, keepCopyOfPull })).toMatchObject({ ok: false });
+    }
+
     const badStage = parseCheckpointRecord({ ...valid, stage: "unknown-stage" });
     expect(badStage.ok).toBe(false);
   });

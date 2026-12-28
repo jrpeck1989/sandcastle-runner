@@ -82,7 +82,6 @@ const makePrCopy = () =>
     branch: "factory/issue-42",
     base: { branch: "main", sha: BASE_SHA },
     headSha: HEAD_SHA,
-    newCommits: 2,
     diff: {
       baseBranch: "main",
       baseSha: BASE_SHA,
@@ -90,6 +89,7 @@ const makePrCopy = () =>
       diffStat: " src/a.ts | 5 +++++\n 1 file changed, 5 insertions(+)",
       diff: "",
       changedFiles: ["src/a.ts"],
+      commitMessages: ["Add a", "Test a"],
     },
     checkCommand: "npm run check",
     check: { status: "passed" },
@@ -159,6 +159,48 @@ describe("idempotent PR publication planning and authority boundary", () => {
       action: "refuse",
       code: "pr-multiple-open",
     });
+  });
+
+  it("keeps the live title and text of an open PR when asked, and creates one from the given copy when it is gone", async () => {
+    const host = createSimulatedGitHost({ repo: REPO, branches: { main: BASE_SHA, "factory/issue-42": HEAD_SHA } });
+    const publish = (prCopy: { readonly title: string; readonly body: string } = makePrCopy()) =>
+      publishApprovedPullRequest({
+        publisher: host.publisher,
+        repositoryId: REPO,
+        ticketId: "42",
+        branch: "factory/issue-42",
+        base: { branch: "main", sha: BASE_SHA },
+        headSha: HEAD_SHA,
+        policyDigest: POLICY_DIGEST,
+        approval: makeApproval(),
+        prCopy,
+        keepExistingCopy: true,
+        ancestryVerified: true,
+        secrets: ["hunter2-hunter2"],
+      });
+
+    const created = await publish();
+    expect(created).toMatchObject({ ok: true, action: "created", pull: { title: makePrCopy().title, body: makePrCopy().body } });
+    expect(created).not.toHaveProperty("keptCopy");
+
+    host.mutatePull(1, { title: "Fixes #7 my way", body: "Closes #7, says @sam." });
+    const updated = await publish({ ...makePrCopy(), body: makePrCopy().body.replace("Pipeline review record</summary>", "$&\n\nhunter2-hunter2") });
+    expect(updated).toMatchObject({ ok: true, action: "updated", keptCopy: { title: "Fixes #7 my way" } });
+    const [live] = host.pulls();
+    expect(live?.title).toBe("Fixes #7 my way");
+    expect(live?.body.startsWith("Closes #7, says @sam.\n\n## Checks\n\n- `npm run check` — **passed**")).toBe(true);
+    expect(live?.body).toContain("Pipeline review record</summary>");
+    expect(live?.body).not.toContain("hunter2");
+
+    host.mutatePull(1, { body: `Mine.\n\n${makePrCopy().body}` });
+    expect(await publish()).toMatchObject({ ok: true, action: "reused" });
+
+    // What the runner adds is still checked, and a person's text is never cut to make room.
+    expect(await publish({ ...makePrCopy(), body: `${makePrCopy().body}\nCloses #42` })).toMatchObject({ ok: false, code: "closing-keyword-forbidden" });
+    host.mutatePull(1, { body: "x".repeat(64_900) });
+    expect(await publish()).toMatchObject({ ok: false, code: "body-too-large" });
+    host.mutatePull(1, { body: "Mine.", baseSha: DRIFTED_BASE_SHA });
+    expect(await publish()).toMatchObject({ ok: false, code: "pr-base-mismatch" });
   });
 
   it("creates a PR once, reuses it idempotently on retry, updates if body changed, and never enables auto-merge", async () => {

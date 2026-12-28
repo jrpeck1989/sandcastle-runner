@@ -8,7 +8,7 @@
 import type { HarnessId } from "./harness-registry.ts";
 import type { HarnessUsage } from "./harness-runner.ts";
 import { isRecord } from "./primitives.ts";
-import { redactSecrets, sanitise } from "./redaction.ts";
+import { redactSecrets, sanitise, stripAnsi } from "./redaction.ts";
 
 export type EngineerStageKind =
   | "image-pull"
@@ -122,6 +122,12 @@ const extractClaudeProgress = (event: Record<string, unknown>): string | undefin
     if (tools.length > 0) return `tool: ${tools.slice(0, 3).join("; ")}`;
     if (snippet !== undefined) return snippet;
     return undefined;
+  }
+  if (type === "tool_progress") {
+    const tool = asString(event.tool_name)?.trim();
+    const seconds = asFiniteNumber(event.elapsed_time_seconds);
+    if (tool === undefined || tool === "" || seconds === undefined || seconds < 0) return undefined;
+    return `${tool} running (${String(Math.round(seconds))}s)`;
   }
   if (type === "result") {
     const subtype = asString(event.subtype) ?? "done";
@@ -255,6 +261,59 @@ export const transcriptFileName = (stage: EngineerStageKind, sequence: number, s
   return cleanSuffix === "" ? `${seq}-${stage}.${ext}` : `${seq}-${stage}-${cleanSuffix}.${ext}`;
 };
 
+const parseJsonObject = (text: string): Record<string, unknown> | undefined => {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+/** Redacts every decoded key and string value, reporting whether any held a secret. */
+const redactDecoded = (value: unknown, secrets: readonly string[]): { readonly value: unknown; readonly changed: boolean } => {
+  let changed = false;
+  const text = (entry: string): string => {
+    const redacted = redactSecrets(entry, secrets);
+    // Colour codes alone are not secrets, so they never cause a valid line to be rewritten.
+    if (redacted === stripAnsi(entry)) return entry;
+    changed = true;
+    return redacted;
+  };
+  const visit = (entry: unknown): unknown => {
+    if (typeof entry === "string") return text(entry);
+    if (Array.isArray(entry)) return entry.map(visit);
+    if (isRecord(entry)) return Object.fromEntries(Object.entries(entry).map(([key, inner]) => [text(key), visit(inner)]));
+    return entry;
+  };
+  return { value: visit(value), changed };
+};
+
+/**
+ * Formats one container output line for a `.jsonl` transcript. The result is
+ * always one secret-redacted JSON object: object lines without secrets are kept
+ * byte-for-byte, and anything else (such as harness stderr, or a line whose JSON
+ * was broken by redaction) becomes `{"type":"runner.non_json_line","text":"..."}`.
+ *
+ * Secrets are removed from the raw line before any encoding, both literally and
+ * as JSON escapes them. Object lines are then checked again once decoded, because
+ * JSON can spell the same secret in ways that no search of the raw line finds.
+ */
+export const formatJsonlTranscriptLine = (line: string, secrets: readonly string[]): string => {
+  const spellings = [...secrets, ...secrets.map((secret) => JSON.stringify(secret).slice(1, -1))];
+  const redacted = redactSecrets(line, spellings);
+  const object = parseJsonObject(redacted);
+  const source = object ?? parseJsonObject(line);
+  let text = redacted;
+  if (source !== undefined) {
+    const decoded = redactDecoded(source, spellings);
+    if (object !== undefined && !decoded.changed) return redacted;
+    text = redactSecrets(JSON.stringify(decoded.value), spellings);
+    if (parseJsonObject(text) !== undefined) return text;
+  }
+  return JSON.stringify({ type: "runner.non_json_line", text });
+};
+
 const formatInt = (value: number): string => value.toLocaleString("en-US");
 const formatUsd = (value: number): string => `$${value.toFixed(4)}`;
 
@@ -263,7 +322,7 @@ const safeTableCell = (text: string, secrets: readonly string[]): string =>
 
 /**
  * Renders a secret-redacted Markdown summary table of per-stage durations,
- * turns, token usage, and reported USD cost for Engineer stdout and job summary.
+ * turns, token usage (including prompt cache reads and writes), and reported USD cost for Engineer stdout and job summary.
  */
 export const renderStageSummaryTable = (
   metrics: readonly EngineerStageMetric[],
@@ -277,6 +336,7 @@ export const renderStageSummaryTable = (
   let totalInput = 0;
   let totalOutput = 0;
   let totalCacheRead = 0;
+  let totalCacheWrite = 0;
   let hasUsage = false;
   let totalCostUsd = 0;
   let costStages = 0;
@@ -297,6 +357,7 @@ export const renderStageSummaryTable = (
       totalInput += metric.usage.inputTokens;
       totalOutput += metric.usage.outputTokens;
       totalCacheRead += metric.usage.cacheReadInputTokens;
+      totalCacheWrite += metric.usage.cacheCreationInputTokens;
       if (metric.usage.reportedCostUsd !== undefined) {
         totalCostUsd += metric.usage.reportedCostUsd;
         costStages += 1;
@@ -307,12 +368,13 @@ export const renderStageSummaryTable = (
     const turnsCell = metric.turns === undefined ? "—" : formatInt(metric.turns);
     const inputCell = metric.usage === undefined ? "—" : formatInt(metric.usage.inputTokens);
     const outputCell = metric.usage === undefined ? "—" : formatInt(metric.usage.outputTokens);
-    const cacheCell = metric.usage === undefined ? "—" : formatInt(metric.usage.cacheReadInputTokens);
+    const cacheReadCell = metric.usage === undefined ? "—" : formatInt(metric.usage.cacheReadInputTokens);
+    const cacheWriteCell = metric.usage === undefined ? "—" : formatInt(metric.usage.cacheCreationInputTokens);
     const costCell =
       metric.usage?.reportedCostUsd === undefined ? "—" : formatUsd(metric.usage.reportedCostUsd);
 
     rows.push(
-      `| ${safeTableCell(metric.label, secrets)} | ${modelCell} | ${metric.status} | ${formatElapsedDuration(metric.durationMs)} | ${turnsCell} | ${inputCell} | ${outputCell} | ${cacheCell} | ${costCell} |`,
+      `| ${safeTableCell(metric.label, secrets)} | ${modelCell} | ${metric.status} | ${formatElapsedDuration(metric.durationMs)} | ${turnsCell} | ${inputCell} | ${outputCell} | ${cacheReadCell} | ${cacheWriteCell} | ${costCell} |`,
     );
   }
 
@@ -324,14 +386,14 @@ export const renderStageSummaryTable = (
         : `**${formatUsd(totalCostUsd)}**`;
 
   rows.push(
-    `| **Total** | — | — | **${formatElapsedDuration(totalDurationMs)}** | ${hasTurns ? `**${formatInt(totalTurns)}**` : "—"} | ${hasUsage ? `**${formatInt(totalInput)}**` : "—"} | ${hasUsage ? `**${formatInt(totalOutput)}**` : "—"} | ${hasUsage ? `**${formatInt(totalCacheRead)}**` : "—"} | ${totalCostCell} |`,
+    `| **Total** | — | — | **${formatElapsedDuration(totalDurationMs)}** | ${hasTurns ? `**${formatInt(totalTurns)}**` : "—"} | ${hasUsage ? `**${formatInt(totalInput)}**` : "—"} | ${hasUsage ? `**${formatInt(totalOutput)}**` : "—"} | ${hasUsage ? `**${formatInt(totalCacheRead)}**` : "—"} | ${hasUsage ? `**${formatInt(totalCacheWrite)}**` : "—"} | ${totalCostCell} |`,
   );
 
   return [
     "### Stage timing & usage",
     "",
-    "| Stage | Model | Status | Duration | Turns | Input | Output | Cache Read | Cost (USD) |",
-    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Stage | Model | Status | Duration | Turns | Input | Output | Cache Read | Cache Write | Cost (USD) |",
+    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ...rows,
     "",
   ].join("\n");

@@ -73,7 +73,6 @@ const makePrCopy = () =>
     branch: "factory/issue-12",
     base: { branch: "main", sha: TEST_MAIN_SHA },
     headSha: HEAD_SHA,
-    newCommits: 2,
     diff: {
       baseBranch: "main",
       baseSha: TEST_MAIN_SHA,
@@ -81,6 +80,7 @@ const makePrCopy = () =>
       diffStat: " src/adapters/github-host.ts | 100 +++++++\n 1 file changed, 100 insertions(+)",
       diff: "",
       changedFiles: ["src/adapters/github-host.ts"],
+      commitMessages: ["Add github host", "Test github host"],
     },
     checkCommand: "npm run check",
     check: { status: "passed" },

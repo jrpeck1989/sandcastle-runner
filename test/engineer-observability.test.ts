@@ -11,6 +11,7 @@ import {
   formatElapsedDuration,
   formatGroupEnd,
   formatGroupStart,
+  formatJsonlTranscriptLine,
   formatLiveProgressLine,
   renderStageSummaryTable,
   transcriptFileName,
@@ -21,6 +22,7 @@ import { createFakeContainerRuntime } from "./helpers/fake-container-runtime.ts"
 const REPO = "example-org/example-repo";
 const CLAUDE_KEY = ["sk", "ant", "api03", "live-secret-token-99887766"].join("-");
 const PLAN_TOKEN = "dummy-plan-app-token";
+const HARNESS_WARNING = '[claude-code:unrecognized_model] {"model":"example-model","query_source":"sdk"}';
 
 const cleanups: (() => void)[] = [];
 const makeTempDir = (prefix: string): string => {
@@ -144,6 +146,56 @@ describe("pure engineer observability helpers", () => {
     expect(extractStreamProgress("claude-code", "not json", [])).toBeUndefined();
   });
 
+  it("reports long-running Claude tools and ignores malformed tool_progress events", () => {
+    const progress = (fields: Record<string, unknown>): string | undefined =>
+      extractStreamProgress("claude-code", JSON.stringify({ type: "tool_progress", ...fields }), [CLAUDE_KEY]);
+
+    expect(progress({ tool_name: "Bash", elapsed_time_seconds: 30 })).toBe("Bash running (30s)");
+    expect(progress({ tool_name: "Bash", elapsed_time_seconds: 240.4 })).toBe("Bash running (240s)");
+    expect(progress({ tool_name: `mcp ${CLAUDE_KEY}`, elapsed_time_seconds: 30 })).toBe("mcp [redacted] running (30s)");
+
+    expect(progress({})).toBeUndefined();
+    expect(progress({ tool_name: "Bash" })).toBeUndefined();
+    expect(progress({ tool_name: "Bash", elapsed_time_seconds: "30" })).toBeUndefined();
+    expect(progress({ tool_name: "Bash", elapsed_time_seconds: -1 })).toBeUndefined();
+    expect(progress({ tool_name: "  ", elapsed_time_seconds: 30 })).toBeUndefined();
+    expect(progress({ tool_name: 7, elapsed_time_seconds: 30 })).toBeUndefined();
+  });
+
+  it("keeps JSON object transcript lines byte-for-byte and wraps everything else", () => {
+    for (const line of [
+      '{ "type":"assistant",  "n":1.0, "text":"\\u001b[31mred\\u001b[0m caf\\u00e9 a\\/b" }',
+      '{"type":"result"}\r',
+    ]) {
+      expect(formatJsonlTranscriptLine(line, [CLAUDE_KEY])).toBe(line);
+    }
+    for (const line of [HARNESS_WARNING, "plain \"quoted\" \\ text", '{"type":"assis', "[1,2]", "42", "null", '"text"']) {
+      expect(JSON.parse(formatJsonlTranscriptLine(line, []))).toEqual({ type: "runner.non_json_line", text: line });
+    }
+  });
+
+  it("redacts secrets in transcript lines however JSON escapes them, and always emits a JSON object", () => {
+    const awkward = 'pa"ss\\word\nwith-newline';
+    const secrets = [CLAUDE_KEY, awkward, "123456789"];
+    const parse = (line: string): unknown => JSON.parse(formatJsonlTranscriptLine(line, secrets));
+
+    expect(parse(`error: bad key ${CLAUDE_KEY}`)).toEqual({ type: "runner.non_json_line", text: "error: bad key [redacted]" });
+    // Escaped once inside a non-JSON line, once inside an object, and twice inside JSON quoted by an object.
+    expect(parse(`warn ${JSON.stringify({ a: awkward })}`)).toEqual({
+      type: "runner.non_json_line",
+      text: 'warn {"a":"[redacted]"}',
+    });
+    expect(parse(JSON.stringify({ a: awkward }))).toEqual({ a: "[redacted]" });
+    expect(parse(JSON.stringify({ a: JSON.stringify({ b: awkward }) }))).toEqual({ a: '{"b":"[redacted]"}' });
+    expect(parse(JSON.stringify({ [awkward]: [awkward] }))).toEqual({ "[redacted]": ["[redacted]"] });
+    // An alternative escape spelling, which no literal search of the raw line can find.
+    expect(parse(`{"a":"\\u0073${CLAUDE_KEY.slice(1)}"}`)).toEqual({ a: "[redacted]" });
+    // The `n` of an escaped newline hides the word boundary of a token shape in the raw line.
+    expect(parse(JSON.stringify({ a: `x\nghp_${"a1".repeat(12)}` }))).toEqual({ a: "x\n[redacted]" });
+    // Redacting a bare number breaks the JSON, so the line is wrapped.
+    expect(parse('{"id":123456789}')).toEqual({ type: "runner.non_json_line", text: '{"id":[redacted]}' });
+  });
+
   it("generates chronological transcript filenames and renders a redacted stage summary table", () => {
     expect(transcriptFileName("image-pull", 0)).toBe("00-image-pull.log");
     expect(transcriptFileName("preflight", 0, "implement")).toBe("00-preflight-implement.jsonl");
@@ -168,8 +220,8 @@ describe("pure engineer observability helpers", () => {
             inputTokens: 1000,
             outputTokens: 250,
             cacheReadInputTokens: 500,
-            cacheCreationInputTokens: 0,
-            totalTokens: 1750,
+            cacheCreationInputTokens: 42_000,
+            totalTokens: 43_750,
             reportedCostUsd: 0.45,
           },
         },
@@ -178,8 +230,10 @@ describe("pure engineer observability helpers", () => {
       [CLAUDE_KEY],
     );
     expect(table).toContain("### Stage timing & usage");
-    expect(table).toContain("| implement | `claude-sonnet-5-6` | ok | 2m 05s | 12 | 1,000 | 250 | 500 | $0.4500 |");
-    expect(table).toContain("| **Total** | — | — | **2m 17s** | **12** | **1,000** | **250** | **500** | **$0.4500** |");
+    expect(table).toContain("| implement | `claude-sonnet-5-6` | ok | 2m 05s | 12 | 1,000 | 250 | 500 | 42,000 | $0.4500 |");
+    expect(table).toContain("| Cache Read | Cache Write | Cost (USD) |");
+    expect(table).toContain("| check | — | ok | 10.0s | — | — | — | — | — | — |");
+    expect(table).toContain("| **Total** | — | — | **2m 17s** | **12** | **1,000** | **250** | **500** | **42,000** | **$0.4500** |");
   });
 });
 
@@ -220,7 +274,10 @@ describe("live Engineer pre-pull, live streaming, and separate redacted diagnost
     const scratch = makeTempDir("sandcastle-obs-e2e-");
     const runtimeRoot = join(scratch, "runtime");
     // Empty `images: []` simulates a cold GitHub Actions VM without the sandbox image cached locally.
-    const runtime = createFakeContainerRuntime(runtimeRoot, { images: [] });
+    const runtime = createFakeContainerRuntime(runtimeRoot, {
+      images: [],
+      harnessStderr: [HARNESS_WARNING, `debug: using key ${CLAUDE_KEY}`],
+    });
 
     writeFileSync(
       join(project.repoDir, "sandcastle-runner.config.json"),
@@ -337,6 +394,31 @@ describe("live Engineer pre-pull, live streaming, and separate redacted diagnost
     for (const file of diagFiles) {
       expect(readFileSync(join(diagnosticsDir, file), "utf8")).not.toContain(CLAUDE_KEY);
     }
+    // Harness stderr shares the container stream, yet every `.jsonl` line is still a JSON object.
+    const jsonlFiles = diagFiles.filter((file) => file.endsWith(".jsonl"));
+    for (const file of jsonlFiles) {
+      const events = readFileSync(join(diagnosticsDir, file), "utf8")
+        .trimEnd()
+        .split("\n")
+        .map((line) => JSON.parse(line) as { type: string; text?: string });
+      expect(events.filter((event) => event.type === "runner.non_json_line").map((event) => event.text), file).toEqual([
+        HARNESS_WARNING,
+        "debug: using key [redacted]",
+      ]);
+      expect(events.map((event) => event.type), file).toEqual(expect.arrayContaining(["system", "assistant", "result"]));
+    }
+    // `.log` transcripts stay plain text.
+    expect(readFileSync(join(diagnosticsDir, "00-image-pull.log"), "utf8")).toContain("Pulling ghcr.io/example/sandbox:1.0\n");
+
+    const metrics = JSON.parse(readFileSync(join(diagnosticsDir, "stage-metrics.json"), "utf8")) as {
+      stage: string;
+      durationMs: number;
+    }[];
+    expect(new Set(metrics.map((metric) => metric.stage))).toEqual(
+      new Set(["image-pull", "preflight", "implement", "check", "review", "pr-writer"]),
+    );
+    expect(metrics.filter((metric) => !Number.isInteger(metric.durationMs))).toEqual([]);
+
     const artifactFiles = readdirSync(artifactDir);
     expect(artifactFiles.filter((f) => f.endsWith(".jsonl") || f.endsWith(".log") || f.startsWith("stage-"))).toEqual([]);
   });

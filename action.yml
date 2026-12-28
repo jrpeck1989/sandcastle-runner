@@ -31,7 +31,7 @@ inputs:
     description: "Directory for reading and writing sanitised stage artifacts."
     required: false
   diagnostics-dir:
-    description: "Optional separate directory for secret-redacted Engineer diagnostic transcripts (never read by Publish, Report, Settle, or Drain)."
+    description: "Optional separate directory for secret-redacted Engineer diagnostic transcripts and stage metrics (never read by Publish, Report, Settle, or Drain). Every .jsonl transcript line is a JSON object; other harness output is wrapped as runner.non_json_line."
     required: false
   scenario:
     description: "Simulation or simulated-preflight scenario name (or 'all')."

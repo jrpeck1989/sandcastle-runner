@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { describe, expect, it, vi } from "vitest";
 import { createHarnessRunner, type HarnessCommandExecutor, type HarnessInvocation } from "../src/core/harness-runner.ts";
 import { CLAUDE_PROBE_ARGS, claudeCodeAdapter } from "../src/adapters/claude-code.ts";
@@ -86,7 +87,29 @@ describe("claudeCodeAdapter", () => {
       expect(review.prepared.command).toContain("--no-session-persistence");
       expect(review.prepared.command).toContain("--json-schema");
       expect(review.prepared.command).toContain(JSON.stringify(REVIEW_SCHEMA));
+      // Reviewers read the checkout, so they keep their tools.
+      expect(review.prepared.command).not.toContain("--tools");
+      expect(review.prepared.command).not.toContain("--strict-mcp-config");
     }
+  });
+
+  it("runs pr-writer in plan mode with no built-in tools or MCP servers, passing the empty --tools value through the shell", () => {
+    const prWriter = claudeCodeAdapter.prepareCommand(
+      baseInvocation({ mode: "pr-writer", modelId: "claude-haiku-5-5", outputSchema: REVIEW_SCHEMA }),
+    );
+    expect(prWriter.ok).toBe(true);
+    if (!prWriter.ok) return;
+
+    // Let a real shell split the command, so a dropped empty argument would shift the next flag into its place.
+    const printArgs = `claude() { for arg in "$@"; do printf '%s\\n' "$arg"; done; }`;
+    const argv = execFileSync("sh", ["-c", `${printArgs}\n${prWriter.prepared.command}`], { encoding: "utf8" }).split("\n");
+    expect(argv[argv.indexOf("--tools") + 1]).toBe("");
+    expect(argv).toContain("--tools");
+    expect(argv).toContain("--strict-mcp-config");
+    expect(argv).toContain("--no-session-persistence");
+    expect(argv[argv.indexOf("--permission-mode") + 1]).toBe("plan");
+    expect(argv[argv.indexOf("--json-schema") + 1]).toBe(JSON.stringify(REVIEW_SCHEMA));
+    expect(argv).not.toContain("--dangerously-skip-permissions");
   });
 
   it("refuses ambiguous dual credentials with zero execution", async () => {
