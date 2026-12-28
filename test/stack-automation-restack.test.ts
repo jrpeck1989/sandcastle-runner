@@ -51,6 +51,56 @@ describe.concurrent("stack automation: restack recovery", { timeout: 60_000 }, (
     }
   });
 
+  stackTest("keeps a person's description after a restack, and writes it again once a fix runs", async ({ create }) => {
+    const s = await create([ticket(1)], {}, { prCopyMode: "llm" });
+    await s.run();
+    expect(s.takeCalls()).toEqual(["implement 1", "review 1", "pr-writer 1"]);
+    const pull = s.pullOf(1);
+    const edited = (): string => s.github.pull(pull).body.replace("Part 1 was missing.", "Part 1 was missing, and Sam asked for it.");
+    s.github.mutatePull(pull, { title: "Sam's title", body: edited() });
+    const oldHead = await s.tip(1);
+
+    await s.project.pushAsPerson("main", "other.txt", "new work\n");
+    // The approval check fails once, so the engine also publishes from its saved checkpoint.
+    s.github.failNextMutation("/check-runs", 500);
+    await s.run();
+
+    expect(s.takeCalls()).toEqual(["review 1"]);
+    const head = await s.tip(1);
+    const { body } = s.github.pull(pull);
+    expect(body).toContain("Part 1 was missing, and Sam asked for it.");
+    expect(body).toContain("- Part 1 is now available.");
+    expect(body).toContain("- Not checked: manual verification steps.");
+    expect(body).toContain(`(verified on \`${head.slice(0, 7)}\``);
+    expect(body).toContain(`Reviewed head commit: \`${head}\``);
+    expect(body).not.toContain(oldHead.slice(0, 7));
+    const patches = () => s.github.mutations.filter((request) => request.method === "PATCH" && request.url.endsWith(`/pulls/${pull}`));
+    expect(patches().at(-1)?.body).toMatchObject({ title: "Sam's title" });
+
+    await s.project.pushAsPerson("main", "other.txt", "more work\n");
+    s.reviewer(1, "reject", "approve");
+    await s.run();
+
+    expect(s.takeCalls()).toEqual(["review 1", "fix 1", "review 1", "pr-writer 1"]);
+    expect(s.github.pull(pull).body).not.toContain("Sam asked for it");
+    expect(patches().at(-1)?.body).toMatchObject({ title: "Deliver part 1 (#1)" });
+  });
+
+  stackTest("writes the description when a handed-back branch has no pull request yet", async ({ create }) => {
+    const s = await create([ticket(1)], {}, { prCopyMode: "llm", maxFixCycles: 1 });
+    s.reviewer(1, "reject", "reject");
+    await s.run();
+    expect(s.github.labels(1)).toContain("factory:blocked");
+    s.takeCalls();
+
+    await s.project.pushAsPerson("factory/issue-1", "note.txt", "By hand\n");
+    s.github.removeLabel(1, "factory:blocked");
+    await s.run();
+
+    expect(s.takeCalls()).toEqual(["review 1", "pr-writer 1"]);
+    expect(s.github.pull(s.pullOf(1)).body).toContain("Part 1 was missing.");
+  });
+
   stackTest("moves the stack onto trunk after its bottom PR is squash-merged", async ({ create }) => {
     const s = await deliveredStack(create);
     const trunk = await s.project.pushAsPerson("main", "part-1.txt", "implement 1\n");

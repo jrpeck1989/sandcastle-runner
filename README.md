@@ -15,7 +15,7 @@ By default (`prCopyMode: "llm"`), the final step before publishing runs a small,
 
 Changed files, diff stat, reviewed commit SHAs, and the pipeline review record are appended in collapsed `<details>` blocks at the bottom. Model text is treated as untrusted: secrets are redacted before truncation, `@name` mentions are defused, raw `<details>`/`<summary>` tags are escaped, and collapsed blocks shrink before the six sections when space is short.
 
-If the `pr-writer` model fails, times out, or returns the wrong section shape, the run is not blocked — the runner publishes the deterministic six-section version (stating plainly which parts could not be written) and records a warning. If the `pr-writer` mutates any file in its read-only checkout, the run still stops without publishing. Resumed runs reuse the saved description without calling the model again.
+If the `pr-writer` model fails, times out, or returns the wrong section shape, the run is not blocked — the runner publishes the deterministic six-section version (stating plainly which parts could not be written) and records a warning. If the `pr-writer` mutates any file in its read-only checkout, the run still stops without publishing. Resumed runs reuse the saved description without calling the model again. A pull request that was only restacked and reviewed again keeps its title and description, your edits included; see [GitHub Native Stacks](docs/native-stacks.md#the-pull-request-description-after-a-restack).
 
 ### Default `pr-writer` models
 

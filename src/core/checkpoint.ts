@@ -97,6 +97,12 @@ export interface CheckpointRecord {
   readonly reviewState?: ReviewCheckpointState;
   readonly prCopyState?: PrCopyCheckpointState;
   readonly publicationState?: PublicationCheckpointState;
+  /**
+   * The open pull request whose title and description still fit, because no agent
+   * has worked on the branch since this delivery started. Publish then only
+   * refreshes the runner's own evidence in it. Gone once an agent runs.
+   */
+  readonly keepCopyOfPull?: number;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
@@ -309,6 +315,14 @@ export const parseCheckpointRecord = (raw: unknown): CheckpointParseResult => {
     publicationState = raw.publicationState as unknown as PublicationCheckpointState;
   }
 
+  let keepCopyOfPull: number | undefined;
+  if (raw.keepCopyOfPull !== undefined) {
+    if (!isPositiveInteger(raw.keepCopyOfPull)) {
+      return { ok: false, reason: "checkpoint keepCopyOfPull must be a positive integer when present" };
+    }
+    keepCopyOfPull = raw.keepCopyOfPull;
+  }
+
   let metadata: Readonly<Record<string, unknown>> | undefined;
   if (raw.metadata !== undefined) {
     if (!isRecord(raw.metadata)) {
@@ -340,6 +354,7 @@ export const parseCheckpointRecord = (raw: unknown): CheckpointParseResult => {
       ...(reviewState !== undefined ? { reviewState } : {}),
       ...(prCopyState !== undefined ? { prCopyState } : {}),
       ...(publicationState !== undefined ? { publicationState } : {}),
+      ...(keepCopyOfPull !== undefined ? { keepCopyOfPull } : {}),
       ...(metadata !== undefined ? { metadata } : {}),
     },
   };

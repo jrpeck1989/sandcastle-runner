@@ -530,7 +530,8 @@ const buildTrustedChecksSection = (
   modelNotChecked?: string,
 ): string => {
   const secrets = context.secrets ?? [];
-  const checkCmdSafe = escapeDetailsTags(defuseMentions(redactSecrets(context.checkCommand, secrets)));
+  // One line, so `refreshRunnerOwnedCopy` can find this bullet again.
+  const checkCmdSafe = escapeDetailsTags(defuseMentions(redactSecrets(context.checkCommand, secrets))).replace(/\s*\n\s*/g, "; ");
   const notCheckedText =
     modelNotChecked !== undefined
       ? /manual|not run by the author/i.test(modelNotChecked)

@@ -647,19 +647,21 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           policyDigest,
           approval,
           prCopy,
+          keepExistingCopy: preloadedCheckpoint.keepCopyOfPull !== undefined,
           ancestryVerified: quickFacts.existing?.containsBase ?? true,
           secrets,
         });
 
         if (pubRes.ok) {
+          const publishedCopy: GeneratedPrCopy = { ...prCopy, ...pubRes.keptCopy };
           const basePubState: PublicationCheckpointState = {
             prNumber: pubRes.pull.number,
             prUrl: pubRes.pull.url,
             baseBranch: pubRes.pull.baseRef,
             baseSha: pubRes.pull.baseSha,
             headSha: pubRes.pull.headSha,
-            title: prCopy.title,
-            bodyDigest: prCopy.bodyDigest,
+            title: publishedCopy.title,
+            bodyDigest: publishedCopy.bodyDigest,
             action: pubRes.action,
             checkReported: preloadedCheckpoint.publicationState?.checkReported ?? false,
             ...(preloadedCheckpoint.publicationState?.checkName === undefined
@@ -696,6 +698,9 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
               ...(preloadedCheckpoint.reviewState === undefined ? {} : { reviewState: preloadedCheckpoint.reviewState }),
               prCopyState,
               publicationState,
+              ...(preloadedCheckpoint.keepCopyOfPull === undefined
+                ? {}
+                : { keepCopyOfPull: preloadedCheckpoint.keepCopyOfPull }),
             };
             if (deps.checkpoints !== undefined) {
               await deps.checkpoints.save(rec);
@@ -805,7 +810,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
             check: { status: "passed" },
             review: reviewRecord,
             approval,
-            prCopy,
+            prCopy: publishedCopy,
             pull: pubRes.pull,
             publishAction: pubRes.action,
             autoMerge: false,
@@ -1187,6 +1192,8 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
 
   let attempt = 1;
   let checkpointToSave: CheckpointRecord | undefined;
+  /** The open PR whose copy still fits. Every checkpoint carries it on, until an agent works on the branch. */
+  let keepCopyOfPull: number | undefined;
 
   const saveCheckpoint = async (
     stage: CheckpointStage,
@@ -1224,6 +1231,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       ...(fields.reviewState === undefined ? {} : { reviewState: fields.reviewState }),
       ...(fields.prCopyState === undefined ? {} : { prCopyState: fields.prCopyState }),
       ...(fields.publicationState === undefined ? {} : { publicationState: fields.publicationState }),
+      ...(keepCopyOfPull === undefined ? {} : { keepCopyOfPull }),
     };
     checkpointToSave = record;
     if (deps.checkpoints !== undefined) {
@@ -1343,6 +1351,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
     });
   } else if (resumeDecision.status === "resume") {
     attempt = resumeDecision.nextAttempt;
+    keepCopyOfPull = resumeDecision.skipImplement ? resumeDecision.checkpoint.keepCopyOfPull : undefined;
     resumedFromCheckpoint = resumeDecision.skipImplement || resumeDecision.skipVerify;
     await safeNotify(notifier, {
       type: "checkpoint-resumed",
@@ -1551,6 +1560,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
           state = preState;
         } else {
           resumedFromCheckpoint = false;
+          keepCopyOfPull = undefined;
           const run = await session.runAgent({
             prompt: builtPrompt.prompt,
             assignment: implementAssignment,
@@ -1810,7 +1820,10 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       };
 
       let prCopy: GeneratedPrCopy;
-      if (deps.config.prCopyMode === "llm" && prWriterAssignment !== undefined) {
+      if (keepCopyOfPull !== undefined) {
+        // Publish takes only the evidence from this, or all of it if the PR is gone by then.
+        prCopy = generateDeterministicPrCopy(prContext);
+      } else if (deps.config.prCopyMode === "llm" && prWriterAssignment !== undefined) {
         const prStructuredMode = deps.config.registry.harnesses[prWriterAssignment.harness].structuredOutput;
         const prOutputSchema = prStructuredMode === "native-json-schema" ? PR_COPY_JSON_SCHEMA : undefined;
         const prWriterRules = getPrWriterRules(deps.prompt.skills);
@@ -1951,6 +1964,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         policyDigest,
         approval,
         prCopy,
+        keepExistingCopy: keepCopyOfPull !== undefined,
         ancestryVerified: true,
         secrets: allSecrets,
       });
@@ -1959,14 +1973,15 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         return await parkReviewBlock([{ code: blockCode, detail: pubResult.detail }]);
       }
 
+      const publishedCopy: GeneratedPrCopy = { ...prCopy, ...pubResult.keptCopy };
       const pubState: PublicationCheckpointState = {
         prNumber: pubResult.pull.number,
         prUrl: pubResult.pull.url,
         baseBranch: pubResult.pull.baseRef,
         baseSha: pubResult.pull.baseSha,
         headSha: pubResult.pull.headSha,
-        title: prCopy.title,
-        bodyDigest: prCopy.bodyDigest,
+        title: publishedCopy.title,
+        bodyDigest: publishedCopy.bodyDigest,
         action: pubResult.action,
         checkReported: false,
       };
@@ -2100,7 +2115,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         check: lastCheck,
         review: reviewRecord,
         approval,
-        prCopy,
+        prCopy: publishedCopy,
         pull: pubResult.pull,
         publishAction: pubResult.action,
         autoMerge: false,
@@ -2517,6 +2532,7 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
       }
 
       const headShaBeforeFix = currentHead;
+      keepCopyOfPull = undefined;
       const fixRun = await session.runAgent({
         prompt: builtFix.prompt,
         assignment: fixAssignment,

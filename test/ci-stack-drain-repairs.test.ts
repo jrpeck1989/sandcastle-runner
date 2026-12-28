@@ -220,12 +220,16 @@ describe("GitHub Actions stack drain: repairs", { timeout: 120_000 }, () => {
     const first = await ci.start();
     expect(ci.takeCalls(), last(first).job("settle").log).toEqual(["implement 1", "review 1", "pr-writer 1"]);
 
-    // A restacked pull request that is approved as it is.
+    // A restacked pull request that is approved as it is keeps its description, a person's edits included.
+    ci.github.mutatePull(ci.pullOf(1), { body: ci.github.pull(ci.pullOf(1)).body.replace("Part 1 was missing.", "Sam asked for part 1.") });
     await ci.project.pushAsPerson("main", "other.txt", "new work\n");
     const restacked = last(await ci.start());
-    expect(ci.takeCalls()).toEqual(["review 1", "pr-writer 1"]);
+    expect(ci.takeCalls()).toEqual(["review 1"]);
     expect(restacked.artifacts).toEqual(expect.arrayContaining(["engineer-approved", "engineer-output"]));
     expect(restacked.job("publish").result, restacked.job("publish").log).toBe("success");
+    const { body } = ci.github.pull(ci.pullOf(1));
+    expect(body).toContain("Sam asked for part 1.");
+    expect(body).toContain(`Reviewed head commit: \`${await ci.project.remoteTip("factory/issue-1")}\``);
 
     // A change request that is never answered well enough.
     const published = await ci.project.remoteTip("factory/issue-1");
