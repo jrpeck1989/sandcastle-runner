@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -227,5 +227,54 @@ describe("CLI init subcommand", () => {
     const localRefused = await runCli(["init", "--tracker", "local-markdown", "--workflow", "--drain-after-merge"], localDir);
     expect(localRefused.exitCode).toBe(1);
     expect(localRefused.stderr).toMatch(/github-issues or linear/);
+  });
+
+  it("scaffolds --credential-mode subscription into a project that passes doctor --offline --profile ci", async () => {
+    const dir = makeTempDir();
+    const initResult = await runCli(
+      [
+        "init",
+        "--tracker", "linear",
+        "--team-key", "TEST",
+        "--credential-mode", "subscription",
+        "--check-command", "echo ok",
+        "--drain-after-merge",
+        "--review-app", "test-review",
+        "--runner-ref", "1234567890abcdef1234567890abcdef12345678",
+      ],
+      dir,
+    );
+    expect(initResult.exitCode, initResult.stderr).toBe(0);
+
+    const config = JSON.parse(readFileSync(join(dir, "sandcastle-runner.config.json"), "utf8")) as {
+      roles: Record<string, { credentialMode: string }>;
+    };
+    expect(Object.entries(config.roles).map(([role, { credentialMode }]) => [role, credentialMode])).toEqual([
+      ["implement", "subscription"],
+      ["fix", "subscription"],
+      ["review", "subscription"],
+    ]);
+    const caller = readFileSync(join(dir, ".github/workflows/sandcastle-delivery.yml"), "utf8");
+    expect(caller).toContain("SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}");
+    expect(caller).not.toContain("SANDCASTLE_CLAUDE_API_KEY");
+
+    // With no credentials in the environment, and with only the subscription token that the workflow passes.
+    for (const env of [{}, { SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: "test-subscription-token" }]) {
+      const doctorResult = await runCli(["doctor", "--offline", "--profile", "ci", "--json"], dir, env);
+      expect(doctorResult.exitCode, doctorResult.stdout).toBe(0);
+      expect(JSON.parse(doctorResult.stdout)).toMatchObject({ ok: true, summary: { fail: 0 } });
+    }
+  });
+
+  it.each([
+    [["--harness", "antigravity", "--credential-mode", "subscription"], 'Harness "antigravity" does not support credential mode "subscription"'],
+    [["--credential-mode", "oauth"], "--credential-mode must be one of: subscription, api-key."],
+    [["--credential-mode"], "Flag --credential-mode requires a value."],
+  ])("refuses init %j without writing any files", async (args, message) => {
+    const dir = makeTempDir();
+    const refused = await runCli(["init", ...args], dir);
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr).toContain(message);
+    expect(readdirSync(dir)).toEqual([]);
   });
 });

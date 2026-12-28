@@ -576,6 +576,31 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     expect(livePlanStep?.env?.["INPUT_CHECK-NAME"]).toBe("${{ inputs.review-check-name }}");
   });
 
+  it("declares allow-unprotected-default-branch (boolean, default false) and passes it to Plan & Claim (#71)", () => {
+    const callConfig = parsed.on.workflow_call as {
+      readonly inputs: Record<string, { readonly type?: string; readonly required?: boolean; readonly default?: unknown }>;
+    };
+    expect(callConfig.inputs["allow-unprotected-default-branch"]).toMatchObject({
+      type: "boolean",
+      required: false,
+      default: false,
+    });
+
+    const planSteps = (parsed.jobs["plan-claim"]?.steps ?? []).filter((step) => step.env?.INPUT_STAGE === "plan-claim");
+    expect(planSteps.map((step) => step.env?.INPUT_MODE)).toEqual(["simulated", "live"]);
+    for (const step of planSteps) {
+      expect(step.env?.["INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH"]).toBe("${{ inputs.allow-unprotected-default-branch }}");
+    }
+
+    const actionManifest = parseYaml(readFileSync(join(root, "action.yml"), "utf8")) as {
+      readonly inputs: Record<string, { readonly required?: boolean; readonly default?: unknown }>;
+    };
+    expect(actionManifest.inputs["allow-unprotected-default-branch"]).toMatchObject({
+      required: false,
+      default: "false",
+    });
+  });
+
   it("checks out _runner using job.workflow_repository and job.workflow_sha (never caller github.workflow_*) (SPEC-2)", () => {
     const planJob = parsed.jobs["plan-claim"];
     expect(planJob).toBeDefined();

@@ -9,6 +9,7 @@ import { exportCandidateBundle, gitHttpAuthEnv } from "../adapters/candidate-bun
 import { createGitRepairStateStore } from "../adapters/git-repair-state-store.ts";
 import { createGitRestacker } from "../adapters/git-restack.ts";
 import { gitTry } from "../adapters/git.ts";
+import { ORCHESTRATOR_GIT_FLAGS } from "../adapters/git-workspace.ts";
 import { createGitHubHttpClient } from "../adapters/github-http.ts";
 import { createGitHubChangeRequestReader } from "../adapters/github-stacks.ts";
 import { validateParentSpecification } from "../core/claim-gate.ts";
@@ -30,7 +31,10 @@ export const NO_CHECKPOINTS: CheckpointStore = {
 
 /** True when `origin` has the branch. A failed read is an error, so it never looks like a missing branch. */
 export const remoteHasBranch = async (repoDir: string, branch: string, gitEnv: Readonly<Record<string, string>>): Promise<boolean> => {
-  const found = await gitTry(["ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${branch}`], { cwd: repoDir, env: gitEnv });
+  const found = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "ls-remote", "--exit-code", "--heads", "origin", `refs/heads/${branch}`], {
+    cwd: repoDir,
+    env: gitEnv,
+  });
   if (found.code !== 0 && found.code !== 2) throw new Error(`could not read ${branch} from origin: ${found.stderr.trim()}`);
   return found.code === 0;
 };
@@ -161,7 +165,7 @@ export const exportStartingBranch = async (options: {
 }): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> => {
   const { cwd, branch, headSha, outDir } = options;
   const bundlePath = join(outDir, "candidate.bundle");
-  const pinned = await gitTry(["update-ref", `refs/heads/${branch}`, headSha], { cwd });
+  const pinned = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "update-ref", `refs/heads/${branch}`, headSha], { cwd });
   if (pinned.code !== 0) return { ok: false, reason: `Could not point ${branch} at ${headSha}: ${pinned.stderr.trim()}` };
   const exported = await exportCandidateBundle({ originDir: cwd, branch, bundlePath });
   if (exported.ok && exported.headSha === headSha) return { ok: true };

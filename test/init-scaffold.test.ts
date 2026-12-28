@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
 import { parseDockerfileInstructions } from "../src/core/harness-binaries.ts";
+import { getDefaultRegistry } from "../src/core/harness-registry.ts";
 import {
   buildInitScaffold,
   DEFAULT_CONFIG_PATH,
@@ -165,6 +166,93 @@ describe("buildInitScaffold", () => {
     const uppercaseReviewApp = buildInitScaffold({ reviewApp: "My-Review-App" });
     expect(uppercaseReviewApp.ok).toBe(false);
     if (!uppercaseReviewApp.ok) expect(uppercaseReviewApp.errors.some((e) => e.includes("lowercase"))).toBe(true);
+  });
+
+  describe("with credentialMode", () => {
+    const scaffold = (options: Parameters<typeof buildInitScaffold>[0]) => {
+      const result = buildInitScaffold({ checkCommand: "make check", ...options });
+      if (!result.ok) throw new Error(result.errors.join("\n"));
+      const contentOf = (kind: string): string => result.files.find((file) => file.kind === kind)?.content ?? "";
+      const config = JSON.parse(contentOf("config")) as { roles?: Record<string, unknown> };
+      const workflow = parseYaml(contentOf("workflow")) as { jobs: { deliver: { secrets: Record<string, string> } } };
+      const providerSecrets = Object.keys(workflow.jobs.deliver.secrets).filter((name) => /_API_KEY$|_TOKEN$/.test(name));
+      return { config, providerSecrets };
+    };
+
+    it.each([
+      ["claude-code", "subscription", "claude-opus", "claude-fable", "SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN"],
+      ["claude-code", "api-key", "claude-opus", "claude-fable", "SANDCASTLE_CLAUDE_API_KEY"],
+      ["codex", "subscription", "codex-sol", "codex-astra", "SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN"],
+    ] as const)("sets every role of %s to %s and wires only that secret", (implementHarness, credentialMode, author, reviewer, secret) => {
+      const { config, providerSecrets } = scaffold({ implementHarness, credentialMode });
+      expect(config.roles).toEqual({
+        implement: { preset: author, credentialMode },
+        fix: { preset: author, credentialMode },
+        review: { preset: reviewer, credentialMode },
+      });
+      expect(providerSecrets).toEqual([secret]);
+
+      const validated = parseRunnerConfig(config);
+      if (!validated.ok) throw new Error("the scaffolded roles must be valid");
+      expect(validated.config.roles["pr-writer"]?.credentialMode).toBe(credentialMode);
+    });
+
+    it("wires one secret per provider when the author and reviewer use different harnesses", () => {
+      const { providerSecrets } = scaffold({ implementHarness: "claude-code", reviewHarness: "codex", credentialMode: "subscription" });
+      expect(providerSecrets).toEqual(["SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN", "SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN"]);
+    });
+
+    it("leaves credentialMode out of the config when it is not given", () => {
+      expect(scaffold({}).config.roles).toBeUndefined();
+      expect(JSON.stringify(scaffold({ implementHarness: "codex" }).config)).not.toContain("credentialMode");
+    });
+
+    it("covers a custom registry's PR writer on another harness", () => {
+      const defaults = getDefaultRegistry();
+      const writerOn = (preset: string) => ({
+        ...defaults,
+        defaultPrWriterPresets: { ...defaults.defaultPrWriterPresets, "claude-code": preset },
+      });
+
+      const { config, providerSecrets } = scaffold({ registry: writerOn("codex-luna"), credentialMode: "subscription" });
+      expect(config.roles?.["pr-writer"]).toEqual({ preset: "codex-luna", credentialMode: "subscription" });
+      expect(providerSecrets).toEqual(["SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN", "SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN"]);
+
+      const withoutMode = scaffold({ registry: writerOn("codex-luna") });
+      expect(withoutMode.config.roles).toBeUndefined();
+      expect(withoutMode.providerSecrets).toEqual(["SANDCASTLE_CLAUDE_API_KEY", "SANDCASTLE_CODEX_API_KEY"]);
+
+      expect(buildInitScaffold({ registry: writerOn("antigravity-hydrogen"), credentialMode: "subscription" })).toEqual({
+        ok: false,
+        errors: [
+          'Harness "antigravity" does not support credential mode "subscription". Supported: api-key. The registry assigns it to the pr-writer role.',
+        ],
+      });
+    });
+
+    it("picks the same PR writer as the config resolver when the registry maps none for the harness", () => {
+      const registry = { ...getDefaultRegistry(), defaultPrWriterPresets: {} };
+      const { config, providerSecrets } = scaffold({ registry, implementHarness: "codex", credentialMode: "subscription" });
+      expect(config.roles).not.toHaveProperty("pr-writer");
+      expect(providerSecrets).toEqual(["SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN"]);
+    });
+
+    it("refuses a mode that the author or the reviewer harness does not support, and unknown modes", () => {
+      const unsupported = (harness: string): string =>
+        `Harness "${harness}" does not support credential mode "subscription". Supported: api-key.`;
+      expect(buildInitScaffold({ implementHarness: "antigravity", credentialMode: "subscription" })).toEqual({
+        ok: false,
+        errors: [unsupported("antigravity")],
+      });
+      expect(buildInitScaffold({ reviewHarness: "opencode", credentialMode: "subscription" })).toEqual({
+        ok: false,
+        errors: [unsupported("opencode")],
+      });
+      expect(buildInitScaffold({ credentialMode: "oauth" as "subscription" })).toEqual({
+        ok: false,
+        errors: ['Unsupported credential mode "oauth". Supported: subscription, api-key.'],
+      });
+    });
   });
 
   describe("with drainAfterMerge", () => {

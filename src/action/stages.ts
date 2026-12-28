@@ -26,6 +26,7 @@ import { dirname, join, resolve } from "node:path";
 import { gitHttpAuthEnv, importAndPushCandidateBundle } from "../adapters/candidate-bundle.ts";
 import { loadRunnerConfig } from "../adapters/config-loader.ts";
 import { gitTry } from "../adapters/git.ts";
+import { ORCHESTRATOR_GIT_FLAGS } from "../adapters/git-workspace.ts";
 import { readGitHubBranchProtection } from "../adapters/github-branch-protection.ts";
 import { createGitHubHttpClient, createGitHubReadOnlyTransport } from "../adapters/github-http.ts";
 import { createGitHubPullEvidenceReader } from "../adapters/github-pull-evidence.ts";
@@ -40,12 +41,14 @@ import { runDeliveryCommand, runPublishCommand, runReportCommand } from "../cli/
 import { runSimulateCommand } from "../cli/simulate.ts";
 import {
   ACTION_STAGES,
+  allowsUnprotectedDefaultBranchInCi,
   annotationCommand,
   DELIVERY_PLAN_SCHEMA_VERSION,
   ENGINEER_ROLE_SCOPES,
   errorCommand,
   fixCycleLimitWarning,
   formatGitHubOutputs,
+  formatUnprotectedBranchWarning,
   parseDeliveryPlan,
   planProviderTopology,
   SIMULATED_REVIEWS,
@@ -76,7 +79,7 @@ import {
 } from "../core/config-schema.ts";
 import type { RunTicketResult } from "../core/delivery-engine.ts";
 import { formatTicketId } from "../core/dependency-graph.ts";
-import { evaluateBranchProtection } from "../core/doctor.ts";
+import { evaluateBranchProtection, isOptOutEligibleBranchProtectionFailure } from "../core/doctor.ts";
 import { isHarnessId, type HarnessId } from "../core/harness-registry.ts";
 import { SIMULATED_ISSUE_ID } from "../core/implement-scenarios.ts";
 import { factoryBranch, type BaseRef } from "../core/issue-branch.ts";
@@ -280,9 +283,12 @@ export const createBaseBundle = async (options: {
   const authEnv = gitHttpAuthEnv(token);
   const authOpts = Object.keys(authEnv).length === 0 ? {} : { env: authEnv };
   // Shallow checkouts (e.g. default actions/checkout fetch-depth: 1) produce incomplete git bundles that fail to unpack.
-  const shallow = await gitTry(["rev-parse", "--is-shallow-repository"], { cwd });
+  const shallow = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--is-shallow-repository"], { cwd });
   if (shallow.code === 0 && shallow.stdout.trim() === "true") {
-    const unshallowed = await gitTry(["fetch", "--quiet", "--no-tags", "--unshallow", "origin"], { cwd, ...authOpts });
+    const unshallowed = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--unshallow", "origin"],
+      { cwd, ...authOpts },
+    );
     if (unshallowed.code !== 0) {
       return {
         ok: false,
@@ -290,12 +296,13 @@ export const createBaseBundle = async (options: {
       };
     }
   }
-  const hasBase = async (): Promise<boolean> => (await gitTry(["cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
+  const hasBase = async (): Promise<boolean> =>
+    (await gitTry([...ORCHESTRATOR_GIT_FLAGS, "cat-file", "-e", `${baseSha}^{commit}`], { cwd })).code === 0;
   if (!(await hasBase())) {
-    const fetched = await gitTry(["fetch", "--quiet", "--no-tags", "origin", `refs/heads/${baseBranch}`], {
-      cwd,
-      ...authOpts,
-    });
+    const fetched = await gitTry(
+      [...ORCHESTRATOR_GIT_FLAGS, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "origin", `refs/heads/${baseBranch}`],
+      { cwd, ...authOpts },
+    );
     if (!(await hasBase())) {
       return {
         ok: false,
@@ -304,17 +311,17 @@ export const createBaseBundle = async (options: {
     }
   }
   const ref = `refs/heads/${baseBranch}`;
-  const checkedOut = await gitTry(["symbolic-ref", "--quiet", "HEAD"], { cwd });
+  const checkedOut = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "symbolic-ref", "--quiet", "HEAD"], { cwd });
   if (checkedOut.code === 0 && checkedOut.stdout.trim() === ref) {
     const head = await readHeadSha(cwd);
     if (head !== baseSha) {
       return { ok: false, reason: `The checked-out "${baseBranch}" is at ${head}, not the verified base ${baseSha}.` };
     }
   } else {
-    const pinned = await gitTry(["update-ref", ref, baseSha], { cwd });
+    const pinned = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "update-ref", ref, baseSha], { cwd });
     if (pinned.code !== 0) return { ok: false, reason: `Could not point ${ref} at ${baseSha}: ${pinned.stderr.trim()}` };
   }
-  const bundled = await gitTry(["bundle", "create", bundlePath, ref], { cwd });
+  const bundled = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "bundle", "create", bundlePath, ref], { cwd });
   return bundled.code === 0
     ? { ok: true }
     : { ok: false, reason: `Failed to create base git bundle for Engineer: ${bundled.stderr.trim()}` };
@@ -358,13 +365,26 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     return { exitCode: 1, stdout: errorCommand(lines.join("; ")), stderr: `${lines.join("\n")}\n` };
   }
   const { config } = loadedConfig;
+  const workflowAllowUnprotected = actionInput(env, "allow-unprotected-default-branch") === "true";
+  const allowUnprotectedDefaultBranch = allowsUnprotectedDefaultBranchInCi(config, workflowAllowUnprotected);
+  const partialUnprotectedOptOut = config.allowUnprotectedDefaultBranch !== workflowAllowUnprotected;
+
   const problems = validatePlanClaimContext({
     mode,
     env,
     defaultBranch,
+    allowUnprotectedDefaultBranch,
     registry: config.registry,
   });
   if (problems.length > 0) {
+    if (
+      partialUnprotectedOptOut &&
+      problems.some((problem) => problem.includes("GITHUB_REF_PROTECTED=true"))
+    ) {
+      problems.push(
+        "Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND allow-unprotected-default-branch: true on the workflow call.",
+      );
+    }
     return { exitCode: 1, stdout: errorCommand(problems.join(" ")), stderr: `${problems.join("\n")}\n` };
   }
 
@@ -436,22 +456,69 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     if (token === "") return failStage("Missing short-lived GitHub App token for Plan & Claim.");
     if (knownRepo === "") return failStage("Missing repository slug for Plan & Claim: set the repo input or GITHUB_REPOSITORY.");
   }
-  if (config.tracker.type === "github-issues") {
+  const unprotectedReasons: string[] = [];
+  let autoMergeWarning = "";
+  if (allowUnprotectedDefaultBranch && env.GITHUB_ACTIONS === "true" && env.GITHUB_REF_PROTECTED !== "true") {
+    unprotectedReasons.push(
+      `GITHUB_REF_PROTECTED is "${env.GITHUB_REF_PROTECTED ?? "(unset)"}" for "refs/heads/${defaultBranch}".`,
+    );
+  }
+  if (config.tracker.type === "github-issues" || config.tracker.type === "linear") {
     const repo = parseRepositorySlug(repositoryId);
     const protection = await readGitHubBranchProtection({
       repo,
       get: createGitHubReadOnlyTransport(token, fetchFn),
     });
+    const reportedDefaultBranch =
+      protection.kind === "checked"
+        ? protection.defaultBranch
+        : protection.kind === "unreadable"
+          ? protection.defaultBranch
+          : undefined;
+    if (reportedDefaultBranch !== undefined && reportedDefaultBranch !== defaultBranch) {
+      return failStage(
+        `Refused Plan & Claim: repository default branch "${reportedDefaultBranch}" does not match default-branch input "${defaultBranch}".`,
+      );
+    }
     // The same rules `doctor` enforces: required human review, no force pushes, deletions, bypasses, or auto-merge.
-    const failures = evaluateBranchProtection(protection).filter((finding) => finding.status === "fail");
+    const protectionFindings = evaluateBranchProtection(protection, { allowUnprotectedDefaultBranch });
+    const failures = protectionFindings.filter((finding) => finding.status === "fail");
     if (failures.length > 0) {
-      const detail = failures.map((finding) => finding.message).join(" ");
+      const partialHint =
+        partialUnprotectedOptOut && isOptOutEligibleBranchProtectionFailure(protection)
+          ? " Opting out of default-branch protection in CI requires BOTH allowUnprotectedDefaultBranch: true in config AND allow-unprotected-default-branch: true on the workflow call."
+          : "";
+      const detail = `${failures.map((finding) => finding.message).join(" ")}${partialHint}`;
       return {
         exitCode: 1,
         stdout: errorCommand(`Refused Plan & Claim: the default branch is not protected well enough. ${detail}`),
         stderr: `${failures.map((finding) => `[${finding.code}] ${finding.message}`).join("\n")}\n`,
       };
     }
+    if (allowUnprotectedDefaultBranch) {
+      for (const finding of protectionFindings) {
+        if (finding.status === "warn" && finding.code !== "DOCTOR_BRANCH_PROTECTION_STALE_REVIEWS") {
+          unprotectedReasons.push(finding.message);
+        }
+      }
+    } else {
+      const unverifiable = protectionFindings.find((finding) => finding.code === "DOCTOR_AUTO_MERGE_UNVERIFIABLE");
+      if (unverifiable !== undefined) {
+        autoMergeWarning = annotationCommand("warning", unverifiable.message);
+      }
+    }
+  }
+  let unprotectedWarning = autoMergeWarning;
+  if (unprotectedReasons.length > 0) {
+    const formatted = formatUnprotectedBranchWarning({
+      defaultBranch,
+      repositoryId,
+      stageLabel: "Plan & Claim",
+      reasons: unprotectedReasons,
+      secrets: secretValuesFrom(env),
+    });
+    unprotectedWarning = `${formatted.annotation}${autoMergeWarning}`;
+    writeRunSummary(formatted.markdown, { env });
   }
 
   const policy = deliveryQueuePolicy(config, env);
@@ -529,7 +596,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
     writeOutputs(env, planOutputs(plan, config, drains, planPath));
     writeRunSummary(summary.markdown, { env });
     const notice = summary.warning === undefined ? "" : annotationCommand("warning", summary.warning);
-    return { exitCode: 0, stdout: `${drainWarning}${notice}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+    return { exitCode: 0, stdout: `${unprotectedWarning}${drainWarning}${notice}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
   }
 
   const selectedTicket = stackWork?.work.ticket ?? snapshot.tickets.find((t) => t.id === selected.id);
@@ -623,7 +690,7 @@ const runPlanClaimStage = async ({ cwd, env, fetchFn }: ActionContext): Promise<
   await tracker.setStage(selected.id, "implementing");
   writeOutputs(env, planOutputs(plan, config, drains, planPath));
   const passedOver = [...(stackWork?.refused.values() ?? [])].map((reason) => annotationCommand("warning", `Passed over ${reason}`)).join("");
-  return { exitCode: 0, stdout: `${fixCycleNotice}${drainWarning}${passedOver}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
+  return { exitCode: 0, stdout: `${unprotectedWarning}${fixCycleNotice}${drainWarning}${passedOver}${JSON.stringify(plan, null, 2)}\n`, stderr: "" };
 };
 
 /** Fix cycles the earlier jobs made, read from the checkpoint they left in the artifact. */
@@ -1192,7 +1259,8 @@ const runPreflightStage = async ({ cwd, env }: ActionContext): Promise<CliResult
   const scenario = actionInput(env, "scenario");
   const check = actionInput(env, "check");
   const confirm = actionInput(env, "confirm");
-  const defaultBranch = actionInput(env, "default-branch");
+  const defaultBranch = actionInput(env, "default-branch") ?? "main";
+  const allowUnprotectedDefaultBranch = actionInput(env, "allow-unprotected-default-branch") === "true";
   const requireVerifiedModelsRaw = actionInput(env, "require-verified-models");
   const requireVerifiedModels =
     requireVerifiedModelsRaw === undefined ? undefined : requireVerifiedModelsRaw === "true";
@@ -1206,7 +1274,8 @@ const runPreflightStage = async ({ cwd, env }: ActionContext): Promise<CliResult
     ...(scenario !== undefined ? { scenario } : {}),
     ...(check !== undefined ? { check } : {}),
     ...(confirm !== undefined ? { confirmation: confirm } : {}),
-    ...(defaultBranch !== undefined ? { defaultBranch } : {}),
+    defaultBranch,
+    ...(allowUnprotectedDefaultBranch ? { allowUnprotectedDefaultBranch: true } : {}),
     ...(requireVerifiedModels !== undefined ? { requireVerifiedModels } : {}),
   });
   return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };

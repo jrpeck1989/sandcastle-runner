@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "vitest";
 import { parse as parseYaml } from "yaml";
 import { runActionStage } from "../../src/action/stages.ts";
-import { git } from "../../src/adapters/git.ts";
+import { git, GIT_NO_AUTO_MAINTENANCE_FLAGS } from "../../src/adapters/git.ts";
 import { createTempProject, ISOLATED_GIT_ENV, type TempProject } from "../../src/adapters/temp-project.ts";
 import { runWorkflow, type WorkflowJob } from "./workflow-runner.ts";
 import { createFakeContainerRuntime } from "./fake-container-runtime.ts";
@@ -279,7 +279,10 @@ const createSharedCiDrain = async (
       GITHUB_WORKFLOW_REF: `${TEST_REPO}/.github/workflows/sandcastle.yml@refs/heads/main`,
     };
     const workspace = join(root, "consumer");
-    await git(["clone", "--quiet", project.remoteDir, workspace], { cwd: root, env: ISOLATED_GIT_ENV });
+    await git(
+      [...GIT_NO_AUTO_MAINTENANCE_FLAGS, "clone", "--quiet", ...GIT_NO_AUTO_MAINTENANCE_FLAGS, project.remoteDir, workspace],
+      { cwd: root, env: ISOLATED_GIT_ENV },
+    );
 
     const logs: Record<string, string> = {};
     const run = await runWorkflow({

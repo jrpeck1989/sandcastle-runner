@@ -74,6 +74,11 @@ on:
         type: string
         required: false
         default: main
+      allow-unprotected-default-branch:
+        description: Opt out of default-branch protection enforcement when paired with allowUnprotectedDefaultBranch true in sandcastle-runner.config.json (auto-merge remains forbidden)
+        type: boolean
+        required: false
+        default: false
       stack-drain:
         description: Opt in to GitHub Native Stacks after publication (stack.mode github-native). With stack.autoDrain on, also work through the queue, one workflow run per ticket. See docs/native-stacks.md for the setup this needs.
         type: boolean
@@ -213,6 +218,7 @@ jobs:
           INPUT_CONFIG-PATH: ${{ inputs.config-path }}
           INPUT_TICKET: ${{ inputs.issue }}
           INPUT_DEFAULT-BRANCH: ${{ inputs.default-branch }}
+          INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH: ${{ inputs.allow-unprotected-default-branch }}
           INPUT_SIMULATED-REVIEW: ${{ inputs.simulated-review }}
           INPUT_STACK-DRAIN: ${{ inputs.stack-drain }}
           INPUT_DRAIN-COUNT: ${{ github.event.inputs['drain-count'] }}
@@ -229,6 +235,7 @@ jobs:
           INPUT_CONFIG-PATH: ${{ inputs.config-path }}
           INPUT_TICKET: ${{ inputs.issue }}
           INPUT_DEFAULT-BRANCH: ${{ inputs.default-branch }}
+          INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH: ${{ inputs.allow-unprotected-default-branch }}
           INPUT_REVIEW-APP: ${{ inputs.review-app }}
           INPUT_CHECK-NAME: ${{ inputs.review-check-name }}
           INPUT_SIMULATED-REVIEW: ${{ inputs.simulated-review }}

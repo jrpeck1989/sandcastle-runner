@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -9,6 +9,7 @@ import { createFakeGitHub } from "./helpers/fake-github.ts";
 import { createFakeLinearServer } from "./helpers/fake-linear.ts";
 import {
   ACTION_STAGES,
+  allowsUnprotectedDefaultBranchInCi,
   DELIVERY_PLAN_SCHEMA_VERSION,
   errorCommand,
   fixCyclesForScope,
@@ -244,6 +245,43 @@ describe("action-stages pure core", () => {
       expect(problems.some((p) => p.includes("RUNNER_DEBUG"))).toBe(true);
       expect(problems.some((p) => p.includes("SANDCASTLE_CLAUDE_API_KEY"))).toBe(true);
       expect(problems.some((p) => p.includes("SANDCASTLE_REVIEW_APP_PRIVATE_KEY"))).toBe(true);
+    });
+
+    it("enforces the dual-gate CI opt-out helper and keeps ref, event, actor, and debug guards active when opted in", () => {
+      expect(allowsUnprotectedDefaultBranchInCi({ allowUnprotectedDefaultBranch: false }, false)).toBe(false);
+      expect(allowsUnprotectedDefaultBranchInCi({ allowUnprotectedDefaultBranch: true }, false)).toBe(false);
+      expect(allowsUnprotectedDefaultBranchInCi({ allowUnprotectedDefaultBranch: false }, true)).toBe(false);
+      expect(allowsUnprotectedDefaultBranchInCi({ allowUnprotectedDefaultBranch: true }, true)).toBe(true);
+
+      // Opted in on unprotected default branch -> passes.
+      expect(
+        validatePlanClaimContext({
+          mode: "live",
+          defaultBranch: "main",
+          allowUnprotectedDefaultBranch: true,
+          env: { ...validLiveEnv, GITHUB_REF_PROTECTED: "false" },
+        }),
+      ).toEqual([]);
+
+      // Opted in STILL rejects wrong GITHUB_REF, pull_request event, RUNNER_DEBUG=1, and missing GITHUB_ACTOR.
+      const optedInProblems = validatePlanClaimContext({
+        mode: "live",
+        defaultBranch: "main",
+        allowUnprotectedDefaultBranch: true,
+        env: {
+          ...validLiveEnv,
+          GITHUB_REF_PROTECTED: "false",
+          GITHUB_REF: "refs/heads/feature/not-main",
+          GITHUB_EVENT_NAME: "pull_request",
+          GITHUB_ACTOR: "",
+          RUNNER_DEBUG: "1",
+        },
+      });
+      expect(optedInProblems.some((p) => p.includes("refs/heads/main"))).toBe(true);
+      expect(optedInProblems.some((p) => p.includes("pull_request"))).toBe(true);
+      expect(optedInProblems.some((p) => p.includes("GITHUB_ACTOR"))).toBe(true);
+      expect(optedInProblems.some((p) => p.includes("RUNNER_DEBUG"))).toBe(true);
+      expect(optedInProblems.some((p) => p.includes("GITHUB_REF_PROTECTED"))).toBe(false);
     });
   });
 
@@ -684,5 +722,267 @@ describe("action-stages pure core", () => {
       });
       expect(multiTeam.issuesById.get("OPS-250")?.labels.map((l) => l.name)).toContain("factory:implementing");
     });
+
+    it.each(["github-issues", "linear"] as const)(
+      "enforces Main Branch protection by default and dual-gate opt-out for %s in live Plan & Claim",
+      async (trackerType) => {
+        const project = await createTempProject();
+        tempDirs.push(project.root);
+        const mainSha = await project.remoteTip("main");
+        const linearApiKey = "dummy-linear-branch-prot-key";
+
+        const writeConfig = (allowUnprotectedDefaultBranch?: boolean) => {
+          writeFileSync(
+            join(project.repoDir, "sandcastle-runner.config.json"),
+            JSON.stringify({
+              schemaVersion: 1,
+              ...(allowUnprotectedDefaultBranch !== undefined ? { allowUnprotectedDefaultBranch } : {}),
+              tracker: trackerType === "linear" ? { type: "linear", teamKey: "ENG" } : { type: "github-issues" },
+            }),
+          );
+        };
+
+        const makeWorld = (githubOptions: Parameters<typeof createFakeGitHub>[1]) => {
+          const github = createFakeGitHub(
+            trackerType === "github-issues"
+              ? [{ number: 42, title: "Deliver feature", labels: ["ready-for-agent", "factory:run"] }]
+              : [],
+            { defaultBranchSha: mainSha, ...githubOptions },
+          );
+          const linear = createFakeLinearServer(
+            trackerType === "linear"
+              ? [{ id: "ENG-42", title: "Deliver feature", teamKey: "ENG", labels: ["ready-for-agent", "factory:run"] }]
+              : [],
+            { apiKey: linearApiKey, teams: [{ id: "team-uuid-eng", key: "ENG" }] },
+          );
+          const fetchFn: typeof fetch = (input, init) => {
+            const url = input instanceof Request ? input.url : input.toString();
+            return url.includes("api.linear.app") ? linear.fetchFn(input, init) : github.fetchFn(input, init);
+          };
+          return { github, linear, fetchFn };
+        };
+
+        const runPlan = async (
+          envOverrides: Record<string, string>,
+          githubOptions: Parameters<typeof createFakeGitHub>[1],
+        ) => {
+          const summaryFile = join(mkdtempSync(join(project.root, "summary-")), "step-summary.md");
+          writeFileSync(summaryFile, "", "utf8");
+          const world = makeWorld(githubOptions);
+          const result = await runActionStage({
+            cwd: project.repoDir,
+            fetchFn: world.fetchFn,
+            env: {
+              INPUT_STAGE: "plan-claim",
+              INPUT_MODE: "live",
+              "INPUT_DEFAULT-BRANCH": "main",
+              GITHUB_ACTIONS: "true",
+              GITHUB_EVENT_NAME: "workflow_dispatch",
+              GITHUB_REPOSITORY: "example-org/example-repo",
+              GITHUB_ACTOR: "maintainer",
+              GITHUB_REF: "refs/heads/main",
+              GITHUB_REF_PROTECTED: "true",
+              GITHUB_TOKEN: "dummy-github-plan-claim-token",
+              GITHUB_STEP_SUMMARY: summaryFile,
+              ...(trackerType === "linear" ? { LINEAR_API_KEY: linearApiKey } : {}),
+              ...envOverrides,
+            },
+          });
+          return { result, world, summary: readFileSync(summaryFile, "utf8") };
+        };
+
+        // 1. Default (neither set) fails closed on GITHUB_REF_PROTECTED=false, API 403, and missing protection (404).
+        writeConfig(undefined);
+        const defaultUnprotectedRef = await runPlan({ GITHUB_REF_PROTECTED: "false" }, {});
+        expect(defaultUnprotectedRef.result.exitCode).toBe(1);
+        expect(defaultUnprotectedRef.result.stdout).toContain("GITHUB_REF_PROTECTED=true");
+        expect(defaultUnprotectedRef.world.github.mutations).toEqual([]);
+        expect(defaultUnprotectedRef.world.linear.mutations).toEqual([]);
+
+        const default403 = await runPlan({}, { branchProtectionStatus: 403, branchRulesStatus: 403 });
+        expect(default403.result.exitCode).toBe(1);
+        expect(default403.result.stdout).toContain("403");
+        expect(default403.world.github.mutations).toEqual([]);
+        expect(default403.world.linear.mutations).toEqual([]);
+
+        const default404 = await runPlan({}, { branchProtectionStatus: 404, branchRulesBody: [] });
+        expect(default404.result.exitCode).toBe(1);
+        expect(default404.result.stdout).toContain("neither classic branch protection nor active repository rulesets");
+        expect(default404.world.github.mutations).toEqual([]);
+        expect(default404.world.linear.mutations).toEqual([]);
+
+        // 2. ONLY config true (workflow input omitted/false) STILL fails closed on GITHUB_REF_PROTECTED=false and API 403.
+        writeConfig(true);
+        const configOnlyRef = await runPlan({ GITHUB_REF_PROTECTED: "false" }, {});
+        expect(configOnlyRef.result.exitCode).toBe(1);
+        expect(configOnlyRef.result.stdout).toContain("BOTH allowUnprotectedDefaultBranch: true");
+
+        const configOnly403 = await runPlan({}, { branchProtectionStatus: 403, branchRulesStatus: 403 });
+        expect(configOnly403.result.exitCode).toBe(1);
+        expect(configOnly403.result.stdout).toContain("BOTH allowUnprotectedDefaultBranch: true");
+
+        // 3. ONLY workflow input true (config false) STILL fails closed on GITHUB_REF_PROTECTED=false and API 403.
+        writeConfig(false);
+        const workflowOnlyRef = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          {},
+        );
+        expect(workflowOnlyRef.result.exitCode).toBe(1);
+        expect(workflowOnlyRef.result.stdout).toContain("BOTH allowUnprotectedDefaultBranch: true");
+
+        const workflowOnly403 = await runPlan(
+          { "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 403, branchRulesStatus: 403 },
+        );
+        expect(workflowOnly403.result.exitCode).toBe(1);
+        expect(workflowOnly403.result.stdout).toContain("BOTH allowUnprotectedDefaultBranch: true");
+
+        // 4. BOTH set passes with prominent stdout ::warning:: and GITHUB_STEP_SUMMARY warning on 403 and 404.
+        writeConfig(true);
+        const both403 = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 403, branchRulesStatus: 403, allowAutoMerge: false },
+        );
+        expect(both403.result.exitCode, both403.result.stdout + both403.result.stderr).toBe(0);
+        expect(both403.result.stdout).toContain("::warning::Unprotected default branch opt-out is active");
+        expect(both403.summary).toContain("[!WARNING]");
+        expect(both403.summary).toContain("Unprotected Main Branch opt-out is active");
+        expect(both403.summary).toContain("403");
+
+        const both404 = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 404, branchRulesBody: [], allowAutoMerge: false },
+        );
+        expect(both404.result.exitCode, both404.result.stdout + both404.result.stderr).toBe(0);
+        expect(both404.result.stdout).toContain("::warning::Unprotected default branch opt-out is active");
+        expect(both404.summary).toContain("neither classic branch protection nor active repository rulesets");
+
+        // 5. BOTH set STILL rejects wrong GITHUB_REF, pull_request event, RUNNER_DEBUG=1, missing GITHUB_ACTOR, and allowAutoMerge=true (on both 404 and 403).
+        const wrongRef = await runPlan(
+          {
+            GITHUB_REF_PROTECTED: "false",
+            GITHUB_REF: "refs/heads/feature",
+            "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true",
+          },
+          { branchProtectionStatus: 404 },
+        );
+        expect(wrongRef.result.exitCode).toBe(1);
+        expect(wrongRef.result.stdout).toContain("refs/heads/main");
+
+        const prEvent = await runPlan(
+          {
+            GITHUB_REF_PROTECTED: "false",
+            GITHUB_EVENT_NAME: "pull_request",
+            "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true",
+          },
+          { branchProtectionStatus: 404 },
+        );
+        expect(prEvent.result.exitCode).toBe(1);
+        expect(prEvent.result.stdout).toContain("pull_request");
+
+        const debugOn = await runPlan(
+          {
+            GITHUB_REF_PROTECTED: "false",
+            RUNNER_DEBUG: "1",
+            "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true",
+          },
+          { branchProtectionStatus: 404 },
+        );
+        expect(debugOn.result.exitCode).toBe(1);
+        expect(debugOn.result.stdout).toContain("RUNNER_DEBUG=1");
+
+        const missingActor = await runPlan(
+          {
+            GITHUB_REF_PROTECTED: "false",
+            GITHUB_ACTOR: "",
+            "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true",
+          },
+          { branchProtectionStatus: 404 },
+        );
+        expect(missingActor.result.exitCode).toBe(1);
+        expect(missingActor.result.stdout).toContain("GITHUB_ACTOR");
+
+        const autoMergeOn404 = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 404, allowAutoMerge: true },
+        );
+        expect(autoMergeOn404.result.exitCode).toBe(1);
+        expect(autoMergeOn404.result.stdout).toContain("Allow auto-merge");
+
+        const autoMergeOn403 = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 403, branchRulesStatus: 403, allowAutoMerge: true },
+        );
+        expect(autoMergeOn403.result.exitCode).toBe(1);
+        expect(autoMergeOn403.result.stdout).toContain("Allow auto-merge");
+
+        // 6. Workflow input must be strictly "true" ("false", "", and "TRUE" all fail closed).
+        for (const badInput of ["false", "", "TRUE"] as const) {
+          const rejected = await runPlan(
+            { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": badInput },
+            { branchProtectionStatus: 404 },
+          );
+          expect(rejected.result.exitCode, `input=${JSON.stringify(badInput)}`).toBe(1);
+          expect(rejected.result.stdout, `input=${JSON.stringify(badInput)}`).toContain("GITHUB_REF_PROTECTED=true");
+        }
+
+        // 7. Default branch mismatch between GitHub repo metadata ("main") and default-branch input ("develop") fails closed even when opted in.
+        const defaultBranchMismatch = await runPlan(
+          {
+            "INPUT_DEFAULT-BRANCH": "develop",
+            GITHUB_REF: "refs/heads/develop",
+            GITHUB_REF_PROTECTED: "false",
+            "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true",
+          },
+          { branchProtectionStatus: 404 },
+        );
+        expect(defaultBranchMismatch.result.exitCode).toBe(1);
+        expect(defaultBranchMismatch.result.stdout).toContain('repository default branch "main" does not match default-branch input "develop"');
+
+        // 8. Rate-limit 403 and 404+500 API errors fail closed even when opted in, and never show the misleading dual-gate hint on partial opt-out.
+        const rateLimitedOptedIn = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          {
+            branchProtectionStatus: 403,
+            branchProtectionHeaders: { "x-ratelimit-remaining": "0" },
+            branchProtectionBody: { message: "Forbidden" },
+          },
+        );
+        expect(rateLimitedOptedIn.result.exitCode).toBe(1);
+        expect(rateLimitedOptedIn.result.stdout).toContain("403");
+
+        const rules500OptedIn = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 404, branchRulesStatus: 500, branchRulesBody: { message: "Internal Server Error" } },
+        );
+        expect(rules500OptedIn.result.exitCode).toBe(1);
+        expect(rules500OptedIn.result.stdout).toContain("500");
+
+        const configOnly500 = await runPlan(
+          {},
+          { branchProtectionStatus: 404, branchRulesStatus: 500, branchRulesBody: { message: "Internal Server Error" } },
+        );
+        expect(configOnly500.result.exitCode).toBe(1);
+        expect(configOnly500.result.stdout).not.toContain("BOTH allowUnprotectedDefaultBranch: true");
+
+        const configOnlyAutoMerge = await runPlan(
+          {},
+          { branchProtectionStatus: 404, allowAutoMerge: true },
+        );
+        expect(configOnlyAutoMerge.result.exitCode).toBe(1);
+        expect(configOnlyAutoMerge.result.stdout).not.toContain("BOTH allowUnprotectedDefaultBranch: true");
+
+        // 9. Omitted allow_auto_merge in repo metadata surfaces explicit warning in stdout and GITHUB_STEP_SUMMARY on opted-in runs.
+        const omittedAutoMerge = await runPlan(
+          { GITHUB_REF_PROTECTED: "false", "INPUT_ALLOW-UNPROTECTED-DEFAULT-BRANCH": "true" },
+          { branchProtectionStatus: 403, branchRulesStatus: 200, allowAutoMerge: "omit" },
+        );
+        expect(omittedAutoMerge.result.exitCode, omittedAutoMerge.result.stdout + omittedAutoMerge.result.stderr).toBe(0);
+        expect(omittedAutoMerge.result.stdout).toContain("allow_auto_merge");
+        expect(omittedAutoMerge.result.stdout).toContain("could not be verified");
+        expect(omittedAutoMerge.summary).toContain("allow_auto_merge");
+        expect(omittedAutoMerge.summary).toContain("could not be verified");
+      },
+    );
   });
 });

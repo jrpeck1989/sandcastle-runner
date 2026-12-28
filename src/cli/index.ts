@@ -31,6 +31,7 @@ const USAGE = [
   "Usage:",
   "  sandcastle-runner init [--tracker <github-issues|linear|local-markdown>] [--team-key <key>]",
   "                         [--implement-harness <harness>] [--review-harness <harness>]",
+  "                         [--credential-mode <api-key|subscription>]",
   "                         [--check-command <cmd>] [--runtime <docker|podman>] [--image <ref>]",
   "                         [--config <path>] [--workflow-path <path> | --no-workflow]",
   "                         [--runner-repo <owner/name>] [--runner-ref <40-hex-sha>] [--review-app <slug>]",
@@ -48,6 +49,7 @@ const USAGE = [
   "                            [--review-app <slug>] [--review-check <name>]",
   "  sandcastle-runner preflight [--mode simulated|live] [--scenario <name>] [--check live|missing-access|unavailable-model]",
   "                              [--runner process|docker|podman] [--profile ci|local] [--config <path>]",
+  "                              [--default-branch <branch>] [--allow-unprotected-default-branch]",
   "                              [--confirm <text>] [--require-verified-models] [--json]",
   "  sandcastle-runner simulate [--scenario <name|all>] [--list] [--keep] [--config <path>] [--json]",
   "  sandcastle-runner run [--mode simulated|live] [--ticket <id>] [--repo <owner/name>] [--config <path>]",
@@ -143,6 +145,8 @@ export const runCli = async (
     const configPath = flagValue(args, "--config");
     const scenario = flagValue(args, "--scenario");
     const check = flagValue(args, "--check");
+    const defaultBranch = flagValue(args, "--default-branch");
+    const allowUnprotectedDefaultBranch = args.includes("--allow-unprotected-default-branch");
     const confirmation = flagValue(args, "--confirm");
     const json = args.includes("--json");
     const requireVerifiedModels = args.includes("--require-verified-models") ? true : undefined;
@@ -156,6 +160,8 @@ export const runCli = async (
       ...(configPath !== undefined ? { configPath } : {}),
       ...(scenario !== undefined ? { scenario } : {}),
       ...(check !== undefined ? { check } : {}),
+      ...(defaultBranch !== undefined ? { defaultBranch } : {}),
+      ...(allowUnprotectedDefaultBranch ? { allowUnprotectedDefaultBranch: true } : {}),
       ...(confirmation !== undefined ? { confirmation } : {}),
       ...(requireVerifiedModels !== undefined ? { requireVerifiedModels } : {}),
       json,

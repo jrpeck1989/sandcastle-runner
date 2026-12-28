@@ -17,7 +17,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { errorMessage } from "../core/bounded-sandbox.ts";
 import { shortSha } from "../core/primitives.ts";
-import { gitTry, type GitOptions } from "./git.ts";
+import {
+  disableRepoAutoMaintenance,
+  GIT_NO_AUTO_MAINTENANCE_FLAGS,
+  gitTry,
+  type GitOptions,
+} from "./git.ts";
 import { ORCHESTRATOR_GIT_FLAGS } from "./git-workspace.ts";
 import { savePublishedHead } from "./published-head.ts";
 import { removeTree } from "./remove-tree.ts";
@@ -33,6 +38,7 @@ const BUNDLE_FETCH_FLAGS = [
   "--no-tags",
   "--no-recurse-submodules",
   "--no-write-fetch-head",
+  "--no-auto-maintenance",
 ] as const;
 
 /**
@@ -145,6 +151,11 @@ export const unpackEngineerOrigin = async (
   if (init.code !== 0) {
     return { ok: false, reason: `Failed to initialise local Engineer origin: ${init.stderr.trim()}` };
   }
+  try {
+    await disableRepoAutoMaintenance(originDir);
+  } catch (error) {
+    return { ok: false, reason: `Failed to configure local Engineer origin: ${errorMessage(error)}` };
+  }
 
   const fetchOpts: GitOptions = { cwd: originDir, env: { GIT_NO_LAZY_FETCH: "1" } };
   const baseRef = `refs/heads/${baseBranch}`;
@@ -188,8 +199,20 @@ export const unpackEngineerOrigin = async (
     }
   }
 
+  // Disabling auto-maintenance/GC on both `originDir` and `repoDir` (instead of
+  // `--no-local`, which forces full repacking via upload-pack on large repos and
+  // would not protect fetch/push/cleanup) keeps local clones fast and race-free.
   const cloned = await gitTry(
-    [...ORCHESTRATOR_GIT_FLAGS, "clone", "--quiet", "--branch", baseBranch, originDir, repoDir],
+    [
+      ...ORCHESTRATOR_GIT_FLAGS,
+      "clone",
+      "--quiet",
+      "--branch",
+      baseBranch,
+      ...GIT_NO_AUTO_MAINTENANCE_FLAGS,
+      originDir,
+      repoDir,
+    ],
     { cwd: workDir },
   );
   if (cloned.code !== 0) {
@@ -308,6 +331,11 @@ export const importAndPushCandidateBundle = async (
     const init = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", "--bare", tempRepo], { cwd: tempRepo });
     if (init.code !== 0) {
       return { ok: false, code: "bundle-invalid", reason: `Failed to initialise publish staging repo: ${init.stderr.trim()}` };
+    }
+    try {
+      await disableRepoAutoMaintenance(tempRepo);
+    } catch (error) {
+      return { ok: false, code: "bundle-invalid", reason: `Failed to configure publish staging repo: ${errorMessage(error)}` };
     }
 
     const bundleEnv: GitOptions = { cwd: tempRepo, env: { GIT_NO_LAZY_FETCH: "1" } };

@@ -150,7 +150,7 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
   const verifyAgainstPublished = async (request: RestackRequest, tip: string, baseTip: string): Promise<OwnCommits> => {
     const { branch, baseBranch } = request;
     const no = (detail: string): OwnCommits => ({ ok: false, detail });
-    await run(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "origin", PUBLISHED_HEADS_REFSPEC]);
+    await run(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "--no-auto-maintenance", "origin", PUBLISHED_HEADS_REFSPEC]);
     const publishedTip = await tipOf(publishedHeadRef(branch));
     if (publishedTip === null) return no("there is no saved copy of what the runner last published to compare them with");
     const published = await publishedCommits(request, publishedTip, baseTip);
@@ -233,7 +233,7 @@ export const createGitRestacker = ({ repoDir, gitEnv, readOnly = false }: GitRes
 
   const restack = async (request: RestackRequest): Promise<RestackResult> => {
     const { branch, baseBranch, ticketId } = request;
-    await run(["fetch", "--quiet", "--prune", "origin"]);
+    await run(["fetch", "--quiet", "--prune", "--no-auto-maintenance", "origin"]);
     const tip = await tipOf(`refs/remotes/origin/${branch}`);
     const baseTip = await tipOf(`refs/remotes/origin/${baseBranch}`);
     const refused = (detail: string): RestackResult => ({ status: "refused", tip, detail });

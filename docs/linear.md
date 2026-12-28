@@ -58,7 +58,8 @@ Linear tickets keep their full team-prefixed `TicketId` (for example `ENG-250` o
 
 When tickets live in Linear and code lives on GitHub, the runner reads pull requests, check runs, commit statuses, reviews, **Formal Change Request**s, and **GitHub Native Stack**s directly from GitHub — using the exact same rules as `github-issues`:
 
-- **Live CI runs (fail-closed):** Both `LINEAR_API_KEY` and GitHub App credentials (`SANDCASTLE_APP_CLIENT_ID` / `SANDCASTLE_APP_PRIVATE_KEY`, plus `SANDCASTLE_REVIEW_APP_*` for **Independent Approval**) are required. Live `Plan & Claim` refuses to claim a ticket if a GitHub token or repository slug is missing, so a run can never double-claim a ticket or pick the wrong **Base Branch**.
+- **Live CI runs (fail-closed):** Both `LINEAR_API_KEY` and GitHub App credentials (`SANDCASTLE_APP_CLIENT_ID` / `SANDCASTLE_APP_PRIVATE_KEY`, plus `SANDCASTLE_REVIEW_APP_*` for **Independent Approval**) are required. Live `Plan & Claim` enforces the same **Main Branch** protection checks (`GITHUB_REF_PROTECTED === "true"` and GitHub API branch protection / `allow_auto_merge: false`) for `linear` as it does for `github-issues`, and refuses to claim a ticket if branch protection, a GitHub token, or a repository slug is missing.
+- **Opting out on unprotected repositories:** If your repository cannot enable GitHub branch protection (for example, a private repo on GitHub Free returning HTTP 403), you can explicitly opt out by setting **both** `allowUnprotectedDefaultBranch: true` in `sandcastle-runner.config.json` **and** `allow-unprotected-default-branch: true` on the `.github/workflows/delivery.yml` call. Requiring both prevents either a stray config edit on an unprotected branch or a one-off workflow dispatch from weakening **Main Branch** protection — setting only one still fails closed. When both are enabled, missing, plan/permission HTTP 403, and partial/weak branch protection findings are downgraded to prominent stdout and `GITHUB_STEP_SUMMARY` warnings (while rate-limit 403s and non-403 API errors still fail closed), and `GITHUB_REF === refs/heads/<default-branch>` (matching GitHub's `default_branch`), allowed trigger events, `GITHUB_ACTOR`, `RUNNER_DEBUG !== "1"`, zero direct pushes to the **Main Branch**, and `allow_auto_merge: false` (whenever readable; omitted `allow_auto_merge` emits an explicit unverifiable warning) remain strictly enforced. See [Main Branch protection](github-issues.md#main-branch-protection) for full details and trade-offs.
 - **Local runs:** Set both `LINEAR_API_KEY` and `GITHUB_TOKEN` (or `GH_TOKEN`) so dependent tickets stack on approved **Runner PR**s in `branch` and `github-native` mode and published PRs are linked back to Linear. See [Local runs, alerts, and the run ledger](local-runs.md#linear-tickets-with-code-on-github).
 - **Read-only `preview` with only `LINEAR_API_KEY`:** Still works cleanly. Without `GITHUB_TOKEN` / `GH_TOKEN` (or a known repository), `preview` reports pull requests and stacks as an evidence gap so no ticket is falsely shown as ready to start. When a GitHub token is present, `preview` resolves the repository from `--repo`, then `GITHUB_REPOSITORY`, then the `origin` git remote.
 - **No `tracker.lightweightStack` needed:** Because real GitHub PR evidence is read directly, leave `tracker.lightweightStack` unset/false when your code is hosted on GitHub.
@@ -72,6 +73,7 @@ sandcastle-runner init --tracker linear --drain-after-merge --review-app my-revi
 ```
 
 - For multi-team Linear workspaces, also pass `--team-key PLAT` (without `--team-key`, `init` writes `"teamKey": "ENG"`, which you can change to your team key or remove in a single-team workspace).
+- Pass `--credential-mode subscription` to bill model usage to a subscription instead of an API key. See [Scaffolding with `init --tracker`](issue-trackers.md#scaffolding-with-init---tracker).
 - Pass `--runner-ref <40-hex-sha>` to pin `.github/workflows/delivery.yml` immediately.
 
 ### Required secrets in the caller workflow
@@ -131,13 +133,13 @@ When a ticket settles to `factory:awaiting-human` (in CI `Settle Ticket` or afte
 
 ## Automatic post-merge reconciliation to `factory:done`
 
-Merging a **Runner PR** on GitHub does not automatically update labels on the linked Linear issue. To keep the queue moving without manual label cleanup, live `Plan & Claim` and **Drain** (`Drain Stack Queue` in CI and local stack automation) automatically reconcile merged **Runner PR**s before selecting the next ticket.
+Merging a **Runner PR** on GitHub does not automatically update labels on the linked Linear issue, even when Linear's own GitHub integration moves the issue to a `completed` state. To keep the queue moving without manual label cleanup, live `Plan & Claim` and **Drain** (`Drain Stack Queue` in CI and local stack automation) automatically reconcile merged **Runner PR**s before selecting the next ticket.
 
 ### Qualification rules
 
 A Linear ticket is reconciled to `factory:done` only when **all** of the following hold:
 
-1. The ticket is open (neither already carrying `factory:done` nor in a Linear `completed` / `canceled` state).
+1. The ticket does not carry `factory:done` and is not in a Linear `canceled` state. A ticket in a native `completed` state still qualifies, because Linear's GitHub integration can complete it before the runner updates its labels. Only its labels change: a `completed` ticket is never claimed or run again.
 2. Its only **Ticket Stage** label is `factory:awaiting-human`.
 3. It has **zero** open **Runner PR**s.
 4. It has at least one merged **Runner PR** from the same repository whose base branch was the **Main Branch**.

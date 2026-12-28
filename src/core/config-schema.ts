@@ -161,6 +161,13 @@ export interface ResolvedVerifiedCapabilities {
 export interface ResolvedRunnerConfig {
   readonly schemaVersion: typeof CONFIG_SCHEMA_VERSION;
   readonly requireDistinctReviewer: boolean;
+  /**
+   * Explicit opt-out from Main Branch protection enforcement (default `false`).
+   * In CI (`Plan & Claim` and live `preflight`), BOTH this setting AND workflow/CLI
+   * flag `allow-unprotected-default-branch: true` must be enabled; `allow_auto_merge`
+   * remains forbidden whenever readable.
+   */
+  readonly allowUnprotectedDefaultBranch: boolean;
   /** Fix-and-re-review cycles before a ticket is blocked. Provider-separated workflow runs stop at `PROVIDER_SEPARATED_MAX_FIX_CYCLES`. */
   readonly maxFixCycles: number;
   readonly maxReviewParseRetries: number;
@@ -226,6 +233,7 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
   "$comment",
   "schemaVersion",
   "requireDistinctReviewer",
+  "allowUnprotectedDefaultBranch",
   "maxFixCycles",
   "maxReviewParseRetries",
   "prCopyMode",
@@ -1471,6 +1479,19 @@ export const parseRunnerConfig = (raw: unknown, baseRegistry: HarnessRegistry = 
     }
   }
 
+  let allowUnprotectedDefaultBranch = false;
+  if (raw.allowUnprotectedDefaultBranch !== undefined) {
+    if (typeof raw.allowUnprotectedDefaultBranch !== "boolean") {
+      issues.push({
+        code: "CONFIG_INVALID_TYPE",
+        path: "allowUnprotectedDefaultBranch",
+        message: "allowUnprotectedDefaultBranch must be a boolean.",
+      });
+    } else {
+      allowUnprotectedDefaultBranch = raw.allowUnprotectedDefaultBranch;
+    }
+  }
+
   let maxFixCycles = DEFAULT_MAX_FIX_CYCLES;
   if (raw.maxFixCycles !== undefined) {
     if (!isNonNegativeInteger(raw.maxFixCycles) || raw.maxFixCycles > 10) {
@@ -1547,6 +1568,7 @@ export const parseRunnerConfig = (raw: unknown, baseRegistry: HarnessRegistry = 
     config: {
       schemaVersion: CONFIG_SCHEMA_VERSION,
       requireDistinctReviewer,
+      allowUnprotectedDefaultBranch,
       maxFixCycles,
       maxReviewParseRetries,
       prCopyMode,

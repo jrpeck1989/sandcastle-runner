@@ -36,6 +36,7 @@ import {
   formatLinearAttachmentTitle,
   inferLinearDoneLabel,
   inferTeamKeyFromTicketId,
+  isLinearStateReconcilable,
   MAX_PARENT_DESCRIPTION_CHARS,
   normalizeLinearTeamKey,
   planLinearMarkDoneTransition,
@@ -327,6 +328,7 @@ const buildReadOnlyLinearIssueTracker = (
           displayId: issue.id,
           title: issue.title,
           state,
+          ...(issue.stateType !== null ? { nativeStateType: issue.stateType } : {}),
           labels: labelNames,
           parentId: issue.parent?.id ?? null,
           subIssueCount: Math.max(issue.subIssueCount, childCounts.get(issue.id) ?? 0),
@@ -508,7 +510,7 @@ export const createLinearIssueTracker = (options: LinearTrackerOptions): IssueTr
         throw new Error(`Linear issue not found: ${ticketId}`);
       }
       const currentNames = issue.labels.map((label) => label.name);
-      if (resolveLinearTicketState(issue.stateType, currentNames, doneLabel) !== "open") {
+      if (!isLinearStateReconcilable(issue.stateType, currentNames, doneLabel)) {
         return {
           ticketId: issue.id,
           changed: false,

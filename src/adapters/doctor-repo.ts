@@ -1,10 +1,10 @@
 /**
  * Repository filesystem and external-check adapter for `sandcastle-runner doctor`.
  *
- * Collects configuration, `.sandcastle/.env`, `.gitignore`, GitHub Actions
- * workflows, optional project Dockerfile, remote GitHub branch protection, and
- * container runtime availability, then delegates all safety decisions to pure
- * `runDoctorAudit()`.
+ * Collects configuration, `.sandcastle/.env`, the root and `.sandcastle/`
+ * `.gitignore` files, GitHub Actions workflows, optional project Dockerfile,
+ * remote GitHub branch protection, and container runtime availability, then
+ * delegates all safety decisions to pure `runDoctorAudit()`.
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
@@ -40,6 +40,8 @@ export interface AuditRepositoryOptions {
   readonly repo?: string;
   readonly profile?: DoctorProfile;
   readonly offline?: boolean;
+  /** Runner branch prefix, if you override `QueuePolicy.branchPrefix`. */
+  readonly branchPrefix?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly fetchFn?: typeof fetch;
   readonly checkBranchProtection?: BranchProtectionChecker;
@@ -169,6 +171,7 @@ export const auditRepository = async (options: AuditRepositoryOptions): Promise<
     configLoadResult.sourcePath !== undefined ? readFileIfExists(configLoadResult.sourcePath) : undefined;
   const sandboxEnvContent = readFileIfExists(resolve(rootDir, ".sandcastle", ".env"));
   const gitignoreContent = readFileIfExists(resolve(rootDir, ".gitignore"));
+  const sandboxGitignoreContent = readFileIfExists(resolve(rootDir, ".sandcastle", ".gitignore"));
   const workflows = readWorkflowFiles(rootDir);
   const dockerfile = readProjectDockerfile(rootDir);
 
@@ -206,8 +209,10 @@ export const auditRepository = async (options: AuditRepositoryOptions): Promise<
     forbiddenConfigFiles,
     sandboxEnvContent,
     gitignoreContent,
+    sandboxGitignoreContent,
     hostEnv: env,
     workflows,
+    branchPrefix: options.branchPrefix,
     dockerfile,
     branchProtection,
     runtimeAvailable,

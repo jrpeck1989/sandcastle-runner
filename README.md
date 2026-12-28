@@ -74,6 +74,17 @@ To enable this in a workflow that calls `.github/workflows/delivery.yml`, pass `
 - **Custom check name:** If you pass `review-check-name` to `delivery.yml`, both Plan & Claim and Report use it.
 - **Pull request checks are required:** A pull request with no checks of its own cannot be built on, even after the independent review approves it. The runner treats "no checks" as not ready yet, so a repository with no pull request checks (GitHub Actions check runs or commit statuses on pull requests) cannot use dependent tickets on open pull requests.
 
+## Main Branch protection (fail-closed with explicit dual opt-out)
+
+By default, live CI runs (`Plan & Claim` for both `github-issues` and `linear`, plus live CI `preflight`) and `sandcastle-runner doctor` require the **Main Branch** to be protected (`GITHUB_REF_PROTECTED=true`, required human PR review, no bypasses, no force-pushes or deletions, and `allow_auto_merge` disabled).
+
+For repositories that cannot enable GitHub branch protection or rulesets (such as private repos on GitHub Free), you can opt out explicitly by enabling **both** gates:
+
+1. `"allowUnprotectedDefaultBranch": true` in `sandcastle-runner.config.json` (defaults to `false`).
+2. `allow-unprotected-default-branch: true` on the `.github/workflows/delivery.yml` workflow call (defaults to `false`), or `--allow-unprotected-default-branch` for CI live `preflight`.
+
+Requiring both in CI ensures neither a stray config edit on an unprotected branch nor an accidental workflow dispatch alone disables protection — setting only one still fails closed. When both are set, missing, plan/permission HTTP 403, and partial/weak branch protection findings are downgraded to prominent stdout and `GITHUB_STEP_SUMMARY` warnings (rate-limit 403s and non-403 API errors still fail closed), while `GITHUB_REF === refs/heads/<default-branch>`, allowed events, `GITHUB_ACTOR`, `RUNNER_DEBUG !== "1"`, zero direct pushes to the **Main Branch**, and `allow_auto_merge: false` (whenever readable; omitted `allow_auto_merge` warns explicitly) remain strictly enforced. See [Main Branch protection](docs/github-issues.md#main-branch-protection) and [Linear tracker](docs/linear.md).
+
 ## Docs
 
 - [Issue trackers (overview, shared concepts, and `local-markdown`)](docs/issue-trackers.md)

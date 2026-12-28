@@ -3,12 +3,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli, runCliAsync } from "../src/cli/index.ts";
+import { auditRepository } from "../src/adapters/doctor-repo.ts";
 import type { DoctorReport } from "../src/core/doctor.ts";
 
 interface FakeBranchApiOptions {
   readonly repo?: string;
   readonly defaultBranch?: string;
-  readonly allowAutoMerge?: boolean;
+  readonly allowAutoMerge?: boolean | "omit";
   readonly protectionStatus?: number;
   readonly protectionBody?: unknown;
   readonly rulesStatus?: number;
@@ -32,7 +33,7 @@ const createBranchProtectionDouble = (options: FakeBranchApiOptions = {}) => {
           JSON.stringify({
             full_name: repo,
             default_branch: defaultBranch,
-            allow_auto_merge: options.allowAutoMerge ?? false,
+            ...(options.allowAutoMerge === "omit" ? {} : { allow_auto_merge: options.allowAutoMerge ?? false }),
           }),
           { status: 200 },
         ),
@@ -144,6 +145,30 @@ describe("CLI doctor subcommand", () => {
     expect(report.summary.fail).toBe(0);
     expect(report.summary.warn).toBe(0);
     expect(report.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_OK")).toBe(true);
+  });
+
+  it("passes a custom runner branch prefix on to the workflow audit", async () => {
+    const dir = makeTempDir();
+    writeHealthyFixture(dir);
+    writeFileSync(
+      join(dir, ".github", "workflows", "preview.yml"),
+      [
+        "on: pull_request",
+        "jobs:",
+        "  preview:",
+        "    if: ${{ !startsWith(github.head_ref, 'bots/') }}",
+        "    runs-on: ubuntu-24.04",
+        "    environment: preview",
+        "    steps:",
+        "      - run: ./preview.sh",
+      ].join("\n"),
+    );
+    const statusOf = async (options: { readonly branchPrefix?: string }) => {
+      const report = await auditRepository({ rootDir: dir, env: {}, offline: true, profile: "local", ...options });
+      return report.findings.filter((f) => f.location === ".github/workflows/preview.yml").map((f) => f.status);
+    };
+    expect(await statusOf({ branchPrefix: "bots/" })).toEqual(["warn"]);
+    expect(await statusOf({})).toEqual(["fail"]);
   });
 
   it("accepts strict repository rulesets when classic branch protection returns 404", async () => {
@@ -307,6 +332,26 @@ describe("CLI doctor subcommand", () => {
     expect(ciReport.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_NO_TOKEN" && f.status === "fail")).toBe(true);
   });
 
+  it.each([
+    [".env\n", undefined, false],
+    ["*\n!.gitignore\n", undefined, false],
+    ["# .env\nlogs/\n", undefined, true],
+    [".env\n!.env\n", undefined, true],
+    ["!.env\n", ".sandcastle/.env\n", true],
+    [undefined, undefined, true],
+  ])("with .sandcastle/.gitignore %j and .gitignore %j, warns about an unignored .sandcastle/.env: %s", async (nested, root, warns) => {
+    const dir = makeTempDir();
+    writeHealthyFixture(dir);
+    mkdirSync(join(dir, ".sandcastle"));
+    writeFileSync(join(dir, ".sandcastle", ".env"), "NODE_ENV=test\n");
+    if (nested !== undefined) writeFileSync(join(dir, ".sandcastle", ".gitignore"), nested);
+    if (root !== undefined) writeFileSync(join(dir, ".gitignore"), root);
+
+    const result = await runCli(["doctor", "--offline", "--json"], dir, {});
+    const codes = (JSON.parse(result.stdout) as DoctorReport).findings.map((finding) => finding.code);
+    expect(codes.includes("DOCTOR_ENV_GITIGNORE_MISSING")).toBe(warns);
+  });
+
   it("reports HTTP 403 unreadable branch protection clearly", async () => {
     const dir = makeTempDir();
     writeHealthyFixture(dir);
@@ -327,5 +372,117 @@ describe("CLI doctor subcommand", () => {
     expect(result.exitCode).toBe(1);
     const report = JSON.parse(result.stdout) as DoctorReport;
     expect(report.findings.some((f) => f.code === "DOCTOR_BRANCH_PROTECTION_UNREADABLE" && f.status === "fail")).toBe(true);
+  });
+
+  it("passes doctor --profile ci with warnings when allowUnprotectedDefaultBranch is true on missing or 403 protection, but still fails on allow_auto_merge: true", async () => {
+    const dir = makeTempDir();
+    writeHealthyFixture(dir);
+    writeFileSync(
+      join(dir, "sandcastle-runner.config.json"),
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          requireDistinctReviewer: true,
+          allowUnprotectedDefaultBranch: true,
+          checks: { command: "npm run check" },
+          container: {
+            runtime: "docker",
+            image: "ghcr.io/example-org/sandcastle-runner-node24@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+          },
+        },
+        null,
+        2,
+      ),
+    );
+
+    const missingApi = createBranchProtectionDouble({
+      allowAutoMerge: false,
+      protectionStatus: 404,
+      rulesBody: [],
+    });
+    const missingRes = await runCliAsync(["doctor", "--profile", "ci", "--repo", missingApi.repo, "--json"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "test-readonly-audit-token" },
+      fetchFn: missingApi.fetchFn,
+      checkRuntime: () => Promise.resolve(true),
+    });
+    expect(missingRes.exitCode).toBe(0);
+    const missingReport = JSON.parse(missingRes.stdout) as DoctorReport;
+    expect(missingReport.ok).toBe(true);
+    expect(
+      missingReport.findings.some(
+        (f) =>
+          f.code === "DOCTOR_BRANCH_PROTECTION_MISSING" &&
+          f.status === "warn" &&
+          f.message.includes("allow-unprotected-default-branch: true"),
+      ),
+    ).toBe(true);
+
+    const forbiddenApi = createBranchProtectionDouble({
+      allowAutoMerge: false,
+      protectionStatus: 403,
+      protectionBody: { message: "Upgrade to GitHub Pro or make this repository public to enable this feature" },
+      rulesStatus: 403,
+      rulesBody: { message: "Upgrade to GitHub Pro or make this repository public to enable this feature" },
+    });
+    const forbiddenRes = await runCliAsync(["doctor", "--profile", "ci", "--repo", forbiddenApi.repo, "--json"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "test-readonly-audit-token" },
+      fetchFn: forbiddenApi.fetchFn,
+      checkRuntime: () => Promise.resolve(true),
+    });
+    expect(forbiddenRes.exitCode).toBe(0);
+    const forbiddenReport = JSON.parse(forbiddenRes.stdout) as DoctorReport;
+    expect(forbiddenReport.ok).toBe(true);
+    expect(
+      forbiddenReport.findings.some(
+        (f) =>
+          f.code === "DOCTOR_BRANCH_PROTECTION_UNREADABLE" &&
+          f.status === "warn" &&
+          f.message.includes("allow-unprotected-default-branch: true"),
+      ),
+    ).toBe(true);
+
+    // allow_auto_merge: true MUST still fail even when branch protection returns 403!
+    const forbiddenAutoMergeApi = createBranchProtectionDouble({
+      allowAutoMerge: true,
+      protectionStatus: 403,
+      protectionBody: { message: "Upgrade to GitHub Pro" },
+      rulesStatus: 403,
+      rulesBody: { message: "Upgrade to GitHub Pro" },
+    });
+    const autoMergeRes = await runCliAsync(["doctor", "--profile", "ci", "--repo", forbiddenAutoMergeApi.repo, "--json"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "test-readonly-audit-token" },
+      fetchFn: forbiddenAutoMergeApi.fetchFn,
+      checkRuntime: () => Promise.resolve(true),
+    });
+    expect(autoMergeRes.exitCode).toBe(1);
+    const autoMergeReport = JSON.parse(autoMergeRes.stdout) as DoctorReport;
+    expect(autoMergeReport.ok).toBe(false);
+    expect(autoMergeReport.findings.some((f) => f.code === "DOCTOR_AUTO_MERGE_ENABLED" && f.status === "fail")).toBe(true);
+
+    // Omitted allow_auto_merge in repo metadata surfaces an explicit DOCTOR_AUTO_MERGE_UNVERIFIABLE warning.
+    const omittedAutoMergeApi = createBranchProtectionDouble({
+      allowAutoMerge: "omit",
+      protectionStatus: 403,
+      protectionBody: { message: "Upgrade to GitHub Pro" },
+      rulesStatus: 200,
+      rulesBody: [],
+    });
+    const omittedRes = await runCliAsync(["doctor", "--profile", "ci", "--repo", omittedAutoMergeApi.repo, "--json"], {
+      cwd: dir,
+      env: { GITHUB_TOKEN: "test-readonly-audit-token" },
+      fetchFn: omittedAutoMergeApi.fetchFn,
+      checkRuntime: () => Promise.resolve(true),
+    });
+    expect(omittedRes.exitCode).toBe(0);
+    const omittedReport = JSON.parse(omittedRes.stdout) as DoctorReport;
+    expect(omittedReport.ok).toBe(true);
+    expect(
+      omittedReport.findings.some(
+        (f) => f.code === "DOCTOR_AUTO_MERGE_UNVERIFIABLE" && f.status === "warn" && f.message.includes("could not be verified"),
+      ),
+    ).toBe(true);
   });
 });

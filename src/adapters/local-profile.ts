@@ -45,7 +45,7 @@ import { summariseUsage, type RunUsageSummary } from "../core/usage-summary.ts";
 import { createContainerSandboxRunner, hostContainerUser } from "./agent-container.ts";
 import { createContainerCheckRunner, createContainerCliExec, type ContainerExecFn } from "./check-container.ts";
 import { createFileCheckpointStore } from "./checkpoint-store.ts";
-import { git, gitTry } from "./git.ts";
+import { disableRepoAutoMaintenance, git, GIT_NO_AUTO_MAINTENANCE_FLAGS, gitTry } from "./git.ts";
 import { createGitHubPullRequestPublisher } from "./github-host.ts";
 import { createGitHubHttpClient } from "./github-http.ts";
 import { gitWorkspace } from "./git-workspace.ts";
@@ -248,7 +248,8 @@ export const agentRunner =
 /** A tiny repository of its own for the preflight probes, so they never see or touch the developer's checkout. */
 const createProbeDir = async (stateDir: string): Promise<string> => {
   const dir = mkdtempSync(join(stateDir, "probe-"));
-  await git(["init", "--quiet", dir], { cwd: stateDir });
+  await git([...NO_HOOKS, ...GIT_NO_AUTO_MAINTENANCE_FLAGS, "init", "--quiet", dir], { cwd: stateDir });
+  await disableRepoAutoMaintenance(dir);
   writeFileSync(join(dir, "AGENTS.md"), "# Preflight\n\nThis directory is only a connection test. Do not change anything.\n");
   return dir;
 };
@@ -336,7 +337,10 @@ export const runLocalProfile = async (options: LocalProfileOptions): Promise<Loc
   try {
     // 2. Wire the engine's ports to this machine.
     probeDir = await createProbeDir(stateDir);
-    await git([...NO_HOOKS, "fetch", "--quiet", "--no-tags", "origin", defaultBranch.value.name], { cwd: repoDir });
+    await git(
+      [...NO_HOOKS, ...GIT_NO_AUTO_MAINTENANCE_FLAGS, "fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "origin", defaultBranch.value.name],
+      { cwd: repoDir },
+    );
     const instructions = await gitTry(["show", `${defaultBranch.value.sha}:AGENTS.md`], { cwd: repoDir });
 
     const assignments = activeAssignments(config);

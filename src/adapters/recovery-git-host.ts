@@ -1,6 +1,7 @@
 /** `GitHost` that saves recovery branches with a plain, non-force `git push` from a trusted clone. */
 import type { GitHost } from "../core/engine-ports.ts";
 import { gitTry, type GitOptions } from "./git.ts";
+import { ORCHESTRATOR_GIT_FLAGS } from "./git-workspace.ts";
 
 export interface RecoveryGitHostOptions {
   /** The orchestrator's own clone. Never an agent's clone. */
@@ -18,11 +19,11 @@ export const createRecoveryGitHost = ({ repoDir, gitEnv }: RecoveryGitHostOption
       }
       const targetRef = recoveryBranch.startsWith("refs/heads/") ? recoveryBranch : `refs/heads/${recoveryBranch}`;
       // Non-force push after checking the ref is free: never overwrites an existing branch.
-      const existing = await gitTry(["ls-remote", "origin", targetRef], inRepo);
+      const existing = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "ls-remote", "origin", targetRef], inRepo);
       if (existing.code === 0 && existing.stdout.trim() !== "") {
         return { ok: false, detail: `recovery ref "${targetRef}" already exists` };
       }
-      const pushed = await gitTry(["-c", "core.hooksPath=/dev/null", "push", "origin", `${commitSha}:${targetRef}`], inRepo);
+      const pushed = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "push", "origin", `${commitSha}:${targetRef}`], inRepo);
       if (pushed.code !== 0) {
         return { ok: false, detail: pushed.stderr.trim() || `git push exited with ${String(pushed.code)}` };
       }

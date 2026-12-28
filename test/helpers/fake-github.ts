@@ -108,6 +108,15 @@ export interface FakeGitHubOptions {
   readonly stacks?: readonly FixtureStack[];
   readonly stacksStatus?: number;
   readonly pullsStatus?: number;
+  readonly allowAutoMerge?: boolean | "omit";
+  /** Classic branch protection HTTP status (default 200 with strict human-review protection). */
+  readonly branchProtectionStatus?: number;
+  readonly branchProtectionBody?: unknown;
+  readonly branchProtectionHeaders?: Readonly<Record<string, string>>;
+  /** Repository rulesets HTTP status (default 200 with `[]`). */
+  readonly branchRulesStatus?: number;
+  readonly branchRulesBody?: unknown;
+  readonly branchRulesHeaders?: Readonly<Record<string, string>>;
   /**
    * Reads live branch tips from a real git remote. As on GitHub, an open pull's
    * `base.sha` is refreshed only when its head moves or its base is changed.
@@ -418,7 +427,67 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
     }
     const path = url.pathname.slice(prefix.length);
 
-    if (path === "") return { status: 200, headers: {}, body: { full_name: repo, default_branch: defaultBranch } };
+    if (path === "") {
+      return {
+        status: 200,
+        headers: {},
+        body: {
+          full_name: repo,
+          default_branch: defaultBranch,
+          ...(options.allowAutoMerge === "omit" ? {} : { allow_auto_merge: options.allowAutoMerge ?? false }),
+        },
+      };
+    }
+    const protectionMatch = /^\/branches\/([^/]+)\/protection$/.exec(path);
+    if (protectionMatch !== null) {
+      const status = options.branchProtectionStatus ?? 200;
+      const body =
+        options.branchProtectionBody !== undefined
+          ? options.branchProtectionBody
+          : status === 200
+            ? {
+                required_pull_request_reviews: {
+                  required_approving_review_count: 1,
+                  dismiss_stale_reviews: true,
+                  bypass_pull_request_allowances: { users: [], teams: [], apps: [] },
+                },
+                enforce_admins: { enabled: true },
+                allow_force_pushes: { enabled: false },
+                allow_deletions: { enabled: false },
+              }
+            : {
+                message:
+                  status === 403
+                    ? "Upgrade to GitHub Pro or make this repository public to enable this feature"
+                    : "Branch not protected",
+              };
+      const headers: { link?: string; rateLimitRemaining?: string; retryAfter?: string } = {};
+      if (options.branchProtectionHeaders?.["x-ratelimit-remaining"] !== undefined) {
+        headers.rateLimitRemaining = options.branchProtectionHeaders["x-ratelimit-remaining"];
+      }
+      if (options.branchProtectionHeaders?.["retry-after"] !== undefined) {
+        headers.retryAfter = options.branchProtectionHeaders["retry-after"];
+      }
+      return { status, headers, body };
+    }
+    const rulesMatch = /^\/rules\/branches\/([^/]+)$/.exec(path);
+    if (rulesMatch !== null) {
+      const status = options.branchRulesStatus ?? 200;
+      const body =
+        options.branchRulesBody !== undefined
+          ? options.branchRulesBody
+          : status === 200
+            ? []
+            : { message: "Resource not accessible by integration" };
+      const headers: { link?: string; rateLimitRemaining?: string; retryAfter?: string } = {};
+      if (options.branchRulesHeaders?.["x-ratelimit-remaining"] !== undefined) {
+        headers.rateLimitRemaining = options.branchRulesHeaders["x-ratelimit-remaining"];
+      }
+      if (options.branchRulesHeaders?.["retry-after"] !== undefined) {
+        headers.retryAfter = options.branchRulesHeaders["retry-after"];
+      }
+      return { status, headers, body };
+    }
     const branchMatch = /^\/branches\/(.+)$/.exec(path);
     if (branchMatch !== null) {
       const branchName = decodeURIComponent(branchMatch[1] ?? "");
@@ -799,6 +868,12 @@ export const createFakeGitHub = (issuesInput: readonly FixtureIssue[], options: 
           );
     const headers = new Headers();
     if (response.headers.link !== undefined) headers.set("link", response.headers.link);
+    if (response.headers.rateLimitRemaining !== undefined) {
+      headers.set("x-ratelimit-remaining", response.headers.rateLimitRemaining);
+    }
+    if (response.headers.retryAfter !== undefined) {
+      headers.set("retry-after", response.headers.retryAfter);
+    }
     return Promise.resolve(
       new Response(response.body === null ? "" : JSON.stringify(response.body), {
         status: response.status,

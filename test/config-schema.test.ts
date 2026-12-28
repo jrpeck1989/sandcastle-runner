@@ -14,6 +14,7 @@ describe("public config schema validation", () => {
 
     expect(result.config.schemaVersion).toBe(1);
     expect(result.config.requireDistinctReviewer).toBe(true);
+    expect(result.config.allowUnprotectedDefaultBranch).toBe(false);
     expect(result.config.maxFixCycles).toBe(3);
     expect(result.config.maxReviewParseRetries).toBe(2);
     expect(result.config.prCopyMode).toBe("llm");
@@ -116,6 +117,33 @@ describe("public config schema validation", () => {
       beginCommand: "ledger-cli begin",
       endCommand: "ledger-cli end",
     });
+  });
+
+  it("validates allowUnprotectedDefaultBranch boolean opt-out (defaults to false)", () => {
+    const enabled = parseRunnerConfig({ schemaVersion: 1, allowUnprotectedDefaultBranch: true });
+    expect(enabled.ok).toBe(true);
+    if (enabled.ok) {
+      expect(enabled.config.allowUnprotectedDefaultBranch).toBe(true);
+    }
+
+    const disabled = parseRunnerConfig({ schemaVersion: 1, allowUnprotectedDefaultBranch: false });
+    expect(disabled.ok).toBe(true);
+    if (disabled.ok) {
+      expect(disabled.config.allowUnprotectedDefaultBranch).toBe(false);
+    }
+
+    const invalid = parseRunnerConfig({ schemaVersion: 1, allowUnprotectedDefaultBranch: "true" });
+    expect(invalid.ok).toBe(false);
+    if (!invalid.ok) {
+      expect(invalid.issues).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            code: "CONFIG_INVALID_TYPE",
+            path: "allowUnprotectedDefaultBranch",
+          }),
+        ]),
+      );
+    }
   });
 
   it("rejects unknown top-level keys and unsupported schema versions with clear reason codes", () => {

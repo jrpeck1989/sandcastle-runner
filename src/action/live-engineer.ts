@@ -21,8 +21,8 @@ import { join, resolve } from "node:path";
 import { createContainerSandboxRunner, hostContainerUser } from "../adapters/agent-container.ts";
 import { exportCandidateBundle, unpackEngineerOrigin } from "../adapters/candidate-bundle.ts";
 import { createContainerCheckRunner, createContainerCliExec } from "../adapters/check-container.ts";
-import { git, gitTry } from "../adapters/git.ts";
-import { gitWorkspace } from "../adapters/git-workspace.ts";
+import { disableRepoAutoMaintenance, git, gitTry } from "../adapters/git.ts";
+import { gitWorkspace, ORCHESTRATOR_GIT_FLAGS } from "../adapters/git-workspace.ts";
 import { agentRunner } from "../adapters/local-profile.ts";
 import { createLiveSandboxProbe } from "../adapters/preflight-probes.ts";
 import { removeTree } from "../adapters/remove-tree.ts";
@@ -169,7 +169,8 @@ const createOfflineTicketTracker = (
 
 const createProbeDir = async (workDir: string): Promise<string> => {
   const dir = mkdtempSync(join(workDir, "probe-"));
-  await git(["-c", "core.hooksPath=/dev/null", "init", "--quiet", dir], { cwd: workDir });
+  await git([...ORCHESTRATOR_GIT_FLAGS, "init", "--quiet", dir], { cwd: workDir });
+  await disableRepoAutoMaintenance(dir);
   writeFileSync(join(dir, "AGENTS.md"), "# Preflight\n\nThis directory is only a connection test. Do not change anything.\n");
   return dir;
 };
@@ -327,7 +328,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
     }
 
     // Refuse any forbidden secret/host key inside the consumer repository's `.sandcastle/.env` before starting any container.
-    const bundledSandboxEnv = await gitTry(["-c", "core.hooksPath=/dev/null", "show", `${plan.baseSha}:.sandcastle/.env`], {
+    const bundledSandboxEnv = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "show", `${plan.baseSha}:.sandcastle/.env`], {
       cwd: unpacked.originDir,
     });
     if (bundledSandboxEnv.code === 0) {
@@ -337,7 +338,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       }
     }
 
-    const instructions = await gitTry(["-c", "core.hooksPath=/dev/null", "show", `${plan.baseSha}:AGENTS.md`], {
+    const instructions = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "show", `${plan.baseSha}:AGENTS.md`], {
       cwd: unpacked.originDir,
     });
 
@@ -464,7 +465,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
 
     // Export candidate.bundle whenever the branch exists in local origin (required on every non-refused success).
     const branchRefCheck = await gitTry(
-      ["-c", "core.hooksPath=/dev/null", "rev-parse", "--verify", "--quiet", `refs/heads/${plan.branch}^{commit}`],
+      [...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--verify", "--quiet", `refs/heads/${plan.branch}^{commit}`],
       { cwd: unpacked.originDir },
     );
     if (branchRefCheck.code === 0) {

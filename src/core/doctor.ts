@@ -12,6 +12,7 @@
 import type { ConfigIssue, ResolvedRunnerConfig } from "./config-schema.ts";
 import { allProviderCredentialNames, validateProviderCredentialValue } from "./credential-guard.ts";
 import { checkSandboxEnvFile, GITHUB_APP_KEYS } from "./env-guard.ts";
+import { isIgnoredInDirectory } from "./gitignore.ts";
 import { parseDockerfileInstructions } from "./harness-binaries.ts";
 import {
   getDefaultRegistry,
@@ -64,6 +65,7 @@ export type DoctorReasonCode =
   | "DOCTOR_BRANCH_PROTECTION_DELETION_ALLOWED"
   | "DOCTOR_BRANCH_PROTECTION_STALE_REVIEWS"
   | "DOCTOR_AUTO_MERGE_ENABLED"
+  | "DOCTOR_AUTO_MERGE_UNVERIFIABLE"
   | "DOCTOR_BRANCH_PROTECTION_UNREADABLE"
   | "DOCTOR_BRANCH_PROTECTION_NO_TOKEN"
   | "DOCTOR_BRANCH_PROTECTION_SKIPPED_OFFLINE"
@@ -119,19 +121,43 @@ export interface BranchRulesetSummary {
   readonly hasBypassActors: boolean;
 }
 
+export type AutoMergeSetting = boolean | "unknown";
+
 export type BranchProtectionSnapshot =
   | {
       readonly kind: "checked";
       readonly repo: string;
       readonly defaultBranch: string;
-      readonly allowAutoMerge: boolean;
+      readonly allowAutoMerge: AutoMergeSetting;
       readonly classic: ClassicBranchProtection | null;
       readonly rulesets: readonly BranchRulesetSummary[];
     }
-  | { readonly kind: "unreadable"; readonly repo: string; readonly status: number; readonly message: string }
+  | {
+      readonly kind: "unreadable";
+      readonly repo: string;
+      readonly status: number;
+      readonly message: string;
+      readonly defaultBranch?: string;
+      readonly allowAutoMerge?: AutoMergeSetting;
+      /** True when the HTTP error was a GitHub rate-limit response (never downgraded). */
+      readonly rateLimited?: boolean;
+      /** Where the API read failed; failures reading repository metadata itself are never downgraded. */
+      readonly scope?: "repo" | "branch-protection";
+    }
   | { readonly kind: "missing-token"; readonly reason: string }
   | { readonly kind: "skipped-offline" }
   | { readonly kind: "skipped-local"; readonly reason: string };
+
+export interface EvaluateBranchProtectionOptions {
+  /**
+   * When true, downgrades missing, HTTP 403 unreadable, and non-strict branch
+   * protection findings from `fail` to `warn` with explicit risk copy.
+   * `allowAutoMerge: true` ALWAYS remains a hard `fail` whenever readable.
+   */
+  readonly allowUnprotectedDefaultBranch?: boolean;
+  /** When true (e.g. `doctor`), notes that CI runs also require workflow input `allow-unprotected-default-branch: true`. */
+  readonly includeCiWorkflowHint?: boolean;
+}
 
 export type DoctorConfigInput =
   | { readonly ok: true; readonly config: ResolvedRunnerConfig; readonly sourcePath?: string }
@@ -148,9 +174,14 @@ export interface DoctorAuditInput {
   readonly rawConfigText?: string | undefined;
   readonly forbiddenConfigFiles: readonly string[];
   readonly sandboxEnvContent?: string | undefined;
+  /** The root `.gitignore`. */
   readonly gitignoreContent?: string | undefined;
+  /** `.sandcastle/.gitignore`. */
+  readonly sandboxGitignoreContent?: string | undefined;
   readonly hostEnv: Readonly<Record<string, string | undefined>>;
   readonly workflows: readonly WorkflowFileInput[];
+  /** Runner branch prefix, if the queue policy overrides the default. */
+  readonly branchPrefix?: string | undefined;
   readonly dockerfile?: DockerfileInput | undefined;
   readonly branchProtection: BranchProtectionSnapshot;
   readonly runtimeAvailable?: boolean | undefined;
@@ -379,21 +410,16 @@ const auditCredentials = (
   }
 
   if (input.sandboxEnvContent !== undefined) {
-    const ignoresSandboxEnv =
-      input.gitignoreContent !== undefined &&
-      input.gitignoreContent
-        .split("\n")
-        .map((line) => line.trim())
-        .some((line) => line === ".sandcastle/.env" || line === ".sandcastle/*" || line === ".sandcastle/" || line === ".sandcastle");
-    if (!ignoresSandboxEnv) {
+    if (!isIgnoredInDirectory(".sandcastle", ".env", input.gitignoreContent, input.sandboxGitignoreContent)) {
       findings.push({
         id: "credentials.gitignore",
         category: "credentials",
         status: "warn",
         code: "DOCTOR_ENV_GITIGNORE_MISSING",
         location: ".gitignore",
-        message: "`.sandcastle/.env` exists, but `.gitignore` does not ignore `.sandcastle/.env`.",
-        remediation: "Add `.sandcastle/.env` to `.gitignore` so local environment overrides are never committed.",
+        message: "`.sandcastle/.env` exists, but neither `.gitignore` nor `.sandcastle/.gitignore` ignores it.",
+        remediation:
+          "Add `.sandcastle/.env` to `.gitignore` (or `.env` to `.sandcastle/.gitignore`), with no later `!` rule that re-includes it, so local environment overrides are never committed.",
       });
     }
   }
@@ -551,8 +577,45 @@ const auditCredentials = (
   }
 };
 
+const RATE_LIMIT_MESSAGE_PATTERN = /\brate limit\b|\bsecondary rate limit\b|\babuse detection\b/i;
+
+const autoMergeFindingFor = (repo: string, allowAutoMerge: AutoMergeSetting | undefined): DoctorFinding | undefined => {
+  if (allowAutoMerge === true) {
+    return {
+      id: "branch-protection.auto-merge",
+      category: "branch-protection",
+      status: "fail",
+      code: "DOCTOR_AUTO_MERGE_ENABLED",
+      message: `Repository "${repo}" has "Allow auto-merge" enabled, which weakens strictly human-initiated merges.`,
+      remediation: 'Disable "Allow auto-merge" in GitHub repository settings.',
+    };
+  }
+  if (allowAutoMerge === "unknown") {
+    return {
+      id: "branch-protection.auto-merge-unverifiable",
+      category: "branch-protection",
+      status: "warn",
+      code: "DOCTOR_AUTO_MERGE_UNVERIFIABLE",
+      message: `Repository "${repo}" metadata omitted \`allow_auto_merge\`, so auto-merge status could not be verified with the current token's permissions.`,
+      remediation: 'Verify "Allow auto-merge" is disabled in GitHub repository settings (or audit with a token that exposes repository settings).',
+    };
+  }
+  return undefined;
+};
+
 /** Evaluates a GitHub default branch protection snapshot for strictly human-only merges. */
-export const evaluateBranchProtection = (snapshot: BranchProtectionSnapshot): readonly DoctorFinding[] => {
+export const evaluateBranchProtection = (
+  snapshot: BranchProtectionSnapshot,
+  options: EvaluateBranchProtectionOptions = {},
+): readonly DoctorFinding[] => {
+  const allowUnprotected = options.allowUnprotectedDefaultBranch === true;
+  const ciHint =
+    options.includeCiWorkflowHint === true
+      ? " CI runs also require setting `allow-unprotected-default-branch: true` on the `.github/workflows/delivery.yml` call (or `--allow-unprotected-default-branch` for CI live preflight)."
+      : "";
+  const optOutRiskSuffix =
+    ` Downgraded to warning because \`allowUnprotectedDefaultBranch: true\` is configured — human-only merges, force-push blocks, and deletion blocks on the default branch are not enforced by GitHub.${ciHint}`;
+
   if (snapshot.kind === "skipped-offline") {
     return [
       {
@@ -593,40 +656,57 @@ export const evaluateBranchProtection = (snapshot: BranchProtectionSnapshot): re
   }
 
   if (snapshot.kind === "unreadable") {
-    return [
-      {
-        id: "branch-protection.unreadable",
-        category: "branch-protection",
-        status: "fail",
-        code: "DOCTOR_BRANCH_PROTECTION_UNREADABLE",
-        message: `Failed to read default-branch protection for "${snapshot.repo}" (HTTP ${snapshot.status}): ${snapshot.message}`,
-        remediation: "Grant the audit token read access to repository administration / branch protection settings and retry.",
-      },
-    ];
+    const unreadableFindings: DoctorFinding[] = [];
+    const autoMergeFinding = autoMergeFindingFor(snapshot.repo, snapshot.allowAutoMerge);
+    if (autoMergeFinding !== undefined) {
+      unreadableFindings.push(autoMergeFinding);
+    }
+    const isRateLimited = snapshot.rateLimited === true || RATE_LIMIT_MESSAGE_PATTERN.test(snapshot.message);
+    const downgrade403 =
+      allowUnprotected &&
+      snapshot.status === 403 &&
+      snapshot.scope !== "repo" &&
+      !isRateLimited;
+    unreadableFindings.push({
+      id: "branch-protection.unreadable",
+      category: "branch-protection",
+      status: downgrade403 ? "warn" : "fail",
+      code: "DOCTOR_BRANCH_PROTECTION_UNREADABLE",
+      message: downgrade403
+        ? `Failed to read default-branch protection for "${snapshot.repo}" (HTTP ${snapshot.status}): ${snapshot.message}.${optOutRiskSuffix}`
+        : `Failed to read default-branch protection for "${snapshot.repo}" (HTTP ${snapshot.status}): ${snapshot.message}`,
+      remediation: downgrade403
+        ? "Enable default-branch protection (or grant the token administration:read access) and remove `allowUnprotectedDefaultBranch` when your repository supports it."
+        : isRateLimited
+          ? "Wait for the GitHub API rate limit to reset and retry."
+          : "Grant the audit token read access to repository administration / branch protection settings and retry.",
+    });
+    return unreadableFindings;
   }
 
   const findings: DoctorFinding[] = [];
   const target = `${snapshot.repo}@${snapshot.defaultBranch}`;
-
-  if (snapshot.allowAutoMerge) {
+  const protectionFindingStatus: DoctorStatus = allowUnprotected ? "warn" : "fail";
+  const pushProtectionFinding = (finding: Omit<DoctorFinding, "status">): void => {
     findings.push({
-      id: "branch-protection.auto-merge",
-      category: "branch-protection",
-      status: "fail",
-      code: "DOCTOR_AUTO_MERGE_ENABLED",
-      message: `Repository "${snapshot.repo}" has "Allow auto-merge" enabled, which weakens strictly human-initiated merges.`,
-      remediation: 'Disable "Allow auto-merge" in GitHub repository settings.',
+      ...finding,
+      status: protectionFindingStatus,
+      message: allowUnprotected ? `${finding.message}${optOutRiskSuffix}` : finding.message,
     });
+  };
+
+  const autoMergeFinding = autoMergeFindingFor(snapshot.repo, snapshot.allowAutoMerge);
+  if (autoMergeFinding !== undefined) {
+    findings.push(autoMergeFinding);
   }
 
   const hasClassic = snapshot.classic !== null;
   const hasRulesets = snapshot.rulesets.length > 0;
 
   if (!hasClassic && !hasRulesets) {
-    findings.push({
+    pushProtectionFinding({
       id: "branch-protection.missing",
       category: "branch-protection",
-      status: "fail",
       code: "DOCTOR_BRANCH_PROTECTION_MISSING",
       message: `Default branch "${target}" has neither classic branch protection nor active repository rulesets.`,
       remediation: `Protect "${snapshot.defaultBranch}" with required pull request reviews (>= 1 human approval), administrator enforcement, and blocked force-pushes/deletions.`,
@@ -637,10 +717,9 @@ export const evaluateBranchProtection = (snapshot: BranchProtectionSnapshot): re
   const maxClassicApprovals = snapshot.classic?.requiredApprovingReviewCount ?? 0;
   const maxRulesetApprovals = snapshot.rulesets.reduce((max, r) => Math.max(max, r.requiredApprovingReviewCount), 0);
   if (Math.max(maxClassicApprovals, maxRulesetApprovals) < 1) {
-    findings.push({
+    pushProtectionFinding({
       id: "branch-protection.no-human-review",
       category: "branch-protection",
-      status: "fail",
       code: "DOCTOR_BRANCH_PROTECTION_NO_HUMAN_REVIEW",
       message: `Default branch "${target}" does not require at least 1 approving pull request review.`,
       remediation: `Enable "Require a pull request before merging" with at least 1 required approving review on "${snapshot.defaultBranch}".`,
@@ -649,40 +728,36 @@ export const evaluateBranchProtection = (snapshot: BranchProtectionSnapshot): re
 
   if (snapshot.classic !== null) {
     if (!snapshot.classic.enforceAdmins) {
-      findings.push({
+      pushProtectionFinding({
         id: "branch-protection.admin-bypass",
         category: "branch-protection",
-        status: "fail",
         code: "DOCTOR_BRANCH_PROTECTION_ADMIN_BYPASS",
         message: `Default branch "${target}" does not enforce protection rules for administrators (\`enforce_admins\` is disabled).`,
         remediation: `Enable "Do not allow bypassing the above settings" (enforce_admins) on "${snapshot.defaultBranch}".`,
       });
     }
     if (snapshot.classic.hasBypassAllowances) {
-      findings.push({
+      pushProtectionFinding({
         id: "branch-protection.bypass-allowed",
         category: "branch-protection",
-        status: "fail",
         code: "DOCTOR_BRANCH_PROTECTION_BYPASS_ALLOWED",
         message: `Default branch "${target}" allows specific users, teams, or apps to bypass pull request review requirements.`,
         remediation: `Clear all pull request bypass allowances on "${snapshot.defaultBranch}" so no automation or app can bypass human approval.`,
       });
     }
     if (snapshot.classic.allowForcePushes) {
-      findings.push({
+      pushProtectionFinding({
         id: "branch-protection.force-push",
         category: "branch-protection",
-        status: "fail",
         code: "DOCTOR_BRANCH_PROTECTION_FORCE_PUSH_ALLOWED",
         message: `Default branch "${target}" permits force pushes.`,
         remediation: `Disable force pushes on "${snapshot.defaultBranch}".`,
       });
     }
     if (snapshot.classic.allowDeletions) {
-      findings.push({
+      pushProtectionFinding({
         id: "branch-protection.deletion",
         category: "branch-protection",
-        status: "fail",
         code: "DOCTOR_BRANCH_PROTECTION_DELETION_ALLOWED",
         message: `Default branch "${target}" permits branch deletion.`,
         remediation: `Disable branch deletions on "${snapshot.defaultBranch}".`,
@@ -704,30 +779,27 @@ export const evaluateBranchProtection = (snapshot: BranchProtectionSnapshot): re
     const blocksDeletion = snapshot.rulesets.some((r) => r.blocksDeletion);
     const hasBypassActors = snapshot.rulesets.some((r) => r.hasBypassActors);
     if (!blocksForcePush) {
-      findings.push({
+      pushProtectionFinding({
         id: "branch-protection.ruleset-force-push",
         category: "branch-protection",
-        status: "fail",
         code: "DOCTOR_BRANCH_PROTECTION_FORCE_PUSH_ALLOWED",
         message: `Active rulesets on "${target}" do not block force pushes (non_fast_forward).`,
         remediation: `Add a "Block force pushes" rule to the default-branch ruleset for "${snapshot.defaultBranch}".`,
       });
     }
     if (!blocksDeletion) {
-      findings.push({
+      pushProtectionFinding({
         id: "branch-protection.ruleset-deletion",
         category: "branch-protection",
-        status: "fail",
         code: "DOCTOR_BRANCH_PROTECTION_DELETION_ALLOWED",
         message: `Active rulesets on "${target}" do not block branch deletion.`,
         remediation: `Add a "Restrict deletions" rule to the default-branch ruleset for "${snapshot.defaultBranch}".`,
       });
     }
     if (hasBypassActors) {
-      findings.push({
+      pushProtectionFinding({
         id: "branch-protection.ruleset-bypass",
         category: "branch-protection",
-        status: "fail",
         code: "DOCTOR_BRANCH_PROTECTION_BYPASS_ALLOWED",
         message: `Active rulesets on "${target}" include bypass actors that can skip pull request review.`,
         remediation: `Remove bypass actors from the default-branch ruleset on "${snapshot.defaultBranch}".`,
@@ -735,17 +807,43 @@ export const evaluateBranchProtection = (snapshot: BranchProtectionSnapshot): re
     }
   }
 
-  if (!findings.some((finding) => finding.status === "fail")) {
+  const hasBlockingOrDowngradedFinding = findings.some(
+    (finding) =>
+      finding.status === "fail" ||
+      (finding.status === "warn" &&
+        finding.code !== "DOCTOR_BRANCH_PROTECTION_STALE_REVIEWS" &&
+        finding.code !== "DOCTOR_AUTO_MERGE_UNVERIFIABLE"),
+  );
+  if (!hasBlockingOrDowngradedFinding) {
     findings.push({
       id: "branch-protection.ok",
       category: "branch-protection",
       status: "pass",
       code: "DOCTOR_BRANCH_PROTECTION_OK",
-      message: `Default branch "${target}" enforces human-only PR merges with auto-merge, bypass, force-push, and deletion blocked.`,
+      message:
+        snapshot.allowAutoMerge === "unknown"
+          ? `Default branch "${target}" enforces human-only PR merges with bypass, force-push, and deletion blocked (allow_auto_merge was omitted by GitHub and could not be verified with this token).`
+          : `Default branch "${target}" enforces human-only PR merges with auto-merge, bypass, force-push, and deletion blocked.`,
     });
   }
 
   return findings;
+};
+
+/**
+ * Returns true only when `snapshot` fails under strict branch-protection rules
+ * AND enabling `allowUnprotectedDefaultBranch` would eliminate every failure
+ * (false for `allow_auto_merge: true`, rate limits, 5xx/401, or repo-read failures).
+ */
+export const isOptOutEligibleBranchProtectionFailure = (snapshot: BranchProtectionSnapshot): boolean => {
+  const strictFails = evaluateBranchProtection(snapshot, { allowUnprotectedDefaultBranch: false }).filter(
+    (finding) => finding.status === "fail",
+  );
+  if (strictFails.length === 0) return false;
+  const optedInFails = evaluateBranchProtection(snapshot, { allowUnprotectedDefaultBranch: true }).filter(
+    (finding) => finding.status === "fail",
+  );
+  return optedInFails.length === 0;
 };
 
 const isUnpinnedImageRef = (image: string): boolean => {
@@ -891,9 +989,24 @@ export const runDoctorAudit = (input: DoctorAuditInput): DoctorReport => {
   auditChecks(config, findings);
   auditCredentials(input, config, findings);
 
-  const defaultBranch = input.branchProtection.kind === "checked" ? input.branchProtection.defaultBranch : "main";
-  findings.push(...auditWorkflows(input.workflows, { defaultBranch }));
-  findings.push(...evaluateBranchProtection(input.branchProtection));
+  const defaultBranch =
+    input.branchProtection.kind === "checked"
+      ? input.branchProtection.defaultBranch
+      : input.branchProtection.kind === "unreadable" && input.branchProtection.defaultBranch !== undefined
+        ? input.branchProtection.defaultBranch
+        : "main";
+  findings.push(
+    ...auditWorkflows(input.workflows, {
+      defaultBranch,
+      ...(input.branchPrefix !== undefined ? { branchPrefix: input.branchPrefix } : {}),
+    }),
+  );
+  findings.push(
+    ...evaluateBranchProtection(input.branchProtection, {
+      allowUnprotectedDefaultBranch: config?.allowUnprotectedDefaultBranch === true,
+      includeCiWorkflowHint: true,
+    }),
+  );
   auditContainer(input, config, findings);
 
   let pass = 0;

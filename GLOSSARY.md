@@ -32,7 +32,7 @@ _Avoid_: Workflow stage
 ### Branches & Bases
 
 **Main Branch**:
-The repository's primary production branch (typically `main`) that every **Stack** is rooted on and from which live runs are triggered.
+The repository's primary production branch (typically `main`) that every **Stack** is rooted on and from which live runs are triggered. Live CI runs require it to be protected unless the dual opt-out (`allowUnprotectedDefaultBranch: true` in config and `allow-unprotected-default-branch: true` on the workflow call) is enabled; auto-merge and direct runner pushes remain forbidden either way.
 _Avoid_: Default branch, trunk branch
 
 **Base Branch**:

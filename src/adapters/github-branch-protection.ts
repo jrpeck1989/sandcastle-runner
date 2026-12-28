@@ -3,12 +3,13 @@
  * repository auto-merge policy, and active branch rulesets.
  */
 import type {
+  AutoMergeSetting,
   BranchProtectionSnapshot,
   BranchRulesetSummary,
   ClassicBranchProtection,
 } from "../core/doctor.ts";
 import { isRecord } from "../core/primitives.ts";
-import { asRecord, GITHUB_API_BASE, stringField, type GitHubGet } from "./github-http.ts";
+import { asRecord, GITHUB_API_BASE, stringField, type GitHubGet, type GitHubResponse } from "./github-http.ts";
 
 export interface ReadGitHubBranchProtectionOptions {
   readonly repo: string;
@@ -78,10 +79,22 @@ const parseBranchRulesets = (body: unknown): readonly BranchRulesetSummary[] => 
   ];
 };
 
+const RATE_LIMIT_PATTERN = /\brate limit\b|\bsecondary rate limit\b|\babuse detection\b/i;
+
 const responseErrorMessage = (body: unknown, fallback: string): string => {
   const message = stringField(asRecord(body), "message");
   return message ?? fallback;
 };
+
+const isRateLimitResponse = (resp: GitHubResponse): boolean => {
+  if (resp.status === 429) return true;
+  if (resp.headers.rateLimitRemaining === "0") return true;
+  if (resp.headers.retryAfter !== undefined && resp.headers.retryAfter.trim() !== "") return true;
+  return RATE_LIMIT_PATTERN.test(responseErrorMessage(resp.body, ""));
+};
+
+const isHardApiError = (resp: GitHubResponse): boolean =>
+  resp.status !== 200 && resp.status !== 404 && (resp.status !== 403 || isRateLimitResponse(resp));
 
 /**
  * Reads default branch protection, rulesets, and `allow_auto_merge` via the
@@ -99,6 +112,8 @@ export const readGitHubBranchProtection = async (
       kind: "unreadable",
       repo: options.repo,
       status: repoResp.status,
+      scope: "repo",
+      rateLimited: isRateLimitResponse(repoResp),
       message: responseErrorMessage(repoResp.body, `Failed to read repository metadata for ${options.repo}.`),
     };
   }
@@ -109,29 +124,79 @@ export const readGitHubBranchProtection = async (
       kind: "unreadable",
       repo: options.repo,
       status: 200,
+      scope: "repo",
       message: "Repository metadata did not include a default_branch.",
     };
   }
-  const allowAutoMerge = repoResp.body.allow_auto_merge === true;
+  const allowAutoMerge: AutoMergeSetting =
+    typeof repoResp.body.allow_auto_merge === "boolean" ? repoResp.body.allow_auto_merge : "unknown";
 
   const encodedBranch = encodeURIComponent(defaultBranch);
   const protectionResp = await options.get(`${repoPath}/branches/${encodedBranch}/protection`);
   const rulesResp = await options.get(`${repoPath}/rules/branches/${encodedBranch}`);
 
-  const classic = protectionResp.status === 200 ? parseClassicProtection(protectionResp.body) : null;
-  const rulesets = rulesResp.status === 200 ? parseBranchRulesets(rulesResp.body) : [];
-
-  const protectionForbidden = protectionResp.status !== 200 && protectionResp.status !== 404;
-  const rulesForbidden = rulesResp.status !== 200 && rulesResp.status !== 404;
-
-  if (protectionForbidden && (rulesForbidden || rulesets.length === 0)) {
+  // Any non-403/404 API failure or rate-limit 403 on EITHER endpoint must fail closed.
+  if (isHardApiError(protectionResp)) {
     return {
       kind: "unreadable",
       repo: options.repo,
       status: protectionResp.status,
+      scope: "branch-protection",
+      rateLimited: isRateLimitResponse(protectionResp),
+      defaultBranch,
+      allowAutoMerge,
       message: responseErrorMessage(
         protectionResp.body,
         `GitHub returned HTTP ${protectionResp.status} while inspecting branch protection.`,
+      ),
+    };
+  }
+  if (isHardApiError(rulesResp)) {
+    return {
+      kind: "unreadable",
+      repo: options.repo,
+      status: rulesResp.status,
+      scope: "branch-protection",
+      rateLimited: isRateLimitResponse(rulesResp),
+      defaultBranch,
+      allowAutoMerge,
+      message: responseErrorMessage(
+        rulesResp.body,
+        `GitHub returned HTTP ${rulesResp.status} while inspecting repository branch rulesets.`,
+      ),
+    };
+  }
+
+  const classic = protectionResp.status === 200 ? parseClassicProtection(protectionResp.body) : null;
+  const rulesets = rulesResp.status === 200 ? parseBranchRulesets(rulesResp.body) : [];
+
+  if (protectionResp.status === 403 && rulesets.length === 0) {
+    return {
+      kind: "unreadable",
+      repo: options.repo,
+      status: 403,
+      scope: "branch-protection",
+      rateLimited: false,
+      defaultBranch,
+      allowAutoMerge,
+      message: responseErrorMessage(
+        protectionResp.body,
+        "GitHub returned HTTP 403 while inspecting branch protection.",
+      ),
+    };
+  }
+  if (rulesResp.status === 403 && classic === null) {
+    return {
+      kind: "unreadable",
+      repo: options.repo,
+      status: 403,
+      scope: "branch-protection",
+      rateLimited: false,
+      defaultBranch,
+      allowAutoMerge,
+      message: responseErrorMessage(
+        rulesResp.body,
+        "GitHub returned HTTP 403 while inspecting repository branch rulesets.",
       ),
     };
   }

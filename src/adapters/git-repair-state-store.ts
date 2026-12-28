@@ -30,7 +30,16 @@ export const createGitRepairStateStore = (options: {
 
   let fetched: Promise<unknown> | undefined;
   const fetchOnce = (): Promise<unknown> =>
-    (fetched ??= run(["fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", "origin", `+${REF_ROOT}/*:${REF_ROOT}/*`]));
+    (fetched ??= run([
+      "fetch",
+      "--quiet",
+      "--no-tags",
+      "--prune",
+      "--no-write-fetch-head",
+      "--no-auto-maintenance",
+      "origin",
+      `+${REF_ROOT}/*:${REF_ROOT}/*`,
+    ]));
   const tipOf = async (ref: string): Promise<string | null> => {
     const found = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`], inRepo);
     return found.code === 0 ? found.stdout.trim() : null;
