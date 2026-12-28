@@ -176,6 +176,7 @@ const makeStubWorkspace = (
         diffStat: " src/feature.ts | 20 ++++++++++++++++++++\n 1 file changed, 20 insertions(+)",
         diff: "diff --git a/src/feature.ts b/src/feature.ts\n+export const ok = true;\n",
         changedFiles: ["src/feature.ts"],
+        commitMessages: ["Add feature"],
       }),
     runReview: async (req) => {
       if (req.mode === "pr-writer") {

@@ -452,7 +452,6 @@ export interface DeterministicPrCopyInput {
   readonly branch: string;
   readonly base: BaseRef;
   readonly headSha: string;
-  readonly newCommits: number;
   readonly diff: ReviewDiffContext;
   readonly checkCommand: string;
   readonly check: CheckOutcome;
@@ -462,6 +461,9 @@ export interface DeterministicPrCopyInput {
   readonly runUrl?: string;
   readonly maxBodyChars?: number;
 }
+
+/** Work commits from the verified base to the reviewed head, matching the commit list shown in the PR body. */
+const commitsAheadOfBase = (diff: ReviewDiffContext): number => diff.commitMessages.length;
 
 export interface GeneratedPrCopy {
   readonly title: string;
@@ -600,12 +602,12 @@ const buildCollapsedDetailsBlock = (
     secrets,
     options.maxStatChars,
   );
-  const commits = options.includeCommits ? (context.diff.commitMessages ?? []) : [];
+  const commits = options.includeCommits ? context.diff.commitMessages : [];
 
   const innerLines: string[] = [
     `- Branch: \`${context.branch}\``,
     `- Reviewed base commit: \`${context.base.branch}\` @ \`${context.base.sha}\``,
-    `- Reviewed head commit: \`${context.headSha}\` (${String(context.newCommits)} commit(s) ahead of base)`,
+    `- Reviewed head commit: \`${context.headSha}\` (${String(commitsAheadOfBase(context.diff))} commit(s) ahead of base)`,
     `- Files changed: ${String(changedCount)}`,
     ...(context.ticket.parent !== undefined && context.ticket.parent !== null
       ? [
@@ -811,7 +813,7 @@ export const generateDeterministicPrCopy = (
       `_Generated without a PR writer model${fallbackDetail}: a narrative summary of the problem could not be written automatically; see the linked ticket._`,
     ].join("\n"),
     "What shipped": [
-      `- Automated delivery of ${input.ticket.displayId} on branch \`${input.branch}\` targeting \`${input.base.branch}\` (\`${shortSha(input.base.sha)}\`): ${String(input.newCommits)} commit(s) touching ${String(changedCount)} file(s).`,
+      `- Automated delivery of ${input.ticket.displayId} on branch \`${input.branch}\` targeting \`${input.base.branch}\` (\`${shortSha(input.base.sha)}\`): ${String(commitsAheadOfBase(input.diff))} commit(s) touching ${String(changedCount)} file(s).`,
       "- _Capability descriptions could not be written without a PR writer model; see the changed files and diff stat in the collapsed notes below._",
     ].join("\n"),
     Checks: buildTrustedChecksSection(input),
@@ -889,7 +891,7 @@ export const buildPrWriterPrompt = (input: PrWriterPromptInput): string => {
   const safeDiff = defusePrWriterData(
     redactThenTruncate(input.diff.diff.trim() === "" ? "(empty diff)" : input.diff.diff, secrets, MAX_PR_WRITER_DIFF_CHARS),
   );
-  const rawCommits = (input.diff.commitMessages ?? []).map((msg) => `- ${msg.trim()}`).join("\n");
+  const rawCommits = input.diff.commitMessages.map((msg) => `- ${msg.trim()}`).join("\n");
   const safeCommits = defusePrWriterData(
     redactThenTruncate(rawCommits === "" ? "(no commit messages provided)" : rawCommits, secrets, MAX_PR_WRITER_COMMITS_CHARS),
   );
@@ -970,7 +972,7 @@ export const buildPrWriterPrompt = (input: PrWriterPromptInput): string => {
     "",
     `- Branch: \`${input.branch}\``,
     `- Base: \`${input.base.branch}\` @ \`${shortSha(input.base.sha)}\``,
-    `- Head: \`${shortSha(input.headSha)}\` (${String(input.newCommits)} commit(s))`,
+    `- Head: \`${shortSha(input.headSha)}\` (${String(commitsAheadOfBase(input.diff))} commit(s) ahead of base)`,
     `- Verification check (\`${redactSecrets(input.checkCommand, secrets)}\`): ${describeCheck(input.check)}`,
     "",
     "<review-outcome>",

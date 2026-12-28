@@ -1800,7 +1800,6 @@ export const runTicket = async (deps: RunTicketDeps): Promise<RunTicketResult> =
         branch,
         base: plan.base,
         headSha: currentHead,
-        newCommits: totalNewCommits,
         diff,
         checkCommand: deps.prompt.checkCommand,
         check: lastCheck,

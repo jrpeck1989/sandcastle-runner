@@ -138,7 +138,6 @@ const makePrInput = (overrides: Partial<DeterministicPrCopyInput> = {}): Determi
   branch: "factory/issue-42",
   base: { branch: "main", sha: BASE_SHA },
   headSha: HEAD_SHA,
-  newCommits: 3,
   diff: {
     baseBranch: "main",
     baseSha: BASE_SHA,
@@ -491,6 +490,7 @@ describe("deterministic PR copywriter (make-a-pr six-section no-model format)", 
           diffStat: `${hugeStat}\n${secret}`,
           diff: "",
           changedFiles: Array.from({ length: 1200 }, (_, i) => `src/module-${String(i)}.ts`),
+          commitMessages: ["Add modules"],
         },
         secrets: [secret],
         maxBodyChars: 4_000,
@@ -515,6 +515,28 @@ describe("deterministic PR copywriter (make-a-pr six-section no-model format)", 
     expect(tight.reviewRecordIncluded).toBe(false);
     expect(tight.warnings.length).toBeGreaterThan(0);
     expect(extractH2Headings(tight.body)).toEqual([...MAKE_A_PR_SECTIONS]);
+  });
+});
+
+describe("commit count ahead of base", () => {
+  it.each([
+    { name: "a fresh branch", commitMessages: ["Add greeting parser"] },
+    { name: "a resumed branch", commitMessages: ["Add greeting parser", "Handle empty input safely"] },
+    { name: "a long branch", commitMessages: Array.from({ length: 23 }, (_, i) => `Commit ${String(i)}`) },
+  ])("matches the commit list for $name in deterministic copy, LLM copy, and the writer prompt", ({ commitMessages }) => {
+    const input = makePrInput({ diff: { ...makePrInput().diff, commitMessages } });
+    const count = String(commitMessages.length);
+
+    const deterministic = generateDeterministicPrCopy(input);
+    expect(deterministic.body).toContain(`: ${count} commit(s) touching 2 file(s).`);
+    const llm = finalizeLlmPrCopy({ title: "Parse greetings", body: validMakeAPrBody() }, input);
+    expect(llm.mode).toBe("llm");
+    for (const copy of [deterministic, llm]) {
+      expect(copy.body).toContain(`- Reviewed head commit: \`${HEAD_SHA}\` (${count} commit(s) ahead of base)`);
+    }
+    expect(buildPrWriterPrompt({ ...input, structuredOutputMode: "tagged-json" })).toContain(
+      `(${count} commit(s) ahead of base)`,
+    );
   });
 });
 

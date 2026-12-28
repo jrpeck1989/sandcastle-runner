@@ -82,7 +82,6 @@ const makePrCopy = () =>
     branch: "factory/issue-42",
     base: { branch: "main", sha: BASE_SHA },
     headSha: HEAD_SHA,
-    newCommits: 2,
     diff: {
       baseBranch: "main",
       baseSha: BASE_SHA,
@@ -90,6 +89,7 @@ const makePrCopy = () =>
       diffStat: " src/a.ts | 5 +++++\n 1 file changed, 5 insertions(+)",
       diff: "",
       changedFiles: ["src/a.ts"],
+      commitMessages: ["Add a", "Test a"],
     },
     checkCommand: "npm run check",
     check: { status: "passed" },
