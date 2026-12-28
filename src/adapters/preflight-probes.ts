@@ -134,6 +134,7 @@ export interface LiveSandboxProbeOptions {
   readonly branchPrefix: string;
   readonly authority: LiveProofAuthority;
   readonly logDir?: string;
+  readonly onLine?: (role: Role, line: string) => void;
   readonly onLog?: (line: string) => void;
   readonly now?: () => string;
 }
@@ -184,6 +185,7 @@ export const createLiveSandboxProbe = (options: LiveSandboxProbeOptions): ProbeF
       prompt: request.prompt,
       limits: { setupMs: SETUP_MS, taskMs: request.limits.timeoutMs, teardownMs: TEARDOWN_MS },
       ...(options.logDir !== undefined ? { logPath: join(options.logDir, `live-preflight-${assignment.role}.log`) } : {}),
+      ...(options.onLine !== undefined ? { onLine: (line) => options.onLine?.(assignment.role, line) } : {}),
       ...(options.onLog !== undefined ? { onLog: options.onLog } : {}),
     });
 

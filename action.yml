@@ -30,6 +30,9 @@ inputs:
   artifact-dir:
     description: "Directory for reading and writing sanitised stage artifacts."
     required: false
+  diagnostics-dir:
+    description: "Optional separate directory for secret-redacted Engineer diagnostic transcripts (never read by Publish, Report, Settle, or Drain)."
+    required: false
   scenario:
     description: "Simulation or simulated-preflight scenario name (or 'all')."
     required: false

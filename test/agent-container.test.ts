@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createContainerSandboxRunner } from "../src/adapters/agent-container.ts";
+import { createContainerSandboxRunner, DEFAULT_IMAGE_PULL_MS, ensureContainerImage } from "../src/adapters/agent-container.ts";
 import type { ContainerExecCall, ContainerExecFn } from "../src/adapters/check-container.ts";
 import { buildSandboxSpec, type BuildSandboxSpecInput } from "../src/core/sandbox-policy.ts";
 import type { SandboxExecRequest } from "../src/core/sandbox-runner.ts";
@@ -238,5 +238,119 @@ describe("running an agent directly on its disposable clone", () => {
     expect(result.sandboxFailed).toBe(false);
     expect(calls).toHaveLength(1);
     expect(calls[0]?.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("dummy-oauth-token");
+  });
+
+  it("streams lines via onLine during execution without duplicating them on exit", async () => {
+    const received: string[] = [];
+    const exec: ContainerExecFn = (call) => {
+      call.onLine?.("line-1");
+      call.onLine?.("line-2");
+      return Promise.resolve({ lines: ["line-1", "line-2"], exitCode: 0, timedOut: false });
+    };
+    const runner = createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {} });
+    const result = await runner.run(
+      requestWith({}, {
+        onLine: (line) => {
+          received.push(line);
+        },
+      }),
+    );
+    expect(result.outcome).toBe("succeeded");
+    expect(received).toEqual(["line-1", "line-2"]);
+  });
+});
+
+describe("pre-pulling container.image before preflight (ensureContainerImage)", () => {
+  it("skips pulling when the image is already present locally (offline/prebuilt safe)", async () => {
+    const { calls, exec } = runtimeThat(() => ({ exitCode: 0 }));
+    const res = await ensureContainerImage({
+      runtime: "docker",
+      image: "sandcastle-runner:local",
+      exec,
+      hostEnv: { PATH: "/usr/bin", SANDCASTLE_CLAUDE_API_KEY: "dummy-secret-key" },
+    });
+
+    expect(res).toMatchObject({ ok: true, status: "present" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.args).toEqual(["image", "inspect", "sandcastle-runner:local"]);
+    expect(calls[0]?.env).toEqual({ PATH: "/usr/bin" });
+  });
+
+  it("pulls missing images using the 5-minute setupMs budget and streams pull progress lines", async () => {
+    const streamed: string[] = [];
+    const calls: ContainerExecCall[] = [];
+    const exec: ContainerExecFn = (call) => {
+      calls.push(call);
+      if (call.args[0] === "image" && call.args[1] === "inspect") {
+        return Promise.resolve({ lines: ["Error: No such image"], exitCode: 1, timedOut: false });
+      }
+      call.onLine?.("Pulling from ghcr.io/example/sandbox");
+      call.onLine?.("Status: Downloaded newer image");
+      return Promise.resolve({
+        lines: ["Pulling from ghcr.io/example/sandbox", "Status: Downloaded newer image"],
+        exitCode: 0,
+        timedOut: false,
+      });
+    };
+
+    const res = await ensureContainerImage({
+      runtime: "podman",
+      image: "ghcr.io/example/sandbox@sha256:abc",
+      exec,
+      hostEnv: { PATH: "/usr/bin", GITHUB_TOKEN: "dummy-gh-token" },
+      onLine: (line) => streamed.push(line),
+    });
+
+    expect(res).toMatchObject({ ok: true, status: "pulled" });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.command).toBe("podman");
+    expect(calls[1]?.command).toBe("podman");
+    expect(calls[1]?.args).toEqual(["pull", "ghcr.io/example/sandbox@sha256:abc"]);
+    expect(calls[1]?.timeoutMs).toBe(DEFAULT_IMAGE_PULL_MS);
+    expect(calls[1]?.env).toEqual({ PATH: "/usr/bin" });
+    expect(streamed).toEqual(["Pulling from ghcr.io/example/sandbox", "Status: Downloaded newer image"]);
+  });
+
+  it("surfaces a clear timeout diagnostic when pulling exceeds the pull budget", async () => {
+    const { exec } = runtimeThat((call) =>
+      call.args[0] === "pull"
+        ? { lines: ["Downloading layer 1/5"], exitCode: undefined, timedOut: true }
+        : { exitCode: 1 },
+    );
+
+    const res = await ensureContainerImage({
+      runtime: "docker",
+      image: "ghcr.io/example/huge:1.0",
+      exec,
+      hostEnv: {},
+      pullTimeoutMs: 120_000,
+    });
+
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.timedOut).toBe(true);
+    expect(res.reason).toContain("Timed out after 120s pulling container image");
+    expect(res.reason).toContain("ghcr.io/example/huge:1.0");
+  });
+
+  it("surfaces a clear failure diagnostic when docker/podman pull fails", async () => {
+    const { exec } = runtimeThat((call) =>
+      call.args[0] === "pull"
+        ? { lines: ["Error response from daemon: pull access denied"], exitCode: 1, timedOut: false }
+        : { exitCode: 1 },
+    );
+
+    const res = await ensureContainerImage({
+      runtime: "docker",
+      image: "ghcr.io/example/private:1.0",
+      exec,
+      hostEnv: {},
+    });
+
+    expect(res.ok).toBe(false);
+    if (res.ok) return;
+    expect(res.timedOut).toBe(false);
+    expect(res.reason).toContain("Failed to pull container image");
+    expect(res.reason).toContain("pull access denied");
   });
 });

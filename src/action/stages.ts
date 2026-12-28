@@ -124,6 +124,8 @@ export interface ActionContext {
   readonly fetchFn?: typeof fetch;
   /** Optional git remote URL override for Publish bundle push (used in integration tests). */
   readonly gitRemoteUrl?: string;
+  /** Optional live log sink for streaming progress output during long-running stages. */
+  readonly writeLog?: (chunk: string) => void;
 }
 
 /** GitHub Actions passes input `config-path` as `INPUT_CONFIG-PATH`. */
@@ -733,7 +735,7 @@ const runRejectedSimulation = async (
   return result;
 };
 
-const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult> => {
+const runEngineerStage = async ({ cwd, env, writeLog }: ActionContext): Promise<CliResult> => {
   const mode = parseMode(actionInput(env, "mode"));
   const provider = parseProvider(actionInput(env, "provider"));
   const roleScope = parseRoleScope(actionInput(env, "role-scope"));
@@ -741,6 +743,7 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
   const ticketInput = actionInput(env, "ticket");
   const planPath = actionInput(env, "plan-path");
   const artifactDir = actionInput(env, "artifact-dir");
+  const diagnosticsDir = actionInput(env, "diagnostics-dir");
 
   const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
   if (!loadedConfig.ok) return loadedConfig.result;
@@ -841,6 +844,8 @@ const runEngineerStage = async ({ cwd, env }: ActionContext): Promise<CliResult>
     roleScope,
     ...(provider !== undefined ? { provider } : {}),
     ...(artifactDir !== undefined ? { artifactDir } : {}),
+    ...(diagnosticsDir !== undefined ? { diagnosticsDir } : {}),
+    ...(writeLog !== undefined ? { writeLog } : {}),
     writeOutputs: (outputs) => {
       writeOutputs(env, outputs);
     },

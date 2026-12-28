@@ -22,37 +22,61 @@ export interface RecordedContainer {
 }
 
 export type AgentBehaviour = "complete" | "blocked" | "hang";
+export type PullBehaviour = "ok" | "fail" | "hang";
 
 export interface FakeRuntimeOptions {
   /** Runtimes that are installed but whose daemon or machine is not running. */
   readonly down?: readonly ("docker" | "podman")[];
   readonly images?: readonly string[];
   readonly behaviour?: AgentBehaviour;
+  readonly pullBehaviour?: PullBehaviour;
 }
 
 export interface FakeContainerRuntime {
   /** PATH value that resolves the fake runtimes first and the real git and node after them. */
   readonly path: string;
   readonly containers: () => readonly RecordedContainer[];
+  /** Names of images pulled via `<runtime> pull`. */
+  readonly pulls: () => readonly string[];
   /** Names of the containers the runner force-removed. */
   readonly removed: () => readonly string[];
   readonly setBehaviour: (behaviour: AgentBehaviour) => void;
 }
 
 const RUNTIME = String.raw`
-const { appendFileSync, readFileSync, mkdtempSync } = require("node:fs");
+const { appendFileSync, readFileSync, writeFileSync, mkdtempSync } = require("node:fs");
 const { spawnSync } = require("node:child_process");
 const { basename, join, dirname } = require("node:path");
 const root = dirname(dirname(process.argv[1]));
 const runtime = basename(process.argv[1]);
 const args = process.argv.slice(2);
-const state = JSON.parse(readFileSync(join(root, "state.json"), "utf8"));
+const statePath = join(root, "state.json");
+const state = JSON.parse(readFileSync(statePath, "utf8"));
 if (args[0] === "info") {
   if (!state.down.includes(runtime)) process.exit(0);
   console.error("Cannot connect to the daemon. Is it running?");
   process.exit(1);
 }
 if (args[0] === "image" && args[1] === "inspect") process.exit(state.images.includes(args[2]) ? 0 : 1);
+if (args[0] === "pull") {
+  const image = args[1] || "";
+  appendFileSync(join(root, "pulls.log"), image + "\n");
+  if (state.pullBehaviour === "hang") {
+    setTimeout(() => {}, 60000);
+    return;
+  }
+  if (state.pullBehaviour === "fail") {
+    console.error("Error response from daemon: pull access denied for " + image);
+    process.exit(1);
+  }
+  console.log("Pulling " + image);
+  if (!state.images.includes(image)) {
+    state.images.push(image);
+    writeFileSync(statePath, JSON.stringify(state));
+  }
+  console.log("Status: Downloaded newer image for " + image);
+  process.exit(0);
+}
 if (args[0] === "rm") { appendFileSync(join(root, "removed.log"), args[args.length - 1] + "\n"); process.exit(0); }
 if (args[0] === "container") process.exit(1);
 if (args[0] !== "run") process.exit(125);
@@ -143,7 +167,10 @@ export const createFakeContainerRuntime = (root: string, options: FakeRuntimeOpt
   const images = options.images ?? ["sandbox:test"];
   const setBehaviour = (behaviour: AgentBehaviour): void => {
     mkdirSync(root, { recursive: true });
-    writeFileSync(stateFile, JSON.stringify({ images, behaviour, down: options.down ?? [] }));
+    writeFileSync(
+      stateFile,
+      JSON.stringify({ images: [...images], behaviour, down: options.down ?? [], pullBehaviour: options.pullBehaviour ?? "ok" }),
+    );
   };
   setBehaviour(options.behaviour ?? "complete");
   for (const runtime of ["docker", "podman"]) writeProgram(join(root, "bin", runtime), RUNTIME);
@@ -162,6 +189,10 @@ export const createFakeContainerRuntime = (root: string, options: FakeRuntimeOpt
         .trimEnd()
         .split("\n")
         .map((line) => JSON.parse(line) as RecordedContainer);
+    },
+    pulls: () => {
+      const log = join(root, "pulls.log");
+      return existsSync(log) ? readFileSync(log, "utf8").trimEnd().split("\n").filter(Boolean) : [];
     },
     removed: () => {
       const log = join(root, "removed.log");

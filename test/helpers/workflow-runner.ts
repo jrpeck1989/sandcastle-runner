@@ -268,11 +268,25 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
   const runSteps = async (jobId: string, job: WorkflowJob, needs: Context): Promise<{ readonly ok: boolean; readonly outputs: Record<string, string> }> => {
     const temp = mkdtempSync(join(scratch, `${jobId}-`));
     const steps: Record<string, { readonly outputs: Readonly<Record<string, string>> }> = {};
-    const base = { needs, inputs, secrets, steps, runner: { temp }, github: options.github ?? { token: "" }, job: {} };
+    const base = { needs, inputs, secrets, steps, runner: { temp }, github: { ...(options.github ?? { token: "" }), job: jobId }, job: {} };
     const jobEnv = interpolateAll(job.env, base);
+    let failed = false;
     for (const step of job.steps ?? []) {
       const context = { ...base, env: jobEnv };
-      if (step.if !== undefined && !truthy(evaluateExpression(step.if, context, BASE_FUNCTIONS))) continue;
+      const stepFunctions: Functions = {
+        ...BASE_FUNCTIONS,
+        always: () => true,
+        cancelled: () => false,
+        success: () => !failed,
+        failure: () => failed,
+      };
+      if (step.if === undefined) {
+        if (failed) continue;
+      } else {
+        const hasStatusFn = /\b(?:always|success|failure|cancelled)\(\)/.test(step.if);
+        const cond = truthy(evaluateExpression(step.if, context, stepFunctions));
+        if (!(hasStatusFn ? cond : !failed && cond)) continue;
+      }
       const settings = interpolateAll(step.with, context);
       const env = { ...jobEnv, ...interpolateAll(step.env, context) };
       let outputs: Readonly<Record<string, string>> = {};
@@ -280,10 +294,11 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
         const reply = await onAction({ jobId, env });
         outputs = reply.outputs;
         if (!reply.ok) {
-          // GitHub still evaluates the job's outputs, so what the step wrote before it failed is kept.
+          // GitHub still evaluates the job's outputs and runs `if: always()` cleanup/upload steps.
           errors.push(`${jobId}: the action failed in step "${step.name ?? ""}"`);
           if (step.id !== undefined) steps[step.id] = { outputs };
-          return { ok: false, outputs: interpolateAll(job.outputs, base) };
+          failed = true;
+          continue;
         }
       } else if (step.run !== undefined) {
         const outputFile = join(temp, "github-output");
@@ -301,6 +316,7 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
         if (settings.name === undefined || !existsSync(from)) throw new Error(`no artifact named "${settings.name ?? ""}"`);
         cpSync(from, settings.path ?? "", { recursive: true });
       } else if (step.uses?.startsWith("actions/upload-artifact@") === true) {
+        if (settings["if-no-files-found"] === "ignore" && !existsSync(settings.path ?? "")) continue;
         const to = join(store, settings.name ?? "");
         if (settings.name === undefined || existsSync(to)) throw new Error(`artifact "${settings.name ?? ""}" already exists`);
         mkdirSync(to);
@@ -312,7 +328,7 @@ export const runWorkflow = async (options: WorkflowRunOptions): Promise<Workflow
       }
       if (step.id !== undefined) steps[step.id] = { outputs };
     }
-    return { ok: true, outputs: interpolateAll(job.outputs, base) };
+    return { ok: !failed, outputs: interpolateAll(job.outputs, base) };
   };
 
   const waiting = new Set(Object.keys(jobs));

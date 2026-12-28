@@ -57,6 +57,8 @@ export interface RolePreflightReport {
   readonly detail?: string;
   readonly evidence?: ClientEvidence;
   readonly source?: ClaimProbeSource;
+  /** Set when this role reused a live probe from an earlier role with the exact same target. */
+  readonly deduplicatedFrom?: Role;
 }
 
 export interface PreflightReport extends ClaimPreflightReport {
@@ -102,6 +104,20 @@ const recordFailure = (failures: FailureMap, role: Role, failure: ProbeFailure, 
   failures[role] =
     existing === undefined ? { failure, detail } : { failure: existing.failure, detail: `${existing.detail} ${detail}` };
 };
+
+const probeTargetKey = (
+  assignment: ResolvedRoleAssignment,
+  env: Readonly<Record<string, string>>,
+  config: ResolvedRunnerConfig,
+): string =>
+  JSON.stringify({
+    harness: assignment.harness,
+    modelId: assignment.modelId,
+    credentialMode: assignment.credentialMode,
+    effort: assignment.effort ?? null,
+    envKeys: Object.keys(env).sort(),
+    roleContainer: config.roleContainers[assignment.role] ?? null,
+  });
 
 const stopAt = (
   mode: RunMode,
@@ -229,15 +245,46 @@ export const runPreflight = async (options: PreflightOptions): Promise<Preflight
     return stopAt(mode, "access", assignments, accessFailures);
   }
 
-  // Stage 4: bounded probe per role.
+  // Stage 4: bounded probe per role (deduplicated for identical live probe targets).
   const roleReports: RolePreflightReport[] = [];
   const verifiedLiveRoles: RoleProofBinding[] = [];
+  const liveProbeCache = new Map<
+    string,
+    { readonly primaryRole: Role; readonly report: RolePreflightReport; readonly verified: boolean }
+  >();
 
   for (const assignment of assignments) {
+    const roleEnv = plannedEnvs.get(assignment.role) ?? {};
+    const liveKey = mode === "live" ? probeTargetKey(assignment, roleEnv, config) : undefined;
+    const cached = liveKey === undefined ? undefined : liveProbeCache.get(liveKey);
+    if (cached !== undefined) {
+      if (cached.verified) {
+        verifiedLiveRoles.push({
+          role: assignment.role,
+          harness: assignment.harness,
+          modelId: assignment.modelId,
+        });
+      }
+      roleReports.push({
+        role: assignment.role,
+        assignment,
+        harness: assignment.harness,
+        modelId: assignment.modelId,
+        verified: assignment.verified,
+        status: cached.report.status,
+        deduplicatedFrom: cached.primaryRole,
+        ...(cached.report.failure !== undefined ? { failure: cached.report.failure } : {}),
+        ...(cached.report.detail !== undefined ? { detail: cached.report.detail } : {}),
+        ...(cached.report.evidence !== undefined ? { evidence: cached.report.evidence } : {}),
+        ...(cached.report.source !== undefined ? { source: cached.report.source } : {}),
+      });
+      continue;
+    }
+
     const prompt = buildProbePrompt(assignment.role, promptTemplate);
     const run = await options.probe({
       assignment,
-      env: plannedEnvs.get(assignment.role) ?? {},
+      env: roleEnv,
       prompt,
       limits: probeLimits,
     });
@@ -326,31 +373,33 @@ export const runPreflight = async (options: PreflightOptions): Promise<Preflight
       }
     }
 
-    roleReports.push(
-      finalVerdict.ok
-        ? {
-            role: assignment.role,
-            assignment,
-            harness: assignment.harness,
-            modelId: assignment.modelId,
-            verified: assignment.verified,
-            status: "pass",
-            evidence,
-            source,
-          }
-        : {
-            role: assignment.role,
-            assignment,
-            harness: assignment.harness,
-            modelId: assignment.modelId,
-            verified: assignment.verified,
-            status: "fail",
-            failure: finalVerdict.failure,
-            detail: finalVerdict.detail,
-            evidence,
-            source,
-          },
-    );
+    const report: RolePreflightReport = finalVerdict.ok
+      ? {
+          role: assignment.role,
+          assignment,
+          harness: assignment.harness,
+          modelId: assignment.modelId,
+          verified: assignment.verified,
+          status: "pass",
+          evidence,
+          source,
+        }
+      : {
+          role: assignment.role,
+          assignment,
+          harness: assignment.harness,
+          modelId: assignment.modelId,
+          verified: assignment.verified,
+          status: "fail",
+          failure: finalVerdict.failure,
+          detail: finalVerdict.detail,
+          evidence,
+          source,
+        };
+    roleReports.push(report);
+    if (liveKey !== undefined) {
+      liveProbeCache.set(liveKey, { primaryRole: assignment.role, report, verified: finalVerdict.ok });
+    }
   }
 
   const allPassed = roleReports.length > 0 && roleReports.every((role) => role.status === "pass");
@@ -424,8 +473,15 @@ export const renderPreflightSummary = (
     ...report.roles.map((role) => {
       const verified = role.verified === undefined ? "—" : role.verified ? "yes" : "no";
       const result = role.status === "fail" ? `fail (\`${role.failure ?? "unknown"}\`)` : role.status;
-      const detail = role.detail === undefined ? "—" : safeCell(role.detail, secrets);
-      return `| ${role.role} | ${role.harness ?? "—"} | \`${role.modelId ?? "—"}\` | ${verified} | ${result} | ${detail} |`;
+      const baseDetail =
+        role.detail === undefined
+          ? role.deduplicatedFrom === undefined
+            ? "—"
+            : `reused from ${role.deduplicatedFrom}`
+          : role.deduplicatedFrom === undefined
+            ? safeCell(role.detail, secrets)
+            : `${safeCell(role.detail, secrets)} (reused from ${role.deduplicatedFrom})`;
+      return `| ${role.role} | ${role.harness ?? "—"} | \`${role.modelId ?? "—"}\` | ${verified} | ${result} | ${baseDetail} |`;
     }),
     "",
   ];
@@ -453,6 +509,7 @@ export const formatPreflightDiagnostics = (
     ...(role.detail !== undefined ? { detail: sanitise(role.detail, secrets, 500) } : {}),
     ...(role.source !== undefined ? { source: role.source } : {}),
     ...(role.evidence !== undefined ? { evidence: role.evidence } : {}),
+    ...(role.deduplicatedFrom !== undefined ? { deduplicatedFrom: role.deduplicatedFrom } : {}),
   })),
   ...extra,
 });

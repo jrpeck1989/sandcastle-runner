@@ -7367,7 +7367,7 @@ var require_dist = __commonJS({
 });
 
 // src/action/stages.ts
-import { appendFileSync as appendFileSync6, existsSync as existsSync14, mkdirSync as mkdirSync9, readFileSync as readFileSync12, writeFileSync as writeFileSync7 } from "node:fs";
+import { appendFileSync as appendFileSync7, existsSync as existsSync14, mkdirSync as mkdirSync9, readFileSync as readFileSync12, writeFileSync as writeFileSync7 } from "node:fs";
 import { dirname as dirname9, join as join25, resolve as resolve11 } from "node:path";
 
 // src/adapters/candidate-bundle.ts
@@ -8455,6 +8455,20 @@ var default_registry_default = {
       modelId: "claude-haiku-5-5",
       verified: true,
       allowedRoles: ["pr-writer"]
+    },
+    "claude-sonnet-5-6": {
+      label: "Claude Sonnet 5.6",
+      harness: "claude-code",
+      modelId: "claude-sonnet-5-6",
+      verified: true,
+      allowedRoles: ["implement", "fix", "review"]
+    },
+    "claude-opus-5-6": {
+      label: "Claude Opus 5.6",
+      harness: "claude-code",
+      modelId: "claude-opus-5-6",
+      verified: true,
+      allowedRoles: ["implement", "fix", "review"]
     },
     "codex-sol": {
       label: "GPT-6.2 Sol",
@@ -9600,7 +9614,7 @@ var validateConfigPath = (configPath, rootDir) => {
     };
   }
   const normalizedRoot = rootDir !== void 0 ? normalizeSlashes(rootDir).replace(/\/+$/, "") : void 0;
-  let relative4;
+  let relative5;
   if (isAbsolutePathString(normalizedPath)) {
     if (normalizedRoot === void 0 || !normalizedPath.startsWith(`${normalizedRoot}/`)) {
       return {
@@ -9612,11 +9626,11 @@ var validateConfigPath = (configPath, rootDir) => {
         }
       };
     }
-    relative4 = normalizedPath.slice(normalizedRoot.length + 1);
+    relative5 = normalizedPath.slice(normalizedRoot.length + 1);
   } else {
-    relative4 = normalizedPath;
+    relative5 = normalizedPath;
   }
-  const segments = relative4.split("/").filter((segment) => segment.length > 0);
+  const segments = relative5.split("/").filter((segment) => segment.length > 0);
   if (segments.includes("..")) {
     return {
       ok: false,
@@ -10964,10 +10978,13 @@ var runProcess = ({
 
 // src/adapters/check-container.ts
 var DEFAULT_CLEANUP_TIMEOUT_MS = 1e4;
-var lineCollector = () => {
+var lineCollector = (onLine) => {
   const lines = [];
   const push = (line) => {
-    if (line.trim() !== "") lines.push(line);
+    if (line.trim() !== "") {
+      lines.push(line);
+      onLine?.(line);
+    }
   };
   const flushes = [];
   return {
@@ -10989,7 +11006,7 @@ var lineCollector = () => {
     }
   };
 };
-var createContainerCliExec = (interrupt8) => ({ command, args: args2, env, timeoutMs, stdin: stdin4, evenIfInterrupted }) => new Promise((resolve12) => {
+var createContainerCliExec = (interrupt8) => ({ command, args: args2, env, timeoutMs, stdin: stdin4, onLine, evenIfInterrupted }) => new Promise((resolve12) => {
   const signal = evenIfInterrupted === true ? void 0 : interrupt8;
   const interrupted3 = "the run was interrupted";
   if (signal?.aborted === true) {
@@ -10997,7 +11014,7 @@ var createContainerCliExec = (interrupt8) => ({ command, args: args2, env, timeo
     return;
   }
   const child = spawn3(command, [...args2], { env: { ...env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
-  const output = lineCollector();
+  const output = lineCollector(onLine);
   let timedOut = false;
   let settled = false;
   const finish = (exitCode, error3) => {
@@ -11058,12 +11075,23 @@ var createContainerCheckRunner = (options) => {
       };
     }
     const cliEnv = containerCliEnvironment(options.hostEnv ?? process.env);
+    const delivered = { count: 0 };
+    const onLine = options.onLine;
     const result2 = await exec3({
       command: built.runtime,
       args: built.args,
       env: cliEnv,
-      timeoutMs
+      timeoutMs,
+      ...onLine === void 0 ? {} : {
+        onLine: (line) => {
+          delivered.count += 1;
+          onLine(line);
+        }
+      }
     });
+    if (delivered.count === 0 && onLine !== void 0) {
+      for (const line of result2.lines) onLine(line);
+    }
     if (result2.timedOut || result2.exitCode === void 0 && result2.error !== void 0) {
       await exec3({
         command: built.runtime,
@@ -13956,8 +13984,8 @@ var COLLAPSED_WRAPPER_CLOSE = "\n\n</details>";
 var COLLAPSED_WRAPPER_OVERHEAD = COLLAPSED_WRAPPER_OPEN.length + COLLAPSED_WRAPPER_CLOSE.length;
 var toCollapsedReviewRecord = (input) => `${COLLAPSED_WRAPPER_OPEN}${buildReviewRecord(input)}${COLLAPSED_WRAPPER_CLOSE}`;
 var sanitiseTitle = (rawTitle, displayId, secrets) => {
-  const singleLine = rawTitle.replace(/\s+/g, " ").trim();
-  const redacted3 = defuseMentions(redactSecrets(singleLine, secrets));
+  const singleLine2 = rawTitle.replace(/\s+/g, " ").trim();
+  const redacted3 = defuseMentions(redactSecrets(singleLine2, secrets));
   const { text: neutralisedText, neutralised } = neutraliseClosingKeywords(redacted3);
   const suffix = ` (${displayId})`;
   const withRef = neutralisedText === "" ? `Deliver ${displayId}` : neutralisedText.endsWith(suffix) || neutralisedText.includes(`(${displayId})`) ? neutralisedText : `${neutralisedText}${suffix}`;
@@ -17463,6 +17491,14 @@ var recordFailure = (failures3, role, failure, detail) => {
   const existing = failures3[role];
   failures3[role] = existing === void 0 ? { failure, detail } : { failure: existing.failure, detail: `${existing.detail} ${detail}` };
 };
+var probeTargetKey = (assignment, env, config2) => JSON.stringify({
+  harness: assignment.harness,
+  modelId: assignment.modelId,
+  credentialMode: assignment.credentialMode,
+  effort: assignment.effort ?? null,
+  envKeys: Object.keys(env).sort(),
+  roleContainer: config2.roleContainers[assignment.role] ?? null
+});
 var stopAt = (mode, stage, assignments, failures3) => ({
   ready: false,
   mode,
@@ -17576,11 +17612,38 @@ var runPreflight = async (options) => {
   }
   const roleReports = [];
   const verifiedLiveRoles = [];
+  const liveProbeCache = /* @__PURE__ */ new Map();
   for (const assignment of assignments) {
+    const roleEnv = plannedEnvs.get(assignment.role) ?? {};
+    const liveKey = mode === "live" ? probeTargetKey(assignment, roleEnv, config2) : void 0;
+    const cached4 = liveKey === void 0 ? void 0 : liveProbeCache.get(liveKey);
+    if (cached4 !== void 0) {
+      if (cached4.verified) {
+        verifiedLiveRoles.push({
+          role: assignment.role,
+          harness: assignment.harness,
+          modelId: assignment.modelId
+        });
+      }
+      roleReports.push({
+        role: assignment.role,
+        assignment,
+        harness: assignment.harness,
+        modelId: assignment.modelId,
+        verified: assignment.verified,
+        status: cached4.report.status,
+        deduplicatedFrom: cached4.primaryRole,
+        ...cached4.report.failure !== void 0 ? { failure: cached4.report.failure } : {},
+        ...cached4.report.detail !== void 0 ? { detail: cached4.report.detail } : {},
+        ...cached4.report.evidence !== void 0 ? { evidence: cached4.report.evidence } : {},
+        ...cached4.report.source !== void 0 ? { source: cached4.report.source } : {}
+      });
+      continue;
+    }
     const prompt = buildProbePrompt(assignment.role, promptTemplate);
     const run6 = await options.probe({
       assignment,
-      env: plannedEnvs.get(assignment.role) ?? {},
+      env: roleEnv,
       prompt,
       limits: probeLimits
     });
@@ -17654,29 +17717,31 @@ var runPreflight = async (options) => {
         }
       }
     }
-    roleReports.push(
-      finalVerdict.ok ? {
-        role: assignment.role,
-        assignment,
-        harness: assignment.harness,
-        modelId: assignment.modelId,
-        verified: assignment.verified,
-        status: "pass",
-        evidence,
-        source
-      } : {
-        role: assignment.role,
-        assignment,
-        harness: assignment.harness,
-        modelId: assignment.modelId,
-        verified: assignment.verified,
-        status: "fail",
-        failure: finalVerdict.failure,
-        detail: finalVerdict.detail,
-        evidence,
-        source
-      }
-    );
+    const report = finalVerdict.ok ? {
+      role: assignment.role,
+      assignment,
+      harness: assignment.harness,
+      modelId: assignment.modelId,
+      verified: assignment.verified,
+      status: "pass",
+      evidence,
+      source
+    } : {
+      role: assignment.role,
+      assignment,
+      harness: assignment.harness,
+      modelId: assignment.modelId,
+      verified: assignment.verified,
+      status: "fail",
+      failure: finalVerdict.failure,
+      detail: finalVerdict.detail,
+      evidence,
+      source
+    };
+    roleReports.push(report);
+    if (liveKey !== void 0) {
+      liveProbeCache.set(liveKey, { primaryRole: assignment.role, report, verified: finalVerdict.ok });
+    }
   }
   const allPassed = roleReports.length > 0 && roleReports.every((role) => role.status === "pass");
   if (mode === "simulated") {
@@ -17731,8 +17796,8 @@ var renderPreflightSummary = (report, secrets = [], heading = `Sandcastle prefli
     ...report.roles.map((role) => {
       const verified = role.verified === void 0 ? "\u2014" : role.verified ? "yes" : "no";
       const result2 = role.status === "fail" ? `fail (\`${role.failure ?? "unknown"}\`)` : role.status;
-      const detail = role.detail === void 0 ? "\u2014" : safeCell(role.detail, secrets);
-      return `| ${role.role} | ${role.harness ?? "\u2014"} | \`${role.modelId ?? "\u2014"}\` | ${verified} | ${result2} | ${detail} |`;
+      const baseDetail = role.detail === void 0 ? role.deduplicatedFrom === void 0 ? "\u2014" : `reused from ${role.deduplicatedFrom}` : role.deduplicatedFrom === void 0 ? safeCell(role.detail, secrets) : `${safeCell(role.detail, secrets)} (reused from ${role.deduplicatedFrom})`;
+      return `| ${role.role} | ${role.harness ?? "\u2014"} | \`${role.modelId ?? "\u2014"}\` | ${verified} | ${result2} | ${baseDetail} |`;
     }),
     ""
   ];
@@ -17753,7 +17818,8 @@ var formatPreflightDiagnostics = (report, secrets = [], extra = {}) => ({
     ...role.failure !== void 0 ? { failure: role.failure } : {},
     ...role.detail !== void 0 ? { detail: sanitise(role.detail, secrets, 500) } : {},
     ...role.source !== void 0 ? { source: role.source } : {},
-    ...role.evidence !== void 0 ? { evidence: role.evidence } : {}
+    ...role.evidence !== void 0 ? { evidence: role.evidence } : {},
+    ...role.deduplicatedFrom !== void 0 ? { deduplicatedFrom: role.deduplicatedFrom } : {}
   })),
   ...extra
 });
@@ -18151,6 +18217,7 @@ var createLiveSandboxProbe = (options) => {
       prompt: request2.prompt,
       limits: { setupMs: SETUP_MS, taskMs: request2.limits.timeoutMs, teardownMs: TEARDOWN_MS },
       ...options.logDir !== void 0 ? { logPath: join5(options.logDir, `live-preflight-${assignment.role}.log`) } : {},
+      ...options.onLine !== void 0 ? { onLine: (line) => options.onLine?.(assignment.role, line) } : {},
       ...options.onLog !== void 0 ? { onLog: options.onLog } : {}
     });
     const liveProof = !result2.sandboxFailed && !result2.timedOut ? options.authority.mintRoleProof({
@@ -88890,10 +88957,11 @@ var describeHandover = ({ handover }, secrets, labels) => {
     "```"
   ];
 };
-var describeResult = (result2, secrets, labels = DEFAULT_LABELS) => {
+var describeResult = (result2, secrets, labels = DEFAULT_LABELS, options = {}) => {
   if (result2.outcome === "refused") {
+    const headline = options.splitStage === true ? `**Refused** at \`${result2.stage}\`. The ticket was already claimed by Plan & Claim; Settle Ticket will label it \`${labels.blocked}\` and post a handover comment. No commits were pushed.` : `**Refused** at \`${result2.stage}\`, before any claim. Nothing was labelled, commented on, or pushed.`;
     return [
-      `**Refused** at \`${result2.stage}\`, before any claim. Nothing was labelled, commented on, or pushed.`,
+      headline,
       "",
       "```text",
       ...result2.reasons.map((reason) => fenceSafe(reason, secrets)),
@@ -92621,6 +92689,72 @@ var notStarted = (error3, setupMs = 0) => ({
   diagnostics: [error3],
   error: error3
 });
+var DEFAULT_IMAGE_INSPECT_MS = 2e4;
+var DEFAULT_IMAGE_PULL_MS = 5 * 6e4;
+var ensureContainerImage = async (options) => {
+  const exec3 = options.exec ?? execContainerCli;
+  const cliEnv = containerCliEnvironment(options.hostEnv);
+  const inspectTimeoutMs = options.inspectTimeoutMs ?? DEFAULT_IMAGE_INSPECT_MS;
+  const pullTimeoutMs = options.pullTimeoutMs ?? DEFAULT_IMAGE_PULL_MS;
+  const started = performance.now();
+  const inspected = await exec3({
+    command: options.runtime,
+    args: ["image", "inspect", options.image],
+    env: cliEnv,
+    timeoutMs: inspectTimeoutMs
+  });
+  if (inspected.exitCode === 0) {
+    return {
+      ok: true,
+      status: "present",
+      durationMs: performance.now() - started,
+      lines: []
+    };
+  }
+  const delivered = { count: 0 };
+  const onLine = options.onLine;
+  const pulled = await exec3({
+    command: options.runtime,
+    args: ["pull", options.image],
+    env: cliEnv,
+    timeoutMs: pullTimeoutMs,
+    ...onLine === void 0 ? {} : {
+      onLine: (line) => {
+        delivered.count += 1;
+        onLine(line);
+      }
+    }
+  });
+  if (delivered.count === 0 && onLine !== void 0) {
+    for (const line of pulled.lines) onLine(line);
+  }
+  const durationMs = performance.now() - started;
+  if (pulled.timedOut) {
+    return {
+      ok: false,
+      timedOut: true,
+      reason: `Timed out after ${String(Math.round(pullTimeoutMs / 1e3))}s pulling container image "${options.image}" with ${options.runtime}.`,
+      durationMs,
+      lines: pulled.lines
+    };
+  }
+  if (pulled.exitCode !== 0) {
+    const detail = pulled.error ?? (pulled.lines.slice(-3).join(" ") || `exit code ${String(pulled.exitCode ?? "unknown")}`);
+    return {
+      ok: false,
+      timedOut: false,
+      reason: `Failed to pull container image "${options.image}" with ${options.runtime}: ${detail}`,
+      durationMs,
+      lines: pulled.lines
+    };
+  }
+  return {
+    ok: true,
+    status: "pulled",
+    durationMs,
+    lines: pulled.lines
+  };
+};
 var createContainerSandboxRunner = (options) => {
   const exec3 = options.exec ?? execContainerCli;
   return {
@@ -92642,6 +92776,8 @@ var createContainerSandboxRunner = (options) => {
       const containerName = `sandcastle-agent-${randomBytes7(8).toString("hex")}`;
       const cliEnv = containerCliEnvironment(options.hostEnv);
       const started = performance.now();
+      const delivered = { count: 0 };
+      const onLine = request2.onLine;
       const run6 = await exec3({
         command: spec.runtime,
         args: buildAgentContainerArgs({
@@ -92656,7 +92792,13 @@ var createContainerSandboxRunner = (options) => {
         }),
         env: { ...cliEnv, ...env },
         stdin: agent.stdin,
-        timeoutMs: limits.taskMs
+        timeoutMs: limits.taskMs,
+        ...onLine === void 0 ? {} : {
+          onLine: (line) => {
+            delivered.count += 1;
+            onLine(line);
+          }
+        }
       });
       const executionMs = performance.now() - started;
       let teardown = { status: "clean" };
@@ -92671,7 +92813,9 @@ var createContainerSandboxRunner = (options) => {
           };
         }
       }
-      for (const line of run6.lines) request2.onLine?.(line);
+      if (delivered.count === 0 && onLine !== void 0) {
+        for (const line of run6.lines) onLine(line);
+      }
       if (run6.exitCode === CONTAINER_START_FAILED || run6.exitCode === void 0 && !run6.timedOut) {
         const detail = run6.error ?? (run6.lines.slice(-3).join(" ") || "no output");
         return { ...notStarted(`The ${spec.runtime} container could not run: ${detail}`, executionMs), teardown };
@@ -92810,7 +92954,7 @@ var releaseAbandonedClaim = async (tracker, checkpoints, { repositoryId, ticketI
   await tracker.setStage(ticketId, null);
   return true;
 };
-var agentRunner = (config2, runner) => async (cwd, request2) => {
+var agentRunner = (config2, runner, hooks) => async (cwd, request2) => {
   const assignment = assignmentFor(config2, request2);
   const limits = request2.limits ?? assignment.limits;
   const env = request2.env ?? {};
@@ -92848,7 +92992,8 @@ var agentRunner = (config2, runner) => async (cwd, request2) => {
       ...prepared.prepared.stdin === void 0 ? {} : { stdin: prepared.prepared.stdin }
     },
     prompt: request2.prompt,
-    limits: { setupMs: SETUP_MS2, taskMs: limits.timeoutMs, teardownMs: TEARDOWN_MS2 }
+    limits: { setupMs: SETUP_MS2, taskMs: limits.timeoutMs, teardownMs: TEARDOWN_MS2 },
+    ...hooks?.onLine === void 0 ? {} : { onLine: (line) => hooks.onLine?.(request2, line) }
   });
   return {
     lines: run6.lines,
@@ -94653,16 +94798,265 @@ var continueDrain = async (options) => {
 `, stderr: "" };
 };
 
+// src/core/engineer-observability.ts
+var asString4 = (value2) => typeof value2 === "string" ? value2 : void 0;
+var asFiniteNumber5 = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
+var singleLine = (text3) => text3.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim();
+var escapeCommandValue = (text3) => text3.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+var formatElapsedDuration = (ms) => {
+  const safeMs = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  if (safeMs < 6e4) {
+    return `${(safeMs / 1e3).toFixed(1)}s`;
+  }
+  const totalSeconds = Math.round(safeMs / 1e3);
+  const minutes2 = Math.floor(totalSeconds / 60);
+  const seconds2 = totalSeconds % 60;
+  return `${String(minutes2)}m ${String(seconds2).padStart(2, "0")}s`;
+};
+var formatGroupStart = (title, secrets = []) => `::group::${escapeCommandValue(singleLine(sanitise(title, secrets, 300)))}
+`;
+var formatGroupEnd = () => "::endgroup::\n";
+var formatLiveProgressLine = (prefix, elapsedMs, message, secrets) => {
+  const safePrefix = singleLine(sanitise(prefix, secrets, 60));
+  const safeMessage = singleLine(sanitise(message, secrets, 240));
+  return `[${safePrefix} +${formatElapsedDuration(elapsedMs)}] ${safeMessage}
+`;
+};
+var firstNonEmptyLine = (text3) => {
+  for (const line of text3.split(/\r?\n/)) {
+    const trimmed2 = line.trim();
+    if (trimmed2 !== "") return trimmed2;
+  }
+  return void 0;
+};
+var briefToolArg = (input) => {
+  if (!isRecord(input)) return "";
+  for (const key of ["file_path", "path", "command", "pattern", "query", "url", "description"]) {
+    const raw = asString4(input[key]);
+    if (raw !== void 0 && raw.trim() !== "") {
+      const compact = singleLine(raw);
+      return compact.length > 80 ? ` ${compact.slice(0, 80)}\u2026` : ` ${compact}`;
+    }
+  }
+  return "";
+};
+var extractClaudeProgress = (event) => {
+  const type = asString4(event.type);
+  if (type === "system" && event.subtype === "init") {
+    const model = asString4(event.model);
+    const version = asString4(event.claude_code_version);
+    const parts2 = ["init"];
+    if (model !== void 0) parts2.push(`model=${model}`);
+    if (version !== void 0) parts2.push(`claude=${version}`);
+    return parts2.join(" ");
+  }
+  if (type === "assistant" && isRecord(event.message) && Array.isArray(event.message.content)) {
+    const tools = [];
+    let snippet;
+    for (const block2 of event.message.content) {
+      if (!isRecord(block2)) continue;
+      if (block2.type === "tool_use") {
+        const name = asString4(block2.name) ?? "tool";
+        tools.push(`${name}${briefToolArg(block2.input)}`);
+      } else if (block2.type === "text" && snippet === void 0) {
+        const text3 = asString4(block2.text);
+        if (text3 !== void 0) snippet = firstNonEmptyLine(text3);
+      }
+    }
+    if (tools.length > 0) return `tool: ${tools.slice(0, 3).join("; ")}`;
+    if (snippet !== void 0) return snippet;
+    return void 0;
+  }
+  if (type === "result") {
+    const subtype = asString4(event.subtype) ?? "done";
+    const turns = asFiniteNumber5(event.num_turns);
+    const cost = asFiniteNumber5(event.total_cost_usd);
+    const parts2 = [`result: ${subtype}`];
+    if (turns !== void 0) parts2.push(`turns=${String(turns)}`);
+    if (cost !== void 0) parts2.push(`cost=$${cost.toFixed(4)}`);
+    return parts2.join(" ");
+  }
+  return void 0;
+};
+var extractCodexProgress = (event) => {
+  const type = asString4(event.type);
+  if (type === "thread.started") return "thread started";
+  if (type === "item.completed" && isRecord(event.item)) {
+    const itemType = asString4(event.item.type);
+    if (itemType === "command_execution") {
+      const cmd = asString4(event.item.command);
+      return cmd !== void 0 ? `tool: command ${singleLine(cmd)}` : "tool: command";
+    }
+    if (itemType === "file_change") return "tool: file_change";
+    if (itemType === "agent_message") {
+      const text3 = asString4(event.item.text);
+      return text3 !== void 0 ? firstNonEmptyLine(text3) : void 0;
+    }
+  }
+  if (type === "turn.completed") {
+    const usage = isRecord(event.usage) ? event.usage : void 0;
+    const input = asFiniteNumber5(usage?.input_tokens);
+    const output = asFiniteNumber5(usage?.output_tokens);
+    return input !== void 0 || output !== void 0 ? `turn completed (in=${String(input ?? 0)} out=${String(output ?? 0)})` : "turn completed";
+  }
+  if (type === "turn.failed" || type === "error") {
+    const err = isRecord(event.error) ? asString4(event.error.message) : asString4(event.message);
+    return `error: ${err ?? type}`;
+  }
+  return void 0;
+};
+var extractAntigravityProgress = (event) => {
+  const kind = asString4(event.event) ?? asString4(event.type);
+  if (kind === "tool_call") {
+    const name = asString4(event.name) ?? asString4(event.tool) ?? "tool";
+    return `tool: ${name}${briefToolArg(event.args ?? event.input)}`;
+  }
+  if (kind === "assistant" || kind === "message") {
+    const content = isRecord(event.message) ? asString4(event.message.content) : asString4(event.text);
+    return content !== void 0 ? firstNonEmptyLine(content) : void 0;
+  }
+  if (kind === "result") return "result: done";
+  if (kind === "error") {
+    const message = asString4(event.message) ?? asString4(event.error) ?? "error";
+    return `error: ${message}`;
+  }
+  return void 0;
+};
+var extractOpenCodeProgress = (event) => {
+  const type = asString4(event.type);
+  const part = isRecord(event.part) ? event.part : void 0;
+  if (type === "step_start") return "step started";
+  if (type === "tool_use") {
+    const tool = asString4(part?.tool) ?? asString4(event.tool) ?? "tool";
+    const state = isRecord(part?.state) ? part.state : void 0;
+    return `tool: ${tool}${briefToolArg(state?.input ?? part?.input)}`;
+  }
+  if (type === "text") {
+    const text3 = asString4(part?.text) ?? asString4(event.text);
+    return text3 !== void 0 ? firstNonEmptyLine(text3) : void 0;
+  }
+  if (type === "step_finish") {
+    const cost = asFiniteNumber5(part?.cost);
+    return cost !== void 0 ? `step finished (cost=$${cost.toFixed(4)})` : "step finished";
+  }
+  if (type === "error") {
+    const message = isRecord(event.error) ? asString4(event.error.message) : asString4(event.message);
+    return `error: ${message ?? "error"}`;
+  }
+  return void 0;
+};
+var extractStreamProgress = (harness, rawLine, secrets) => {
+  const trimmed2 = rawLine.trim();
+  if (!trimmed2.startsWith("{")) return void 0;
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed2);
+  } catch {
+    return void 0;
+  }
+  if (!isRecord(parsed)) return void 0;
+  let raw;
+  switch (harness) {
+    case "claude-code":
+      raw = extractClaudeProgress(parsed);
+      break;
+    case "codex":
+      raw = extractCodexProgress(parsed);
+      break;
+    case "antigravity":
+      raw = extractAntigravityProgress(parsed);
+      break;
+    case "opencode":
+      raw = extractOpenCodeProgress(parsed);
+      break;
+  }
+  if (raw === void 0 || raw.trim() === "") return void 0;
+  return singleLine(sanitise(raw, secrets, 180));
+};
+var sanitiseSlug = (value2) => value2.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "");
+var transcriptFileName = (stage, sequence, suffix) => {
+  const seq2 = String(Math.max(0, Math.floor(sequence))).padStart(2, "0");
+  const ext = stage === "image-pull" || stage === "check" ? "log" : "jsonl";
+  const cleanSuffix = suffix !== void 0 ? sanitiseSlug(suffix) : "";
+  return cleanSuffix === "" ? `${seq2}-${stage}.${ext}` : `${seq2}-${stage}-${cleanSuffix}.${ext}`;
+};
+var formatInt = (value2) => value2.toLocaleString("en-US");
+var formatUsd = (value2) => `$${value2.toFixed(4)}`;
+var safeTableCell = (text3, secrets) => redactSecrets(text3, secrets).replaceAll("|", "\\|").replace(/[\r\n]+/g, " ").trim();
+var renderStageSummaryTable = (metrics, secrets) => {
+  if (metrics.length === 0) return "";
+  let totalDurationMs = 0;
+  let totalTurns = 0;
+  let hasTurns = false;
+  let totalInput = 0;
+  let totalOutput = 0;
+  let totalCacheRead = 0;
+  let hasUsage = false;
+  let totalCostUsd = 0;
+  let costStages = 0;
+  let modelStages = 0;
+  const rows = [];
+  for (const metric of metrics) {
+    totalDurationMs += Math.max(0, metric.durationMs);
+    if (metric.turns !== void 0) {
+      totalTurns += metric.turns;
+      hasTurns = true;
+    }
+    const isModelStage = metric.harness !== void 0 || metric.usage !== void 0;
+    if (isModelStage) modelStages += 1;
+    if (metric.usage !== void 0) {
+      hasUsage = true;
+      totalInput += metric.usage.inputTokens;
+      totalOutput += metric.usage.outputTokens;
+      totalCacheRead += metric.usage.cacheReadInputTokens;
+      if (metric.usage.reportedCostUsd !== void 0) {
+        totalCostUsd += metric.usage.reportedCostUsd;
+        costStages += 1;
+      }
+    }
+    const modelCell = metric.modelId === void 0 ? "\u2014" : `\`${safeTableCell(metric.modelId, secrets)}\``;
+    const turnsCell = metric.turns === void 0 ? "\u2014" : formatInt(metric.turns);
+    const inputCell = metric.usage === void 0 ? "\u2014" : formatInt(metric.usage.inputTokens);
+    const outputCell = metric.usage === void 0 ? "\u2014" : formatInt(metric.usage.outputTokens);
+    const cacheCell = metric.usage === void 0 ? "\u2014" : formatInt(metric.usage.cacheReadInputTokens);
+    const costCell = metric.usage?.reportedCostUsd === void 0 ? "\u2014" : formatUsd(metric.usage.reportedCostUsd);
+    rows.push(
+      `| ${safeTableCell(metric.label, secrets)} | ${modelCell} | ${metric.status} | ${formatElapsedDuration(metric.durationMs)} | ${turnsCell} | ${inputCell} | ${outputCell} | ${cacheCell} | ${costCell} |`
+    );
+  }
+  const totalCostCell = costStages === 0 ? "\u2014" : costStages < modelStages ? `**${formatUsd(totalCostUsd)}** (partial)` : `**${formatUsd(totalCostUsd)}**`;
+  rows.push(
+    `| **Total** | \u2014 | \u2014 | **${formatElapsedDuration(totalDurationMs)}** | ${hasTurns ? `**${formatInt(totalTurns)}**` : "\u2014"} | ${hasUsage ? `**${formatInt(totalInput)}**` : "\u2014"} | ${hasUsage ? `**${formatInt(totalOutput)}**` : "\u2014"} | ${hasUsage ? `**${formatInt(totalCacheRead)}**` : "\u2014"} | ${totalCostCell} |`
+  );
+  return [
+    "### Stage timing & usage",
+    "",
+    "| Stage | Model | Status | Duration | Turns | Input | Output | Cache Read | Cost (USD) |",
+    "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ...rows,
+    ""
+  ].join("\n");
+};
+
 // src/action/engineer-result.ts
-var finishEngineerJob = ({ result: result2, roleScope, env, secrets, labels }) => {
+var finishEngineerJob = ({
+  result: result2,
+  roleScope,
+  env,
+  secrets,
+  labels,
+  stageMetrics
+}) => {
+  const stageTable = stageMetrics !== void 0 && stageMetrics.length > 0 ? renderStageSummaryTable(stageMetrics, secrets) : "";
   const markdown = [
     `## Sandcastle engineer (${roleScope}, ${result2.displayId})`,
     "",
-    ...describeResult(result2, secrets, labels),
-    ""
+    ...describeResult(result2, secrets, labels, { splitStage: true }),
+    "",
+    ...stageTable === "" ? [] : [stageTable]
   ].join("\n");
+  writeRunSummary(markdown, { env });
   if (isReviewRejection(result2)) {
-    writeRunSummary(markdown, { env });
     const notice = annotationCommand("warning", "The independent review did not approve this change, so nothing will be published.");
     return { exitCode: 0, stdout: `${notice}${markdown}`, stderr: "" };
   }
@@ -94674,9 +95068,9 @@ var finishEngineerJob = ({ result: result2, roleScope, env, secrets, labels }) =
 
 // src/action/live-engineer.ts
 import { randomBytes as randomBytes9 } from "node:crypto";
-import { existsSync as existsSync13, mkdirSync as mkdirSync8, mkdtempSync as mkdtempSync7, readFileSync as readFileSync11, renameSync as renameSync5, rmSync as rmSync9, writeFileSync as writeFileSync6 } from "node:fs";
+import { appendFileSync as appendFileSync6, existsSync as existsSync13, mkdirSync as mkdirSync8, mkdtempSync as mkdtempSync7, readFileSync as readFileSync11, renameSync as renameSync5, rmSync as rmSync9, writeFileSync as writeFileSync6 } from "node:fs";
 import { tmpdir as tmpdir9 } from "node:os";
-import { join as join24, resolve as resolve10 } from "node:path";
+import { isAbsolute as isAbsolute3, join as join24, relative as relative4, resolve as resolve10 } from "node:path";
 
 // src/core/stack-automation.ts
 var chargingFixes = (workspace, charge) => ({
@@ -94695,6 +95089,7 @@ var chargingFixes = (workspace, charge) => ({
 
 // src/action/live-engineer.ts
 var RUNTIME_QUERY_MS2 = 2e4;
+var LIVE_CHECK_LOG_LINE_CAP = 200;
 var writeJsonAtomic2 = (filePath, value2) => {
   mkdirSync8(resolve10(filePath, ".."), { recursive: true });
   const tempPath = `${filePath}.${randomBytes9(6).toString("hex")}.tmp`;
@@ -94771,6 +95166,38 @@ var createProbeDir2 = async (workDir) => {
   return dir3;
 };
 var redactJson = (value2, secrets) => JSON.parse(redactSecrets(JSON.stringify(value2), secrets));
+var isOverlappingPath = (left3, right3) => {
+  const a2 = resolve10(left3);
+  const b = resolve10(right3);
+  if (a2 === b) return true;
+  const relA = relative4(a2, b);
+  const relB = relative4(b, a2);
+  return relA !== "" && !relA.startsWith("..") && !isAbsolute3(relA) || relB !== "" && !relB.startsWith("..") && !isAbsolute3(relB);
+};
+var parseStageStats = (config2, stage, assignment, limits, run6) => {
+  try {
+    const parsed = BUILTIN_HARNESS_ADAPTERS[assignment.harness].parseOutput(
+      { lines: run6.lines, exitCode: run6.exitCode, timedOut: run6.timedOut },
+      {
+        harness: assignment.harness,
+        mode: stage,
+        modelId: assignment.modelId,
+        prompt: "",
+        credentialMode: assignment.credentialMode,
+        env: {},
+        limits,
+        verifyAnsweringModel: false,
+        registry: config2.registry
+      }
+    );
+    return {
+      ...parsed.evidence.turns === void 0 ? {} : { turns: parsed.evidence.turns },
+      ...parsed.usage === void 0 ? {} : { usage: parsed.usage }
+    };
+  } catch {
+    return {};
+  }
+};
 var extractCheckOutcome = (result2) => {
   if (result2.outcome === "refused") return void 0;
   return result2.check ?? void 0;
@@ -94796,23 +95223,68 @@ var extractReviewRecord = (result2, config2) => {
   return void 0;
 };
 var runLiveEngineer = async (options) => {
-  const { cwd, env, config: config2, plan, roleScope, provider, artifactDir, writeOutputs: writeOutputs2 } = options;
+  const { cwd, env, config: config2, plan, roleScope, provider, artifactDir, diagnosticsDir, writeLog, writeOutputs: writeOutputs2 } = options;
   const secrets = secretValuesFrom(env);
+  const stageMetrics = [];
+  const log6 = (chunk) => {
+    writeLog?.(chunk);
+  };
   let fixCyclesRun = 0;
   const reportFixCycles = () => {
     writeOutputs2({ fix_cycles_run: String(fixCyclesRun) });
   };
   reportFixCycles();
-  const failClosed = (message) => {
+  if (artifactDir === void 0 || artifactDir.trim() === "") {
     writeOutputs2({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
-    const safe = redactSecrets(message, secrets);
+    const safe = redactSecrets("Live Engineer requires INPUT_ARTIFACT-DIR pointing to the plan/stage artifact directory.", secrets);
     return { exitCode: 1, stdout: errorCommand(safe), stderr: `${safe}
 ` };
-  };
-  if (artifactDir === void 0 || artifactDir.trim() === "") {
-    return failClosed("Live Engineer requires INPUT_ARTIFACT-DIR pointing to the plan/stage artifact directory.");
   }
   const outDir = resolve10(cwd, artifactDir);
+  const diagDir = diagnosticsDir !== void 0 && diagnosticsDir.trim() !== "" ? resolve10(cwd, diagnosticsDir) : void 0;
+  if (diagDir !== void 0 && isOverlappingPath(outDir, diagDir)) {
+    writeOutputs2({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    const safe = redactSecrets(
+      `Diagnostics directory "${diagDir}" must be separate from artifact directory "${outDir}".`,
+      secrets
+    );
+    return { exitCode: 1, stdout: errorCommand(safe), stderr: `${safe}
+` };
+  }
+  if (diagDir !== void 0) {
+    mkdirSync8(diagDir, { recursive: true });
+  }
+  const appendTranscriptLine = (filePath, line) => {
+    if (filePath === void 0) return;
+    appendFileSync6(filePath, `${redactSecrets(line, secrets)}
+`, "utf8");
+  };
+  const writeDiagnosticsSummary = () => {
+    if (diagDir === void 0 || stageMetrics.length === 0) return;
+    const redactedMetrics = redactJson(stageMetrics, secrets);
+    writeJsonAtomic2(join24(diagDir, "stage-metrics.json"), redactedMetrics);
+    const table3 = renderStageSummaryTable(stageMetrics, secrets);
+    if (table3 !== "") {
+      writeFileSync6(join24(diagDir, "stage-summary.md"), `${table3}
+`, "utf8");
+    }
+  };
+  const failClosed = (message) => {
+    writeDiagnosticsSummary();
+    writeOutputs2({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    const safe = redactSecrets(message, secrets);
+    const stageTable = stageMetrics.length > 0 ? renderStageSummaryTable(stageMetrics, secrets) : "";
+    if (stageTable !== "") {
+      writeRunSummary(`## Sandcastle engineer (${roleScope})
+
+${safe}
+
+${stageTable}
+`, { env });
+    }
+    return { exitCode: 1, stdout: `${errorCommand(safe)}${stageTable}`, stderr: `${safe}
+` };
+  };
   if (plan === void 0) {
     return failClosed("Live Engineer requires a validated delivery-plan.json (pass INPUT_PLAN-PATH).");
   }
@@ -94887,6 +95359,39 @@ var runLiveEngineer = async (options) => {
       `${runtime5} is not available for live Engineer: ${info3.error ?? (info3.lines.slice(-1).join("") || "`info` failed")}.`
     );
   }
+  const pullStarted = performance.now();
+  const pullTranscriptPath = diagDir === void 0 ? void 0 : join24(diagDir, transcriptFileName("image-pull", 0));
+  log6(formatGroupStart(`Image pull (${image})`, secrets));
+  const ensured = await ensureContainerImage({
+    runtime: runtime5,
+    image,
+    exec: exec3,
+    hostEnv: env,
+    pullTimeoutMs: DEFAULT_IMAGE_PULL_MS,
+    onLine: (line) => {
+      appendTranscriptLine(pullTranscriptPath, line);
+      log6(formatLiveProgressLine("image-pull", performance.now() - pullStarted, line, secrets));
+    }
+  });
+  stageMetrics.push({
+    stage: "image-pull",
+    label: "image-pull",
+    status: ensured.ok ? "ok" : ensured.timedOut ? "timed-out" : "failed",
+    durationMs: ensured.durationMs,
+    detail: ensured.ok ? ensured.status : ensured.reason
+  });
+  log6(
+    formatLiveProgressLine(
+      "image-pull",
+      ensured.durationMs,
+      ensured.ok ? ensured.status === "present" ? `Image "${image}" already present locally.` : `Pulled image "${image}".` : ensured.reason,
+      secrets
+    )
+  );
+  log6(formatGroupEnd());
+  if (!ensured.ok) {
+    return failClosed(ensured.reason);
+  }
   const workDir = mkdtempSync7(join24(tmpdir9(), "sandcastle-live-engineer-"));
   try {
     const unpacked = await unpackEngineerOrigin({
@@ -94934,24 +95439,180 @@ var runLiveEngineer = async (options) => {
       hostEnv: env,
       ...user === void 0 ? {} : { user }
     });
-    const checkRunner = createContainerCheckRunner({
+    let activeCheckOnLine;
+    const rawCheckRunner = createContainerCheckRunner({
       runtime: runtime5,
       image,
       exec: exec3,
       hostEnv: env,
       resources: effectiveConfig.container.resources,
       selinuxLabel: runtime5 === "podman",
+      onLine: (line) => {
+        activeCheckOnLine?.(line);
+      },
       ...user === void 0 ? {} : { user }
     });
+    let stageSeq = 0;
+    let checkCount = 0;
+    let reviewCount = 0;
+    let fixCount = 0;
+    const checkRunner = async (input) => {
+      stageSeq += 1;
+      checkCount += 1;
+      const label = checkCount === 1 ? "check" : `check #${String(checkCount)}`;
+      const transcriptPath = diagDir === void 0 ? void 0 : join24(diagDir, transcriptFileName("check", stageSeq, checkCount === 1 ? void 0 : String(checkCount)));
+      const started = performance.now();
+      let liveLines = 0;
+      log6(formatGroupStart(`${label} (${checkCommand})`, secrets));
+      activeCheckOnLine = (line) => {
+        appendTranscriptLine(transcriptPath, line);
+        liveLines += 1;
+        if (liveLines <= LIVE_CHECK_LOG_LINE_CAP) {
+          log6(formatLiveProgressLine(label, performance.now() - started, line, secrets));
+        } else if (liveLines === LIVE_CHECK_LOG_LINE_CAP + 1) {
+          log6(formatLiveProgressLine(label, performance.now() - started, "further check output omitted from live log (see diagnostic transcript)", secrets));
+        }
+      };
+      try {
+        const res = await rawCheckRunner(input);
+        const durationMs = performance.now() - started;
+        const status3 = res.timedOut ? "timed-out" : res.exitCode === 0 ? "ok" : "failed";
+        stageMetrics.push({ stage: "check", label, status: status3, durationMs });
+        log6(
+          formatLiveProgressLine(
+            label,
+            durationMs,
+            res.timedOut ? "timed out" : `finished (${status3}, exit=${String(res.exitCode ?? "unknown")})`,
+            secrets
+          )
+        );
+        return res;
+      } finally {
+        activeCheckOnLine = void 0;
+        log6(formatGroupEnd());
+      }
+    };
+    let activeAgentStream;
+    const baseRunAgent = agentRunner(effectiveConfig, sandboxRunner, {
+      onLine: (_request, line) => {
+        const active2 = activeAgentStream;
+        if (active2 === void 0) return;
+        appendTranscriptLine(active2.transcriptPath, line);
+        const progress = extractStreamProgress(active2.harness, line, secrets);
+        if (progress !== void 0) {
+          log6(formatLiveProgressLine(active2.label, performance.now() - active2.started, progress, secrets));
+        }
+      }
+    });
+    const runAgent = async (agentCwd, request2) => {
+      const assignment = assignmentFor(effectiveConfig, request2);
+      const mode = request2.mode ?? "implement";
+      const stageKind = mode === "review" || mode === "fix" || mode === "pr-writer" ? mode : "implement";
+      stageSeq += 1;
+      let label;
+      let suffix;
+      if (stageKind === "review") {
+        reviewCount += 1;
+        label = `review #${String(reviewCount)}`;
+        suffix = String(reviewCount);
+      } else if (stageKind === "fix") {
+        fixCount += 1;
+        label = `fix #${String(fixCount)}`;
+        suffix = String(fixCount);
+      } else {
+        label = stageKind;
+      }
+      const transcriptPath = diagDir === void 0 ? void 0 : join24(diagDir, transcriptFileName(stageKind, stageSeq, suffix));
+      const started = performance.now();
+      log6(formatGroupStart(`${label} (${assignment.harness} / ${assignment.modelId})`, secrets));
+      activeAgentStream = { label, harness: assignment.harness, started, transcriptPath };
+      try {
+        const run6 = await baseRunAgent(agentCwd, request2);
+        const durationMs = performance.now() - started;
+        const limits = request2.limits ?? assignment.limits;
+        const stats = parseStageStats(effectiveConfig, mode, assignment, limits, run6);
+        const status3 = run6.timedOut ? "timed-out" : run6.sandboxFailed === true || run6.exitCode !== void 0 && run6.exitCode !== 0 ? "failed" : "ok";
+        stageMetrics.push({
+          stage: stageKind,
+          label,
+          status: status3,
+          durationMs,
+          harness: assignment.harness,
+          modelId: assignment.modelId,
+          ...stats.turns === void 0 ? {} : { turns: stats.turns },
+          ...stats.usage === void 0 ? {} : { usage: stats.usage }
+        });
+        const costNote = stats.usage?.reportedCostUsd === void 0 ? "" : ` cost=$${stats.usage.reportedCostUsd.toFixed(4)}`;
+        const turnNote = stats.turns === void 0 ? "" : ` turns=${String(stats.turns)}`;
+        log6(
+          formatLiveProgressLine(
+            label,
+            durationMs,
+            `finished (${status3}, ${formatElapsedDuration(durationMs)}${turnNote}${costNote})`,
+            secrets
+          )
+        );
+        return run6;
+      } finally {
+        activeAgentStream = void 0;
+        log6(formatGroupEnd());
+      }
+    };
     const probeDir = await createProbeDir2(workDir);
     const authority = createLiveProofAuthority("live-sandbox-adapter");
-    const probe = createLiveSandboxProbe({
+    let activeProbeStream;
+    const rawProbe = createLiveSandboxProbe({
       repoDir: probeDir,
       config: effectiveConfig,
       runner: sandboxRunner,
       branchPrefix: "probe",
-      authority
+      authority,
+      onLine: (_role, line) => {
+        const active2 = activeProbeStream;
+        if (active2 === void 0) return;
+        appendTranscriptLine(active2.transcriptPath, line);
+        const progress = extractStreamProgress(active2.harness, line, secrets);
+        if (progress !== void 0) {
+          log6(formatLiveProgressLine(active2.label, performance.now() - active2.started, progress, secrets));
+        }
+      }
     });
+    const probe = async (request2) => {
+      const { assignment } = request2;
+      const label = `preflight (${assignment.role})`;
+      const transcriptPath = diagDir === void 0 ? void 0 : join24(diagDir, transcriptFileName("preflight", 0, assignment.role));
+      const started = performance.now();
+      log6(formatGroupStart(`Preflight: ${assignment.role} (${assignment.harness} / ${assignment.modelId})`, secrets));
+      activeProbeStream = { label, harness: assignment.harness, started, transcriptPath };
+      try {
+        const run6 = await rawProbe(request2);
+        const durationMs = performance.now() - started;
+        const stats = parseStageStats(effectiveConfig, "probe", assignment, request2.limits, run6);
+        const status3 = run6.timedOut ? "timed-out" : run6.sandboxFailed === true || run6.exitCode !== void 0 && run6.exitCode !== 0 ? "failed" : "ok";
+        stageMetrics.push({
+          stage: "preflight",
+          label,
+          status: status3,
+          durationMs,
+          harness: assignment.harness,
+          modelId: assignment.modelId,
+          ...stats.turns === void 0 ? {} : { turns: stats.turns },
+          ...stats.usage === void 0 ? {} : { usage: stats.usage }
+        });
+        log6(
+          formatLiveProgressLine(
+            label,
+            durationMs,
+            `finished (${status3}, ${formatElapsedDuration(durationMs)})`,
+            secrets
+          )
+        );
+        return run6;
+      } finally {
+        activeProbeStream = void 0;
+        log6(formatGroupEnd());
+      }
+    };
     const policy = queuePolicyFromConfig(effectiveConfig);
     const tracker = createOfflineTicketTracker(effectiveConfig.tracker.type, plan.repositoryId, ticketContext);
     const noopWriter = {
@@ -94982,7 +95643,7 @@ var runLiveEngineer = async (options) => {
         checkCommand,
         checkLimitMs: effectiveConfig.checks.timeoutMs,
         checkRunner,
-        runAgent: agentRunner(effectiveConfig, sandboxRunner)
+        runAgent
       }), () => {
         fixCyclesRun += 1;
         reportFixCycles();
@@ -95066,8 +95727,9 @@ var runLiveEngineer = async (options) => {
       needs_fix: needsFix ? "true" : "false",
       checkpoint_path: existsSync13(checkpointPath) ? checkpointPath : ""
     });
-    return finishEngineerJob({ result: result2, roleScope, env, secrets, labels: policy.labels });
+    return finishEngineerJob({ result: result2, roleScope, env, secrets, labels: policy.labels, stageMetrics });
   } finally {
+    writeDiagnosticsSummary();
     removeTree(workDir);
   }
 };
@@ -95081,7 +95743,7 @@ var optionalFlag2 = (flag, value2) => value2 === void 0 ? [] : [flag, value2];
 var writeOutputs = (env, outputs) => {
   const outputPath = env.GITHUB_OUTPUT;
   if (outputPath !== void 0 && outputPath.trim() !== "") {
-    appendFileSync6(outputPath, formatGitHubOutputs(outputs), "utf8");
+    appendFileSync7(outputPath, formatGitHubOutputs(outputs), "utf8");
   }
 };
 var writeJsonFile = (filePath, value2) => {
@@ -95563,7 +96225,7 @@ var runRejectedSimulation = async (factory, ticketId, roleScope, priorFixCycles)
   }
   return result2;
 };
-var runEngineerStage = async ({ cwd, env }) => {
+var runEngineerStage = async ({ cwd, env, writeLog }) => {
   const mode = parseMode(actionInput(env, "mode"));
   const provider = parseProvider(actionInput(env, "provider"));
   const roleScope = parseRoleScope(actionInput(env, "role-scope"));
@@ -95571,6 +96233,7 @@ var runEngineerStage = async ({ cwd, env }) => {
   const ticketInput = actionInput(env, "ticket");
   const planPath = actionInput(env, "plan-path");
   const artifactDir = actionInput(env, "artifact-dir");
+  const diagnosticsDir = actionInput(env, "diagnostics-dir");
   const loadedConfig = loadStageConfig(cwd, configPath, artifactDir);
   if (!loadedConfig.ok) return loadedConfig.result;
   const { config: config2 } = loadedConfig;
@@ -95662,6 +96325,8 @@ var runEngineerStage = async ({ cwd, env }) => {
     roleScope,
     ...provider !== void 0 ? { provider } : {},
     ...artifactDir !== void 0 ? { artifactDir } : {},
+    ...diagnosticsDir !== void 0 ? { diagnosticsDir } : {},
+    ...writeLog !== void 0 ? { writeLog } : {},
     writeOutputs: (outputs) => {
       writeOutputs(env, outputs);
     }
@@ -96293,7 +96958,13 @@ var runActionStage = async (context5) => {
 };
 
 // src/action/index.ts
-var result = await runActionStage({ cwd: process.cwd(), env: process.env });
+var result = await runActionStage({
+  cwd: process.cwd(),
+  env: process.env,
+  writeLog: (chunk) => {
+    process.stdout.write(chunk);
+  }
+});
 process.stdout.write(result.stdout);
 process.stderr.write(result.stderr);
 process.exitCode = result.exitCode;
