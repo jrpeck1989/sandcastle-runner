@@ -21,6 +21,8 @@ export interface ContainerExecCall {
   readonly timeoutMs: number;
   /** Sent to the container CLI's standard input. Without it the input is closed. */
   readonly stdin?: string;
+  /** Optional real-time callback invoked for each non-empty stdout/stderr line as it arrives. */
+  readonly onLine?: (line: string) => void;
   /** Cleanup calls set this so they still run after the operator interrupted the run. */
   readonly evenIfInterrupted?: boolean;
 }
@@ -41,6 +43,8 @@ export interface ContainerCheckRunnerOptions {
   readonly hostEnv?: Readonly<Record<string, string | undefined>>;
   /** Injectable command executor so unit tests run without a live Docker/Podman daemon. */
   readonly exec?: ContainerExecFn;
+  /** Optional real-time callback invoked for each non-empty line emitted by the check container. */
+  readonly onLine?: (line: string) => void;
   /** Timeout for forced container removal after check timeout. Defaults to 10s. */
   readonly cleanupTimeoutMs?: number;
 }
@@ -48,10 +52,13 @@ export interface ContainerCheckRunnerOptions {
 const DEFAULT_CLEANUP_TIMEOUT_MS = 10_000;
 
 /** Collects whole lines per stream, so stderr can never split a long JSON line on stdout. */
-const lineCollector = () => {
+const lineCollector = (onLine?: (line: string) => void) => {
   const lines: string[] = [];
   const push = (line: string): void => {
-    if (line.trim() !== "") lines.push(line);
+    if (line.trim() !== "") {
+      lines.push(line);
+      onLine?.(line);
+    }
   };
   const flushes: (() => void)[] = [];
   return {
@@ -80,7 +87,7 @@ const lineCollector = () => {
  * except cleanup.
  */
 export const createContainerCliExec = (interrupt?: AbortSignal): ContainerExecFn =>
-  ({ command, args, env, timeoutMs, stdin, evenIfInterrupted }): Promise<ProcessResult> =>
+  ({ command, args, env, timeoutMs, stdin, onLine, evenIfInterrupted }): Promise<ProcessResult> =>
     new Promise((resolve) => {
       const signal = evenIfInterrupted === true ? undefined : interrupt;
       const interrupted = "the run was interrupted";
@@ -90,7 +97,7 @@ export const createContainerCliExec = (interrupt?: AbortSignal): ContainerExecFn
       }
       // Its own process group, so a terminal Ctrl-C reaches only the orchestrator, which then cleans up.
       const child = spawn(command, [...args], { env: { ...env }, stdio: ["pipe", "pipe", "pipe"], detached: true });
-      const output = lineCollector();
+      const output = lineCollector(onLine);
       let timedOut = false;
       let settled = false;
       const finish = (exitCode: number | undefined, error?: string) => {
@@ -160,12 +167,25 @@ export const createContainerCheckRunner = (options: ContainerCheckRunnerOptions)
     }
 
     const cliEnv = containerCliEnvironment(options.hostEnv ?? process.env);
+    const delivered = { count: 0 };
+    const onLine = options.onLine;
     const result = await exec({
       command: built.runtime,
       args: built.args,
       env: cliEnv,
       timeoutMs,
+      ...(onLine === undefined
+        ? {}
+        : {
+            onLine: (line) => {
+              delivered.count += 1;
+              onLine(line);
+            },
+          }),
     });
+    if (delivered.count === 0 && onLine !== undefined) {
+      for (const line of result.lines) onLine(line);
+    }
 
     if (result.timedOut || (result.exitCode === undefined && result.error !== undefined)) {
       // Killing the CLI client does not always stop the daemon's container; force-remove it by name.

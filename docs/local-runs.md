@@ -10,15 +10,15 @@ Pick one:
 
 ```sh
 # One-off, no install. Works in any repository, Node or not.
-npx -y github:jrpeck1989/sandcastle-runner#<commit-sha> doctor --profile local
+npx -y 'github:jrpeck1989/sandcastle-runner#<commit-sha>' doctor --profile local
 
 # As a dev dependency of a Node project.
-npm install --save-dev github:jrpeck1989/sandcastle-runner#<commit-sha>
+npm install --save-dev 'github:jrpeck1989/sandcastle-runner#<commit-sha>'
 npx sandcastle-runner doctor --profile local
 
 # Globally. `npm install -g github:...` fails to build (npm runs the build with
 # the global flag still set), so pack it first and install the tarball.
-npm pack github:jrpeck1989/sandcastle-runner#<commit-sha>
+npm pack 'github:jrpeck1989/sandcastle-runner#<commit-sha>'
 npm install -g ./sandcastle-runner-*.tgz
 ```
 

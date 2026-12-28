@@ -195,7 +195,11 @@ const releaseAbandonedClaim = async (
 
 /** Exported for tests. */
 export const agentRunner =
-  (config: ResolvedRunnerConfig, runner: SandboxRunner) =>
+  (
+    config: ResolvedRunnerConfig,
+    runner: SandboxRunner,
+    hooks?: { readonly onLine?: (request: AgentRunRequest, line: string) => void },
+  ) =>
   async (cwd: string, request: AgentRunRequest): Promise<AgentRunResult> => {
     const assignment = assignmentFor(config, request);
     const limits = request.limits ?? assignment.limits;
@@ -235,6 +239,7 @@ export const agentRunner =
       },
       prompt: request.prompt,
       limits: { setupMs: SETUP_MS, taskMs: limits.timeoutMs, teardownMs: TEARDOWN_MS },
+      ...(hooks?.onLine === undefined ? {} : { onLine: (line) => hooks.onLine?.(request, line) }),
     });
     return {
       lines: run.lines,

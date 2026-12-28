@@ -678,7 +678,10 @@ describe("fix rounds in the delivery workflow (#20)", () => {
         expect(fixJob?.env).toEqual({ REVIEW_ARTIFACT: review, FIX_ARTIFACT: fix });
         expect(rereviewJob?.env).toEqual({ FIX_ARTIFACT: fix, REREVIEW_ARTIFACT: `engineer-rereview-${String(round)}` });
         expect(artifactSteps(fixJob, "download").map((step) => step.with?.name)).toEqual(["sandcastle-runner-bundle", "${{ env.REVIEW_ARTIFACT }}"]);
-        expect(artifactSteps(fixJob, "upload").map((step) => step.with?.name)).toEqual(["${{ env.FIX_ARTIFACT }}"]);
+        expect(artifactSteps(fixJob, "upload").map((step) => step.with?.name)).toEqual([
+          "${{ env.FIX_ARTIFACT }}",
+          "engineer-diagnostics-${{ github.job }}",
+        ]);
         expect(artifactSteps(rereviewJob, "download").map((step) => step.with?.name)).toEqual(["sandcastle-runner-bundle", "${{ env.FIX_ARTIFACT }}"]);
       }
     }
@@ -699,6 +702,42 @@ describe("fix rounds in the delivery workflow (#20)", () => {
     for (const suffix of ["claude", "codex", "antigravity", "opencode"]) {
       const downloads = artifactSteps(parsed.jobs[`engineer-pr-writer-${suffix}`], "download").map((step) => step.with?.name);
       expect(downloads).toEqual(["sandcastle-runner-bundle", "engineer-approved"]);
+    }
+  });
+
+  it("uploads separate short-retention redacted Engineer diagnostics with always() and never downloads them in Publish, Report, Settle, or Drain", () => {
+    const engineerJobIds = Object.keys(parsed.jobs).filter((id) => id.startsWith("engineer-"));
+    expect(engineerJobIds).toHaveLength(40);
+
+    for (const jobId of engineerJobIds) {
+      const job = parsed.jobs[jobId];
+      const liveSteps = (job?.steps ?? []).filter((step) => step.env?.INPUT_MODE === "live");
+      expect(liveSteps, `${jobId} should have one live step`).toHaveLength(1);
+      expect(liveSteps[0]?.env?.["INPUT_DIAGNOSTICS-DIR"], `${jobId} must use a separate diagnostics dir`).toBe(
+        "${{ runner.temp }}/engineer-diagnostics",
+      );
+      expect(liveSteps[0]?.env?.["INPUT_DIAGNOSTICS-DIR"]).not.toBe(liveSteps[0]?.env?.["INPUT_ARTIFACT-DIR"]);
+
+      const diagUploads = artifactSteps(job, "upload").filter(
+        (step) => typeof step.with?.name === "string" && step.with.name.startsWith("engineer-diagnostics"),
+      );
+      expect(diagUploads, `${jobId} must upload a diagnostics artifact`).toHaveLength(1);
+      expect(diagUploads[0]?.if).toBe("always() && inputs.mode == 'live'");
+      expect(diagUploads[0]?.with?.name).toBe("engineer-diagnostics-${{ github.job }}");
+      expect(diagUploads[0]?.with?.path).toBe("${{ runner.temp }}/engineer-diagnostics");
+      expect(diagUploads[0]?.with?.["if-no-files-found"]).toBe("ignore");
+      const retention = Number(diagUploads[0]?.with?.["retention-days"]);
+      expect(retention).toBeGreaterThanOrEqual(1);
+      expect(retention).toBeLessThanOrEqual(7);
+    }
+
+    // Strict boundary isolation: NO job anywhere in delivery.yml may ever download engineer-diagnostics.
+    for (const [jobId, job] of Object.entries(parsed.jobs)) {
+      const downloads = artifactSteps(job, "download");
+      for (const step of downloads) {
+        const artifactName = typeof step.with?.name === "string" ? step.with.name : "";
+        expect(artifactName, `${jobId} must never download Engineer diagnostic artifacts`).not.toMatch(/diagnostic/i);
+      }
     }
   });
 

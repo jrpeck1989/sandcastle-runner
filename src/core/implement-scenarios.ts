@@ -466,14 +466,27 @@ const describeHandover = (
   ];
 };
 
+export interface DescribeResultOptions {
+  /**
+   * True in split-stage CI (`Engineer` job), where `Plan & Claim` has already
+   * claimed the ticket and `Settle Ticket` will label it blocked and comment.
+   */
+  readonly splitStage?: boolean;
+}
+
 export const describeResult = (
   result: RunTicketResult,
   secrets: readonly string[],
   labels: LabelVocabulary = DEFAULT_LABELS,
+  options: DescribeResultOptions = {},
 ): string[] => {
   if (result.outcome === "refused") {
+    const headline =
+      options.splitStage === true
+        ? `**Refused** at \`${result.stage}\`. The ticket was already claimed by Plan & Claim; Settle Ticket will label it \`${labels.blocked}\` and post a handover comment. No commits were pushed.`
+        : `**Refused** at \`${result.stage}\`, before any claim. Nothing was labelled, commented on, or pushed.`;
     return [
-      `**Refused** at \`${result.stage}\`, before any claim. Nothing was labelled, commented on, or pushed.`,
+      headline,
       "",
       "```text",
       ...result.reasons.map((reason) => fenceSafe(reason, secrets)),

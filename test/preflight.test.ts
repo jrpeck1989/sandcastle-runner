@@ -181,4 +181,135 @@ describe("preflight pipeline", () => {
       failure: "missing-access",
     });
   });
+
+  it("deduplicates identical live probe targets while minting a composite LivePreflightProof covering every role", async () => {
+    const config = makeConfig();
+    const authority = createLiveProofAuthority("live-sandbox-adapter");
+    const probedRoles: string[] = [];
+
+    const report = await runPreflight({
+      mode: "live",
+      config,
+      hostEnv: { SANDCASTLE_CLAUDE_API_KEY: "live-key" },
+      requireVerifiedModels: true,
+      verifyRoleProof: authority.verifyRoleProof,
+      mintPreflightProof: authority.mintPreflightProof,
+      now: () => "2026-12-28T00:00:00.000Z",
+      probe: (req) => {
+        probedRoles.push(req.assignment.role);
+        return Promise.resolve({
+          lines: [
+            JSON.stringify({ type: "system", subtype: "init", claude_code_version: "2.1.345" }),
+            JSON.stringify({ type: "assistant", message: { model: req.assignment.modelId } }),
+            JSON.stringify({ type: "result", subtype: "success", is_error: false, result: PROBE_ANSWER }),
+          ],
+          exitCode: 0,
+          timedOut: false,
+          liveProof: authority.mintRoleProof({
+            role: req.assignment.role,
+            harness: req.assignment.harness,
+            modelId: req.assignment.modelId,
+            issuedAt: "2026-12-28T00:00:00.000Z",
+          }),
+        });
+      },
+    });
+
+    expect(report.ready).toBe(true);
+    // `implement` and `fix` share the exact same (claude-code, claude-opus-5-5, api-key, no effort) target -> 3 probes, not 4.
+    expect(probedRoles).toEqual(["implement", "review", "pr-writer"]);
+    expect(report.roles.map((r) => r.role)).toEqual(["implement", "review", "fix", "pr-writer"]);
+    expect(report.roles.find((r) => r.role === "fix")).toMatchObject({
+      status: "pass",
+      source: "live",
+      deduplicatedFrom: "implement",
+    });
+    expect(authority.verifyPreflightProof(report.liveProof)?.roles.map((r) => r.role)).toEqual([
+      "implement",
+      "review",
+      "fix",
+      "pr-writer",
+    ]);
+  });
+
+  it("does not deduplicate live probes when effort or container overrides differ, and propagates primary failures", async () => {
+    const configWithDifferentEffort = makeConfig({
+      roles: {
+        implement: { preset: "claude-opus", effort: "medium" },
+        fix: { preset: "claude-opus", effort: "high" },
+        review: { preset: "claude-fable" },
+      },
+    });
+    const authority = createLiveProofAuthority("live-sandbox-adapter");
+    const probedEffortRoles: string[] = [];
+
+    const effortReport = await runPreflight({
+      mode: "live",
+      config: configWithDifferentEffort,
+      hostEnv: { SANDCASTLE_CLAUDE_API_KEY: "live-key" },
+      requireVerifiedModels: true,
+      verifyRoleProof: authority.verifyRoleProof,
+      mintPreflightProof: authority.mintPreflightProof,
+      probe: (req) => {
+        probedEffortRoles.push(req.assignment.role);
+        return Promise.resolve({
+          lines: [
+            JSON.stringify({ type: "system", subtype: "init", claude_code_version: "2.1.345" }),
+            JSON.stringify({ type: "assistant", message: { model: req.assignment.modelId } }),
+            JSON.stringify({ type: "result", subtype: "success", is_error: false, result: PROBE_ANSWER }),
+          ],
+          exitCode: 0,
+          timedOut: false,
+          liveProof: authority.mintRoleProof({
+            role: req.assignment.role,
+            harness: req.assignment.harness,
+            modelId: req.assignment.modelId,
+            issuedAt: "2026-12-28T00:00:00.000Z",
+          }),
+        });
+      },
+    });
+    expect(effortReport.ready).toBe(true);
+    expect(probedEffortRoles).toEqual(["implement", "review", "fix", "pr-writer"]);
+
+    // Propagates primary failure to deduplicated role without spinning up a second container.
+    const defaultConfig = makeConfig();
+    const failedProbeRoles: string[] = [];
+    const failReport = await runPreflight({
+      mode: "live",
+      config: defaultConfig,
+      hostEnv: { SANDCASTLE_CLAUDE_API_KEY: "live-key" },
+      requireVerifiedModels: true,
+      verifyRoleProof: authority.verifyRoleProof,
+      mintPreflightProof: authority.mintPreflightProof,
+      probe: (req) => {
+        failedProbeRoles.push(req.assignment.role);
+        if (req.assignment.role === "implement") {
+          return Promise.resolve({ lines: [], exitCode: undefined, timedOut: true });
+        }
+        return Promise.resolve({
+          lines: [
+            JSON.stringify({ type: "system", subtype: "init", claude_code_version: "2.1.345" }),
+            JSON.stringify({ type: "assistant", message: { model: req.assignment.modelId } }),
+            JSON.stringify({ type: "result", subtype: "success", is_error: false, result: PROBE_ANSWER }),
+          ],
+          exitCode: 0,
+          timedOut: false,
+          liveProof: authority.mintRoleProof({
+            role: req.assignment.role,
+            harness: req.assignment.harness,
+            modelId: req.assignment.modelId,
+            issuedAt: "2026-12-28T00:00:00.000Z",
+          }),
+        });
+      },
+    });
+    expect(failReport.ready).toBe(false);
+    expect(failedProbeRoles).toEqual(["implement", "review", "pr-writer"]);
+    expect(failReport.roles.find((r) => r.role === "fix")).toMatchObject({
+      status: "fail",
+      failure: "timeout",
+      deduplicatedFrom: "implement",
+    });
+  });
 });
