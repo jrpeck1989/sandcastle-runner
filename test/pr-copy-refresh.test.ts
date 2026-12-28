@@ -16,7 +16,6 @@ const contextFor = ({ base, head }: typeof OLD, overrides: Partial<Deterministic
   branch: "factory/issue-42",
   base: { branch: "main", sha: base },
   headSha: head,
-  newCommits: 1,
   diff: { baseBranch: "main", baseSha: base, headSha: head, diffStat: " src/a.ts | 5 +++++", diff: "", changedFiles: ["src/a.ts"], commitMessages: ["Greet"] },
   checkCommand: "npm run check",
   check: { status: "passed" },
