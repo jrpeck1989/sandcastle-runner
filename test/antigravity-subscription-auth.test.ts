@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { antigravityAdapter } from "../src/adapters/antigravity.ts";
 import { withSubscriptionAuth } from "../src/adapters/antigravity-subscription-auth.ts";
+import { shellQuote } from "../src/adapters/shell-quote.ts";
 import { readAntigravityRun } from "../src/core/antigravity-stream.ts";
 import { classifyHarnessErrorText } from "../src/core/harness-runner.ts";
 import { antigravitySignIn, base64 } from "./helpers/antigravity-sign-in.ts";
@@ -31,13 +32,19 @@ describe("withSubscriptionAuth", () => {
       encoding: "utf8",
     });
 
+  // Node reads the modes because `stat` takes different options on Linux and macOS.
+  const PRINT_MODES_AND_SIZES = `for (const file of process.argv.slice(1)) {
+    const { mode, size } = require("node:fs").statSync(file);
+    console.log((mode & 0o777).toString(8), size);
+  }`;
+
   /** What `agy` would see, one line each: both files' modes and sizes, the variable, and the umask. */
   const INSPECT = [
-    `stat -c '%a %s' "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"`,
-    `stat -c '%a %s' "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified-session"`,
+    'agy_file="$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"',
+    `${shellQuote(process.execPath)} -e ${shellQuote(PRINT_MODES_AND_SIZES)} "$agy_file" "$agy_file-session"`,
     `echo "\${${ENV_VAR}-unset}"`,
     "umask",
-    `cat "$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"`,
+    'cat "$agy_file"',
   ].join("\n");
 
   it.each([
