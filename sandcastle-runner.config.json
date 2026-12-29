@@ -5,5 +5,10 @@
     "fix": { "preset": "claude-opus", "credentialMode": "subscription" },
     "review": { "preset": "claude-fable", "credentialMode": "subscription" }
   },
-  "registry": { "harnesses": { "codex": { "defaultCredentialMode": "subscription" } } }
+  "registry": {
+    "harnesses": {
+      "antigravity": { "defaultCredentialMode": "subscription" },
+      "codex": { "defaultCredentialMode": "subscription" }
+    }
+  }
 }
