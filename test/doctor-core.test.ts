@@ -415,8 +415,13 @@ describe("runDoctorAudit (pure core)", () => {
     expect(unavailable.ok).toBe(false);
     expect(unavailable.findings.some((f) => f.code === "DOCTOR_CONTAINER_RUNTIME_UNAVAILABLE" && f.status === "fail")).toBe(true);
 
+    const { configLoadResult: noImageConfig, rawConfigText: noImageRaw } = makeValidConfigResult({
+      container: { runtime: "docker" },
+    });
     const rootDockerfile = runDoctorAudit(
       makeHealthyInput({
+        configLoadResult: noImageConfig,
+        rawConfigText: noImageRaw,
         dockerfile: {
           path: ".sandcastle/Dockerfile",
           content: "FROM node:24-slim\nUSER root\nENTRYPOINT [\"sleep\", \"infinity\"]\n",
@@ -426,6 +431,19 @@ describe("runDoctorAudit (pure core)", () => {
     expect(rootDockerfile.ok).toBe(false);
     expect(rootDockerfile.findings.some((f) => f.code === "DOCTOR_DOCKERFILE_ROOT_USER" && f.status === "fail")).toBe(true);
     expect(rootDockerfile.findings.some((f) => f.code === "DOCTOR_DOCKERFILE_NO_HARNESS_BINARIES" && f.status === "warn")).toBe(true);
+
+    // When container.image explicitly points to a custom prebuilt image (e.g. GHCR),
+    // do not warn with DOCTOR_DOCKERFILE_NO_HARNESS_BINARIES on .sandcastle/Dockerfile.
+    const prebuiltWithDockerfile = runDoctorAudit(
+      makeHealthyInput({
+        dockerfile: {
+          path: ".sandcastle/Dockerfile",
+          content: "FROM node:24-slim\nUSER 1000:1000\nENTRYPOINT [\"sleep\", \"infinity\"]\n",
+        },
+      }),
+    );
+    expect(prebuiltWithDockerfile.ok).toBe(true);
+    expect(prebuiltWithDockerfile.findings.some((f) => f.code === "DOCTOR_DOCKERFILE_NO_HARNESS_BINARIES")).toBe(false);
 
     const { configLoadResult: looseContainer, rawConfigText: looseRaw } = makeValidConfigResult({
       container: {

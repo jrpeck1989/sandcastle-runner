@@ -32,6 +32,8 @@ import {
   GITHUB_PR_TITLE_LIMIT,
   type GeneratedPrCopy,
 } from "./pr-copywriter.ts";
+import { refreshRunnerOwnedCopy } from "./pr-copy-refresh.ts";
+import { sha256Hex } from "./pinned-skills.ts";
 import { isPositiveInteger, shortSha } from "./primitives.ts";
 import { redactSecrets } from "./redaction.ts";
 import { validateReviewApproval, type ApprovedReviewEvidence } from "./review-verdict.ts";
@@ -98,6 +100,18 @@ export type PullRequestPublicationPlan =
   | { readonly action: "update"; readonly pull: PublishedPullRequest }
   | { readonly action: "refuse"; readonly code: PublishRefusalCode; readonly detail: string };
 
+const openPullsFor = (
+  pulls: readonly PublishedPullRequest[],
+  { headBranch, repositoryId }: Pick<ExpectedPullState, "headBranch" | "repositoryId">,
+): readonly PublishedPullRequest[] =>
+  pulls.filter(
+    (pr) =>
+      pr.state === "open" &&
+      !pr.merged &&
+      pr.headRef === headBranch &&
+      (pr.headRepo === null || pr.headRepo.toLowerCase() === repositoryId.toLowerCase()),
+  );
+
 /**
  * Pure idempotent PR publication planner. Reuses or updates a single exact
  * matching open PR on `(headBranch, baseBranch, baseSha, headSha)` and refuses
@@ -107,14 +121,7 @@ export const planPullRequestPublication = (
   existingPulls: readonly PublishedPullRequest[],
   expected: ExpectedPullState,
 ): PullRequestPublicationPlan => {
-  const normalizedRepo = expected.repositoryId.toLowerCase();
-  const matchingOpen = existingPulls.filter(
-    (pr) =>
-      pr.state === "open" &&
-      !pr.merged &&
-      pr.headRef === expected.headBranch &&
-      (pr.headRepo === null || pr.headRepo.toLowerCase() === normalizedRepo),
-  );
+  const matchingOpen = openPullsFor(existingPulls, expected);
 
   if (matchingOpen.length === 0) {
     return { action: "create" };
@@ -167,6 +174,11 @@ export interface PublishApprovedPrInput {
   readonly policyDigest?: string;
   readonly approval: ApprovedReviewEvidence;
   readonly prCopy: Pick<GeneratedPrCopy, "title" | "body">;
+  /**
+   * Keeps the title and description of a PR that is already open, and takes only
+   * the runner-owned evidence from `prCopy`. Without an open PR, `prCopy` is used whole.
+   */
+  readonly keepExistingCopy?: boolean;
   /** Must be true when local git verified ancestry, or verified via `publisher.isAncestor` when omitted. */
   readonly ancestryVerified?: boolean;
   /** Always defaults to false; requesting true is rejected unless explicitly unsupported. */
@@ -180,6 +192,8 @@ export type PublishApprovedPrResult =
       readonly action: "created" | "updated" | "reused";
       readonly pull: PublishedPullRequest;
       readonly autoMerge: false;
+      /** Copy the PR has now, set when `keepExistingCopy` kept what was there. */
+      readonly keptCopy?: Pick<GeneratedPrCopy, "title" | "body" | "bodyDigest">;
     }
   | {
       readonly ok: false;
@@ -314,22 +328,39 @@ export const publishApprovedPullRequest = async (input: PublishApprovedPrInput):
     }
 
     const existingPulls = await input.publisher.findOpenPullRequests(input.branch);
+    // Read right before the write, so an edit a person made during the run is kept. The safety checks above
+    // cover all the runner adds. Closing keywords in the kept text are a person's own choice and stay as they are.
+    const [live] =
+      input.keepExistingCopy === true
+        ? openPullsFor(existingPulls, { headBranch: input.branch, repositoryId: input.repositoryId })
+        : [];
+    const title = live?.title ?? safeTitle;
+    const body = live === undefined ? safeBody : refreshRunnerOwnedCopy({ liveBody: live.body, runnerBody: safeBody });
     const plan = planPullRequestPublication(existingPulls, {
       repositoryId: input.repositoryId,
       headBranch: input.branch,
       baseBranch: input.base.branch,
       baseSha: input.base.sha,
       headSha: input.headSha,
-      title: safeTitle,
-      body: safeBody,
+      title,
+      body,
     });
+    const keptCopy = live === undefined ? {} : { keptCopy: { title, body, bodyDigest: sha256Hex(body) } };
 
     if (plan.action === "refuse") {
       return { ok: false, code: plan.code, detail: plan.detail };
     }
 
     if (plan.action === "reuse") {
-      return { ok: true, action: "reused", pull: plan.pull, autoMerge: false };
+      return { ok: true, action: "reused", pull: plan.pull, autoMerge: false, ...keptCopy };
+    }
+
+    if (live !== undefined && body.length > GITHUB_PR_BODY_LIMIT) {
+      return {
+        ok: false,
+        code: "body-too-large",
+        detail: `the description of PR #${String(live.number)} is too long to add the review evidence (${String(body.length)} characters, limit ${String(GITHUB_PR_BODY_LIMIT)}); shorten it, then hand the ticket back`,
+      };
     }
 
     const pull =
@@ -342,8 +373,8 @@ export const publishApprovedPullRequest = async (input: PublishApprovedPrInput):
             draft: false,
           })
         : await input.publisher.updatePullRequest(plan.pull.number, {
-            title: safeTitle,
-            body: safeBody,
+            title,
+            body,
           });
 
     // Post-write SHA verification: catch a concurrent push race during create/update.
@@ -367,6 +398,7 @@ export const publishApprovedPullRequest = async (input: PublishApprovedPrInput):
       action: plan.action === "create" ? "created" : "updated",
       pull,
       autoMerge: false,
+      ...keptCopy,
     };
   } catch (error) {
     return {

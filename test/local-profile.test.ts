@@ -164,11 +164,11 @@ describe.concurrent("run --profile local", () => {
       expect(await world.project.remoteTip(parsed.branch)).toBe(parsed.pull.headSha);
       expect(readFileSync(world.ticketFile, "utf8")).toContain("awaiting-human");
 
-      // Four probes (implement, review, fix, pr-writer), one implementation, one check, one review, one pr-writer: all in the chosen runtime and image.
+      // Three deduplicated probes (implement+fix, review, pr-writer), one implementation, one check, one review, one pr-writer: all in the chosen runtime and image.
       const containers = world.runtime.containers();
       expect(new Set(containers.map(({ runtime }) => runtime))).toEqual(new Set([runtimeName]));
       expect(new Set(containers.map(({ image }) => image))).toEqual(new Set(["sandbox:test"]));
-      expect(containers).toHaveLength(8);
+      expect(containers).toHaveLength(7);
 
       // A container never gets a GitHub credential, nor does the container CLI.
       for (const { envNames, cliSecretNames } of containers) {
@@ -196,11 +196,11 @@ describe.concurrent("run --profile local", () => {
     const extraMounts = world.runtime
       .containers()
       .map(({ volumes }) => volumes.filter((volume) => volume.includes(":/opt/")));
-    // Probes run implement, review, fix, pr-writer; then the work, the check (which gets no host mounts), the review, and the pr-writer.
+    // Probes run implement, review, pr-writer (fix shares implement's target); then the work, the check (which gets no host mounts), the review, and the pr-writer.
     const cache = [`${home}/cache:/opt/cache:ro`];
     const rules = [`${home}/real-rules:/opt/rules:ro`];
-    expect(extraMounts.filter(({ length }) => length > 0).sort()).toEqual([cache, cache, cache, cache, cache, rules, rules]);
-    expect(extraMounts).toHaveLength(8);
+    expect(extraMounts.filter(({ length }) => length > 0).sort()).toEqual([cache, cache, cache, cache, rules, rules]);
+    expect(extraMounts).toHaveLength(7);
   }, 60_000);
 
   const ledgerCommands = (file: string) => ({ enabled: true, beginCommand: `cat >> '${file}'; echo >> '${file}'`, endCommand: `cat >> '${file}'; echo >> '${file}'` });
@@ -233,10 +233,10 @@ describe.concurrent("run --profile local", () => {
       runId: begin?.runId,
       outcome: "published",
       artifacts: { pullRequest: { number: 41, action: "created" } },
-      // Seven model calls (4 probes + implement + review + pr-writer) at 100 in, 20 out, 5 cached, and $0.25 each.
+      // Six model calls (3 deduplicated probes + implement + review + pr-writer) at 100 in, 20 out, 5 cached, and $0.25 each.
       usage: {
-        totals: { invocations: 7, totalTokens: 875, reportedCostUsd: 1.75, costComplete: true },
-        byHarness: [{ harness: "claude-code", invocations: 7 }],
+        totals: { invocations: 6, totalTokens: 750, reportedCostUsd: 1.5, costComplete: true },
+        byHarness: [{ harness: "claude-code", invocations: 6 }],
       },
     });
   }, 60_000);

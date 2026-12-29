@@ -67,12 +67,15 @@ export const collectRedactableValues = ({
   return [...values];
 };
 
+/** Removes terminal colour and cursor escape sequences. */
+export const stripAnsi = (text: string): string => text.replace(ANSI, "");
+
 /**
  * Strips ANSI colour codes and redacts known secrets (longest-first literal
  * replacement) plus known provider token shapes without truncating.
  */
 export const redactSecrets = (text: string, secrets: readonly string[]): string => {
-  let out = text.replace(ANSI, "");
+  let out = stripAnsi(text);
   const all = secrets.flatMap((value) => [value, ...antigravityTokensWithin(value)]);
   const uniqueSecrets = [...new Set(all.filter((value) => value.trim().length >= MIN_SECRET_LENGTH))].sort(
     (a, b) => b.length - a.length,

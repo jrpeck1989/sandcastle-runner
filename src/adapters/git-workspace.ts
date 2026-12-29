@@ -688,19 +688,18 @@ const session = (ctx: SessionContext): WorkSession => {
         git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--stat", "--no-ext-diff", "--no-textconv", range], inRepo),
         git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--name-only", "-z", "--no-ext-diff", "--no-textconv", range], inRepo),
         git([...ORCHESTRATOR_GIT_FLAGS, "diff", "--no-ext-diff", "--no-textconv", range], inRepo),
-        gitTry([...ORCHESTRATOR_GIT_FLAGS, "log", "--reverse", "--format=%B%x00", range], inRepo),
+        git([...ORCHESTRATOR_GIT_FLAGS, "log", "--reverse", "--format=%B%x00", range], inRepo),
       ]);
       const changedFiles = namesRaw
         .split("\0")
         .filter((entry) => entry !== "")
         .sort();
-      const commitMessages =
-        logRaw.code === 0
-          ? logRaw.stdout
-              .split("\0")
-              .map((entry) => entry.trim())
-              .filter((entry) => entry !== "" && parseBaseRecord(entry) === null)
-          : [];
+      // Every message ends in NUL, so only the entry after the last one is not a commit.
+      const commitMessages = logRaw
+        .split("\0")
+        .slice(0, -1)
+        .map((entry) => entry.trim() || "(no commit message)")
+        .filter((entry) => parseBaseRecord(entry) === null);
       return {
         baseBranch: base.branch,
         baseSha: base.sha,

@@ -60,7 +60,7 @@ on:
         required: false
         default: sandcastle-runner.config.json
       issue:
-        description: Optional explicit ticket identifier (blank picks next eligible ticket)
+        description: Optional explicit ticket identifier (disables autoDrain; leave blank to pick the next eligible ticket or drain the queue)
         type: string
         required: false
         default: ""
@@ -345,6 +345,7 @@ jobs:
           INPUT_PROVIDER: claude-code
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
           SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
@@ -359,6 +360,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-codex:
     name: Engineer (Codex single-provider)
@@ -406,6 +415,7 @@ jobs:
           INPUT_PROVIDER: codex
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
           SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
@@ -420,6 +430,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-antigravity:
     name: Engineer (Antigravity single-provider)
@@ -467,6 +485,7 @@ jobs:
           INPUT_PROVIDER: antigravity
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
           SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN }}
@@ -481,6 +500,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-opencode:
     name: Engineer (OpenCode single-provider)
@@ -528,6 +555,7 @@ jobs:
           INPUT_PROVIDER: opencode
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
@@ -541,6 +569,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   # ============================================================================
   # Job 2B: Provider-Separated Engineer Stages (ZERO GitHub credentials)
@@ -593,6 +629,7 @@ jobs:
           INPUT_PROVIDER: claude-code
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
           SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
@@ -602,6 +639,14 @@ jobs:
           name: engineer-implement
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-implement-codex:
     name: Engineer Implement (Codex)
@@ -644,6 +689,7 @@ jobs:
           INPUT_PROVIDER: codex
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
           SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
@@ -653,6 +699,14 @@ jobs:
           name: engineer-implement
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-implement-antigravity:
     name: Engineer Implement (Antigravity)
@@ -695,6 +749,7 @@ jobs:
           INPUT_PROVIDER: antigravity
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
           SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN }}
@@ -704,6 +759,14 @@ jobs:
           name: engineer-implement
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-implement-opencode:
     name: Engineer Implement (OpenCode)
@@ -746,6 +809,7 @@ jobs:
           INPUT_PROVIDER: opencode
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
@@ -754,6 +818,14 @@ jobs:
           name: engineer-implement
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-review-claude:
     name: Engineer Review (Claude)
@@ -814,6 +886,7 @@ jobs:
           INPUT_PROVIDER: claude-code
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
           SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
@@ -843,6 +916,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-review-codex:
     name: Engineer Review (Codex)
@@ -903,6 +984,7 @@ jobs:
           INPUT_PROVIDER: codex
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
           SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
@@ -932,6 +1014,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-review-antigravity:
     name: Engineer Review (Antigravity)
@@ -992,6 +1082,7 @@ jobs:
           INPUT_PROVIDER: antigravity
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
           SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN }}
@@ -1021,6 +1112,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-review-opencode:
     name: Engineer Review (OpenCode)
@@ -1081,6 +1180,7 @@ jobs:
           INPUT_PROVIDER: opencode
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
@@ -1109,6 +1209,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   # Fix rounds. Every job of every round is spelled out with its provider, `needs`,
   # and conditions. Only the step lists, which hold the one provider credential, are
@@ -1174,6 +1282,7 @@ jobs:
           INPUT_PROVIDER: claude-code
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
           SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
@@ -1183,6 +1292,14 @@ jobs:
           name: ${{ env.FIX_ARTIFACT }}
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-fix-codex:
     name: Engineer Fix (Codex)
@@ -1243,6 +1360,7 @@ jobs:
           INPUT_PROVIDER: codex
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
           SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
@@ -1252,6 +1370,14 @@ jobs:
           name: ${{ env.FIX_ARTIFACT }}
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-fix-antigravity:
     name: Engineer Fix (Antigravity)
@@ -1312,6 +1438,7 @@ jobs:
           INPUT_PROVIDER: antigravity
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
           SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN }}
@@ -1321,6 +1448,14 @@ jobs:
           name: ${{ env.FIX_ARTIFACT }}
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-fix-opencode:
     name: Engineer Fix (OpenCode)
@@ -1381,6 +1516,7 @@ jobs:
           INPUT_PROVIDER: opencode
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
@@ -1389,6 +1525,14 @@ jobs:
           name: ${{ env.FIX_ARTIFACT }}
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-rereview-claude:
     name: Engineer Re-review (Claude)
@@ -1451,6 +1595,7 @@ jobs:
           INPUT_PROVIDER: claude-code
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
           SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
@@ -1481,6 +1626,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-rereview-codex:
     name: Engineer Re-review (Codex)
@@ -1543,6 +1696,7 @@ jobs:
           INPUT_PROVIDER: codex
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
           SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
@@ -1573,6 +1727,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-rereview-antigravity:
     name: Engineer Re-review (Antigravity)
@@ -1635,6 +1797,7 @@ jobs:
           INPUT_PROVIDER: antigravity
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
           SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN }}
@@ -1665,6 +1828,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-rereview-opencode:
     name: Engineer Re-review (OpenCode)
@@ -1727,6 +1898,7 @@ jobs:
           INPUT_PROVIDER: opencode
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
@@ -1756,6 +1928,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   # Fix round 2: starts only when re-review 1 asked for another fix. Same steps as round 1.
   engineer-fix-2-claude:
@@ -2321,6 +2501,7 @@ jobs:
           INPUT_PROVIDER: claude-code
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CLAUDE_API_KEY: ${{ secrets.SANDCASTLE_CLAUDE_API_KEY }}
           SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CLAUDE_SUBSCRIPTION_TOKEN }}
@@ -2330,6 +2511,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-pr-writer-codex:
     name: Engineer PR Copywriter (Codex)
@@ -2421,6 +2610,7 @@ jobs:
           INPUT_PROVIDER: codex
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_CODEX_API_KEY: ${{ secrets.SANDCASTLE_CODEX_API_KEY }}
           SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN }}
@@ -2430,6 +2620,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-pr-writer-antigravity:
     name: Engineer PR Copywriter (Antigravity)
@@ -2521,6 +2719,7 @@ jobs:
           INPUT_PROVIDER: antigravity
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
           SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN }}
@@ -2530,6 +2729,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   engineer-pr-writer-opencode:
     name: Engineer PR Copywriter (OpenCode)
@@ -2621,6 +2828,7 @@ jobs:
           INPUT_PROVIDER: opencode
           INPUT_PLAN-PATH: ${{ runner.temp }}/engineer-artifacts/delivery-plan.json
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
+          INPUT_DIAGNOSTICS-DIR: ${{ runner.temp }}/engineer-diagnostics
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_OPENROUTER_API_KEY: ${{ secrets.SANDCASTLE_OPENROUTER_API_KEY }}
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
@@ -2629,6 +2837,14 @@ jobs:
           name: engineer-output
           path: ${{ runner.temp }}/engineer-artifacts
           retention-days: 1
+      - name: Upload redacted Engineer diagnostics
+        if: always() && inputs.mode == 'live'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: engineer-diagnostics-${{ github.job }}
+          path: ${{ runner.temp }}/engineer-diagnostics
+          retention-days: 3
+          if-no-files-found: ignore
 
   # ============================================================================
   # Job 3: Publish (trusted release code only; Contents + PR + Issues write, NEVER Checks)

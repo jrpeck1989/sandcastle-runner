@@ -15,19 +15,27 @@
  *   `review-record.json` into `artifact-dir` for downstream stages (`Publish`).
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
-import { createContainerSandboxRunner, hostContainerUser } from "../adapters/agent-container.ts";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import {
+  createContainerSandboxRunner,
+  DEFAULT_IMAGE_PULL_MS,
+  ensureContainerImage,
+  hostContainerUser,
+} from "../adapters/agent-container.ts";
 import { exportCandidateBundle, unpackEngineerOrigin } from "../adapters/candidate-bundle.ts";
 import { createContainerCheckRunner, createContainerCliExec } from "../adapters/check-container.ts";
 import { disableRepoAutoMaintenance, git, gitTry } from "../adapters/git.ts";
 import { gitWorkspace, ORCHESTRATOR_GIT_FLAGS } from "../adapters/git-workspace.ts";
+import { BUILTIN_HARNESS_ADAPTERS } from "../adapters/harness-adapters.ts";
 import { agentRunner } from "../adapters/local-profile.ts";
 import { createLiveSandboxProbe } from "../adapters/preflight-probes.ts";
 import { removeTree } from "../adapters/remove-tree.ts";
 import { loadBundledSkills } from "../adapters/skills-loader.ts";
+import { assignmentFor } from "../adapters/usage-recorder.ts";
 import type { CliResult } from "../cli/index.ts";
+import { writeRunSummary } from "../cli/run-output.ts";
 import {
   checkProviderMatchesScope,
   errorCommand,
@@ -48,8 +56,22 @@ import { brandLiveWriter, validateParentSpecification } from "../core/claim-gate
 import type { ResolvedRunnerConfig } from "../core/config-schema.ts";
 import { allProviderCredentialNames } from "../core/credential-guard.ts";
 import { runTicket, type RunTicketResult } from "../core/delivery-engine.ts";
+import {
+  extractStreamProgress,
+  formatElapsedDuration,
+  formatGroupEnd,
+  formatGroupStart,
+  formatJsonlTranscriptLine,
+  formatLiveProgressLine,
+  renderStageSummaryTable,
+  transcriptFileName,
+  type EngineerStageKind,
+  type EngineerStageMetric,
+} from "../core/engineer-observability.ts";
 import { checkSandboxEnvFile } from "../core/env-guard.ts";
-import type { HarnessId } from "../core/harness-registry.ts";
+import type { AgentRunResult, CheckCommandRunner } from "../core/git-workspace-port.ts";
+import type { ExecutionLimits, HarnessId, ResolvedRoleAssignment } from "../core/harness-registry.ts";
+import type { HarnessInvocationMode, HarnessUsage } from "../core/harness-runner.ts";
 import {
   DEFAULT_QUEUE_POLICY,
   queuePolicyFromConfig,
@@ -60,6 +82,7 @@ import {
 } from "../core/issue-tracker.ts";
 import { liveHostEnvForHarnesses } from "../core/live-preflight.ts";
 import { createLiveProofAuthority } from "../core/live-proof.ts";
+import type { ProbeFn } from "../core/preflight.ts";
 import { loaded } from "../core/pull-evidence.ts";
 import { redactSecrets, secretValuesFrom } from "../core/redaction.ts";
 import type { ReviewRecord } from "../core/review-verdict.ts";
@@ -71,6 +94,7 @@ import { finishEngineerJob } from "./engineer-result.ts";
 type HostEnv = Readonly<Record<string, string | undefined>>;
 
 const RUNTIME_QUERY_MS = 20_000;
+const LIVE_CHECK_LOG_LINE_CAP = 200;
 
 export interface LiveEngineerOptions {
   readonly cwd: string;
@@ -80,6 +104,10 @@ export interface LiveEngineerOptions {
   readonly roleScope: EngineerRoleScope;
   readonly provider?: HarnessId;
   readonly artifactDir?: string;
+  /** Separate directory for secret-redacted diagnostic transcripts (never read by downstream jobs). */
+  readonly diagnosticsDir?: string;
+  /** Optional real-time log sink for live progress lines and `::group::` markers. */
+  readonly writeLog?: (chunk: string) => void;
   readonly writeOutputs: (outputs: Readonly<Record<string, string>>) => void;
 }
 
@@ -178,6 +206,49 @@ const createProbeDir = async (workDir: string): Promise<string> => {
 const redactJson = <T>(value: T, secrets: readonly string[]): T =>
   JSON.parse(redactSecrets(JSON.stringify(value), secrets)) as T;
 
+const isOverlappingPath = (left: string, right: string): boolean => {
+  const a = resolve(left);
+  const b = resolve(right);
+  if (a === b) return true;
+  const relA = relative(a, b);
+  const relB = relative(b, a);
+  return (
+    (relA !== "" && !relA.startsWith("..") && !isAbsolute(relA)) ||
+    (relB !== "" && !relB.startsWith("..") && !isAbsolute(relB))
+  );
+};
+
+const parseStageStats = (
+  config: ResolvedRunnerConfig,
+  stage: HarnessInvocationMode,
+  assignment: ResolvedRoleAssignment,
+  limits: ExecutionLimits,
+  run: Pick<AgentRunResult, "lines" | "exitCode" | "timedOut">,
+): { readonly turns?: number; readonly usage?: HarnessUsage } => {
+  try {
+    const parsed = BUILTIN_HARNESS_ADAPTERS[assignment.harness].parseOutput(
+      { lines: run.lines, exitCode: run.exitCode, timedOut: run.timedOut },
+      {
+        harness: assignment.harness,
+        mode: stage,
+        modelId: assignment.modelId,
+        prompt: "",
+        credentialMode: assignment.credentialMode,
+        env: {},
+        limits,
+        verifyAnsweringModel: false,
+        registry: config.registry,
+      },
+    );
+    return {
+      ...(parsed.evidence.turns === undefined ? {} : { turns: parsed.evidence.turns }),
+      ...(parsed.usage === undefined ? {} : { usage: parsed.usage }),
+    };
+  } catch {
+    return {};
+  }
+};
+
 const extractCheckOutcome = (result: RunTicketResult): CheckOutcome | undefined => {
   if (result.outcome === "refused") return undefined;
   return result.check ?? undefined;
@@ -206,8 +277,15 @@ const extractReviewRecord = (result: RunTicketResult, config: ResolvedRunnerConf
 
 /** Executes the live Engineer stage inside hardened containers with zero GitHub credentials. */
 export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<CliResult> => {
-  const { cwd, env, config, plan, roleScope, provider, artifactDir, writeOutputs } = options;
+  const { cwd, env, config, plan, roleScope, provider, artifactDir, diagnosticsDir, writeLog, writeOutputs } = options;
   const secrets = secretValuesFrom(env);
+  const stageMetrics: EngineerStageMetric[] = [];
+  const recordStage = (metric: EngineerStageMetric): void => {
+    stageMetrics.push({ ...metric, durationMs: Math.round(metric.durationMs) });
+  };
+  const log = (chunk: string): void => {
+    writeLog?.(chunk);
+  };
 
   // Reported before each fix starts, so Drain counts a cycle even if this job dies during it.
   let fixCyclesRun = 0;
@@ -216,16 +294,51 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
   };
   reportFixCycles();
 
-  const failClosed = (message: string): CliResult => {
-    writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
-    const safe = redactSecrets(message, secrets);
-    return { exitCode: 1, stdout: errorCommand(safe), stderr: `${safe}\n` };
-  };
-
   if (artifactDir === undefined || artifactDir.trim() === "") {
-    return failClosed("Live Engineer requires INPUT_ARTIFACT-DIR pointing to the plan/stage artifact directory.");
+    writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    const safe = redactSecrets("Live Engineer requires INPUT_ARTIFACT-DIR pointing to the plan/stage artifact directory.", secrets);
+    return { exitCode: 1, stdout: errorCommand(safe), stderr: `${safe}\n` };
   }
   const outDir = resolve(cwd, artifactDir);
+  const diagDir = diagnosticsDir !== undefined && diagnosticsDir.trim() !== "" ? resolve(cwd, diagnosticsDir) : undefined;
+  if (diagDir !== undefined && isOverlappingPath(outDir, diagDir)) {
+    writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    const safe = redactSecrets(
+      `Diagnostics directory "${diagDir}" must be separate from artifact directory "${outDir}".`,
+      secrets,
+    );
+    return { exitCode: 1, stdout: errorCommand(safe), stderr: `${safe}\n` };
+  }
+  if (diagDir !== undefined) {
+    mkdirSync(diagDir, { recursive: true });
+  }
+
+  const appendTranscriptLine = (filePath: string | undefined, line: string): void => {
+    if (filePath === undefined) return;
+    const safe = filePath.endsWith(".jsonl") ? formatJsonlTranscriptLine(line, secrets) : redactSecrets(line, secrets);
+    appendFileSync(filePath, `${safe}\n`, "utf8");
+  };
+
+  const writeDiagnosticsSummary = (): void => {
+    if (diagDir === undefined || stageMetrics.length === 0) return;
+    const redactedMetrics = redactJson(stageMetrics, secrets);
+    writeJsonAtomic(join(diagDir, "stage-metrics.json"), redactedMetrics);
+    const table = renderStageSummaryTable(stageMetrics, secrets);
+    if (table !== "") {
+      writeFileSync(join(diagDir, "stage-summary.md"), `${table}\n`, "utf8");
+    }
+  };
+
+  const failClosed = (message: string): CliResult => {
+    writeDiagnosticsSummary();
+    writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    const safe = redactSecrets(message, secrets);
+    const stageTable = stageMetrics.length > 0 ? renderStageSummaryTable(stageMetrics, secrets) : "";
+    if (stageTable !== "") {
+      writeRunSummary(`## Sandcastle engineer (${roleScope})\n\n${safe}\n\n${stageTable}\n`, { env });
+    }
+    return { exitCode: 1, stdout: `${errorCommand(safe)}${stageTable}`, stderr: `${safe}\n` };
+  };
 
   if (plan === undefined) {
     return failClosed("Live Engineer requires a validated delivery-plan.json (pass INPUT_PLAN-PATH).");
@@ -308,6 +421,46 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
     );
   }
 
+  // Pre-pull the sandbox image once under the 5-minute setup budget so cold GitHub Actions VMs
+  // do not burn the 60s preflight probe timeout on a multi-GB image pull.
+  const pullStarted = performance.now();
+  const pullTranscriptPath = diagDir === undefined ? undefined : join(diagDir, transcriptFileName("image-pull", 0));
+  log(formatGroupStart(`Image pull (${image})`, secrets));
+  const ensured = await ensureContainerImage({
+    runtime,
+    image,
+    exec,
+    hostEnv: env,
+    pullTimeoutMs: DEFAULT_IMAGE_PULL_MS,
+    onLine: (line) => {
+      appendTranscriptLine(pullTranscriptPath, line);
+      log(formatLiveProgressLine("image-pull", performance.now() - pullStarted, line, secrets));
+    },
+  });
+  recordStage({
+    stage: "image-pull",
+    label: "image-pull",
+    status: ensured.ok ? "ok" : ensured.timedOut ? "timed-out" : "failed",
+    durationMs: ensured.durationMs,
+    detail: ensured.ok ? ensured.status : ensured.reason,
+  });
+  log(
+    formatLiveProgressLine(
+      "image-pull",
+      ensured.durationMs,
+      ensured.ok
+        ? ensured.status === "present"
+          ? `Image "${image}" already present locally.`
+          : `Pulled image "${image}".`
+        : ensured.reason,
+      secrets,
+    ),
+  );
+  log(formatGroupEnd());
+  if (!ensured.ok) {
+    return failClosed(ensured.reason);
+  }
+
   const workDir = mkdtempSync(join(tmpdir(), "sandcastle-live-engineer-"));
   try {
     const unpacked = await unpackEngineerOrigin({
@@ -365,25 +518,216 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       hostEnv: env,
       ...(user === undefined ? {} : { user }),
     });
-    const checkRunner = createContainerCheckRunner({
+
+    let activeCheckOnLine: ((line: string) => void) | undefined;
+    const rawCheckRunner = createContainerCheckRunner({
       runtime,
       image,
       exec,
       hostEnv: env,
       resources: effectiveConfig.container.resources,
       selinuxLabel: runtime === "podman",
+      onLine: (line) => {
+        activeCheckOnLine?.(line);
+      },
       ...(user === undefined ? {} : { user }),
     });
 
+    let stageSeq = 0;
+    let checkCount = 0;
+    let reviewCount = 0;
+    let fixCount = 0;
+
+    const checkRunner: CheckCommandRunner = async (input) => {
+      stageSeq += 1;
+      checkCount += 1;
+      const label = checkCount === 1 ? "check" : `check #${String(checkCount)}`;
+      const transcriptPath =
+        diagDir === undefined
+          ? undefined
+          : join(diagDir, transcriptFileName("check", stageSeq, checkCount === 1 ? undefined : String(checkCount)));
+      const started = performance.now();
+      let liveLines = 0;
+      log(formatGroupStart(`${label} (${checkCommand})`, secrets));
+      activeCheckOnLine = (line) => {
+        appendTranscriptLine(transcriptPath, line);
+        liveLines += 1;
+        if (liveLines <= LIVE_CHECK_LOG_LINE_CAP) {
+          log(formatLiveProgressLine(label, performance.now() - started, line, secrets));
+        } else if (liveLines === LIVE_CHECK_LOG_LINE_CAP + 1) {
+          log(formatLiveProgressLine(label, performance.now() - started, "further check output omitted from live log (see diagnostic transcript)", secrets));
+        }
+      };
+      try {
+        const res = await rawCheckRunner(input);
+        const durationMs = performance.now() - started;
+        const status = res.timedOut ? "timed-out" : res.exitCode === 0 ? "ok" : "failed";
+        recordStage({ stage: "check", label, status, durationMs });
+        log(
+          formatLiveProgressLine(
+            label,
+            durationMs,
+            res.timedOut
+              ? "timed out"
+              : `finished (${status}, exit=${String(res.exitCode ?? "unknown")})`,
+            secrets,
+          ),
+        );
+        return res;
+      } finally {
+        activeCheckOnLine = undefined;
+        log(formatGroupEnd());
+      }
+    };
+
+    let activeAgentStream:
+      | {
+          readonly label: string;
+          readonly harness: HarnessId;
+          readonly started: number;
+          readonly transcriptPath: string | undefined;
+        }
+      | undefined;
+    const baseRunAgent = agentRunner(effectiveConfig, sandboxRunner, {
+      onLine: (_request, line) => {
+        const active = activeAgentStream;
+        if (active === undefined) return;
+        appendTranscriptLine(active.transcriptPath, line);
+        const progress = extractStreamProgress(active.harness, line, secrets);
+        if (progress !== undefined) {
+          log(formatLiveProgressLine(active.label, performance.now() - active.started, progress, secrets));
+        }
+      },
+    });
+    const runAgent = async (agentCwd: string, request: Parameters<typeof baseRunAgent>[1]): Promise<AgentRunResult> => {
+      const assignment = assignmentFor(effectiveConfig, request);
+      const mode: HarnessInvocationMode = request.mode ?? "implement";
+      const stageKind: EngineerStageKind =
+        mode === "review" || mode === "fix" || mode === "pr-writer" ? mode : "implement";
+      stageSeq += 1;
+      let label: string;
+      let suffix: string | undefined;
+      if (stageKind === "review") {
+        reviewCount += 1;
+        label = `review #${String(reviewCount)}`;
+        suffix = String(reviewCount);
+      } else if (stageKind === "fix") {
+        fixCount += 1;
+        label = `fix #${String(fixCount)}`;
+        suffix = String(fixCount);
+      } else {
+        label = stageKind;
+      }
+      const transcriptPath =
+        diagDir === undefined ? undefined : join(diagDir, transcriptFileName(stageKind, stageSeq, suffix));
+      const started = performance.now();
+      log(formatGroupStart(`${label} (${assignment.harness} / ${assignment.modelId})`, secrets));
+      activeAgentStream = { label, harness: assignment.harness, started, transcriptPath };
+      try {
+        const run = await baseRunAgent(agentCwd, request);
+        const durationMs = performance.now() - started;
+        const limits = request.limits ?? assignment.limits;
+        const stats = parseStageStats(effectiveConfig, mode, assignment, limits, run);
+        const status = run.timedOut
+          ? "timed-out"
+          : run.sandboxFailed === true || (run.exitCode !== undefined && run.exitCode !== 0)
+            ? "failed"
+            : "ok";
+        recordStage({
+          stage: stageKind,
+          label,
+          status,
+          durationMs,
+          harness: assignment.harness,
+          modelId: assignment.modelId,
+          ...(stats.turns === undefined ? {} : { turns: stats.turns }),
+          ...(stats.usage === undefined ? {} : { usage: stats.usage }),
+        });
+        const costNote =
+          stats.usage?.reportedCostUsd === undefined ? "" : ` cost=$${stats.usage.reportedCostUsd.toFixed(4)}`;
+        const turnNote = stats.turns === undefined ? "" : ` turns=${String(stats.turns)}`;
+        log(
+          formatLiveProgressLine(
+            label,
+            durationMs,
+            `finished (${status}, ${formatElapsedDuration(durationMs)}${turnNote}${costNote})`,
+            secrets,
+          ),
+        );
+        return run;
+      } finally {
+        activeAgentStream = undefined;
+        log(formatGroupEnd());
+      }
+    };
+
     const probeDir = await createProbeDir(workDir);
     const authority = createLiveProofAuthority("live-sandbox-adapter");
-    const probe = createLiveSandboxProbe({
+    let activeProbeStream:
+      | {
+          readonly label: string;
+          readonly harness: HarnessId;
+          readonly started: number;
+          readonly transcriptPath: string | undefined;
+        }
+      | undefined;
+    const rawProbe = createLiveSandboxProbe({
       repoDir: probeDir,
       config: effectiveConfig,
       runner: sandboxRunner,
       branchPrefix: "probe",
       authority,
+      onLine: (_role, line) => {
+        const active = activeProbeStream;
+        if (active === undefined) return;
+        appendTranscriptLine(active.transcriptPath, line);
+        const progress = extractStreamProgress(active.harness, line, secrets);
+        if (progress !== undefined) {
+          log(formatLiveProgressLine(active.label, performance.now() - active.started, progress, secrets));
+        }
+      },
     });
+    const probe: ProbeFn = async (request) => {
+      const { assignment } = request;
+      const label = `preflight (${assignment.role})`;
+      const transcriptPath =
+        diagDir === undefined ? undefined : join(diagDir, transcriptFileName("preflight", 0, assignment.role));
+      const started = performance.now();
+      log(formatGroupStart(`Preflight: ${assignment.role} (${assignment.harness} / ${assignment.modelId})`, secrets));
+      activeProbeStream = { label, harness: assignment.harness, started, transcriptPath };
+      try {
+        const run = await rawProbe(request);
+        const durationMs = performance.now() - started;
+        const stats = parseStageStats(effectiveConfig, "probe", assignment, request.limits, run);
+        const status = run.timedOut
+          ? "timed-out"
+          : run.sandboxFailed === true || (run.exitCode !== undefined && run.exitCode !== 0)
+            ? "failed"
+            : "ok";
+        recordStage({
+          stage: "preflight",
+          label,
+          status,
+          durationMs,
+          harness: assignment.harness,
+          modelId: assignment.modelId,
+          ...(stats.turns === undefined ? {} : { turns: stats.turns }),
+          ...(stats.usage === undefined ? {} : { usage: stats.usage }),
+        });
+        log(
+          formatLiveProgressLine(
+            label,
+            durationMs,
+            `finished (${status}, ${formatElapsedDuration(durationMs)})`,
+            secrets,
+          ),
+        );
+        return run;
+      } finally {
+        activeProbeStream = undefined;
+        log(formatGroupEnd());
+      }
+    };
 
     const policy = queuePolicyFromConfig(effectiveConfig);
     const tracker = createOfflineTicketTracker(effectiveConfig.tracker.type, plan.repositoryId, ticketContext);
@@ -421,7 +765,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
         checkCommand,
         checkLimitMs: effectiveConfig.checks.timeoutMs,
         checkRunner,
-        runAgent: agentRunner(effectiveConfig, sandboxRunner),
+        runAgent,
       }), () => {
         fixCyclesRun += 1;
         reportFixCycles();
@@ -522,8 +866,9 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       checkpoint_path: existsSync(checkpointPath) ? checkpointPath : "",
     });
 
-    return finishEngineerJob({ result, roleScope, env, secrets, labels: policy.labels });
+    return finishEngineerJob({ result, roleScope, env, secrets, labels: policy.labels, stageMetrics });
   } finally {
+    writeDiagnosticsSummary();
     removeTree(workDir);
   }
 };

@@ -80,6 +80,31 @@ describe("buildImplementPrompt", () => {
     expect(result.prompt).toContain(blockedSignal("your reason"));
   });
 
+  it("asks for one full check after the last edit, with its exit code and output kept", () => {
+    const result = buildImplementPrompt({
+      ticket: baseTicket(),
+      skills,
+      branch: "factory/issue-7",
+      baseBranch: "main",
+      checkCommand: "make lint && make test",
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+
+    const prompt = result.prompt.replace(/\s+/g, " ");
+    expect(prompt).toContain("run only focused tests and type checks");
+    expect(prompt).toMatch(/Finish every edit, including documentation, and then run .*`make lint && make test`, once/);
+    expect(prompt).toContain("It must pass before you finish");
+    // Grouped, so a compound command is redirected as a whole.
+    expect(prompt).toContain('( make lint && make test ) > /tmp/check.log 2>&1; echo "exit code: $?"');
+    expect(prompt).toContain("do not pipe it through `tail` or `grep`");
+    expect(prompt).toMatch(/If it fails, .* run the full check again/);
+    expect(prompt).toContain("do not run it again unless you change a file");
+    expect(prompt).toContain("The runner repeats the check in a clean container");
+    expect(prompt).toContain("What you commit must be exactly what passed the check");
+  });
+
   it("defuses XML markers and signal tags and never expands placeholders inside untrusted ticket text", () => {
     const result = buildImplementPrompt({
       ticket: baseTicket({

@@ -226,7 +226,7 @@ const buildCallerWorkflow = (params: {
     "  workflow_dispatch:",
     "    inputs:",
     "      issue:",
-    "        description: Optional ticket ID to run (leave blank to pick the next eligible ticket)",
+    "        description: Optional ticket ID to run (disables autoDrain; leave blank to pick the next eligible ticket or drain the queue)",
     "        type: string",
     "        required: false",
     '        default: ""',

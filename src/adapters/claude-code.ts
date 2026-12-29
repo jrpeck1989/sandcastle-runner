@@ -5,7 +5,9 @@
  * - Authenticates strictly via `ANTHROPIC_API_KEY` (`api-key`) or
  *   `CLAUDE_CODE_OAUTH_TOKEN` (`subscription`) with zero silent fallback.
  * - Enforces native `--max-turns` and `--max-budget-usd` caps.
- * - Probes disable built-in tools, MCP servers, and session persistence.
+ * - Probe and PR-writer roles disable built-in tools, MCP servers, and session
+ *   persistence. With tools on, Claude Code tells the PR writer to add its own
+ *   attribution footer. `--json-schema` still works because it adds its own tool.
  * - Review and PR-writer roles run in read-only `--permission-mode plan`.
  * - Enforces native `--json-schema` when an `outputSchema` is supplied.
  * - Parses `--output-format stream-json` for structured errors (even on exit 0),
@@ -31,7 +33,7 @@ import {
 } from "../core/harness-runner.ts";
 import { isRecord } from "../core/primitives.ts";
 
-/** Extra Claude Code flags for probes: no built-in tools, no MCP servers, no disk session. */
+/** Extra Claude Code flags for probes and the PR writer: no built-in tools, no MCP servers, no disk session. */
 export const CLAUDE_PROBE_ARGS = ["--tools", "", "--strict-mcp-config", "--no-session-persistence"] as const;
 
 const SYNTHETIC_MODEL = "<synthetic>";
@@ -44,9 +46,9 @@ const unique = (values: readonly string[]): string[] => [...new Set(values)];
 
 const buildClaudeProvider = (invocation: HarnessInvocation): AgentProvider => {
   const extraArgs: string[] = [];
-  if (invocation.mode === "probe") {
+  if (invocation.mode === "probe" || invocation.mode === "pr-writer") {
     extraArgs.push(...CLAUDE_PROBE_ARGS);
-  } else if (invocation.mode === "review" || invocation.mode === "pr-writer") {
+  } else if (invocation.mode === "review") {
     extraArgs.push("--no-session-persistence");
   }
   if (invocation.outputSchema !== undefined) {

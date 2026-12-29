@@ -79,7 +79,6 @@ describe("CLI run, publish, and report commands", () => {
       branch: "factory/issue-12",
       base: { branch: "main", sha: TEST_MAIN_SHA },
       headSha: HEAD_SHA,
-      newCommits: 1,
       diff: {
         baseBranch: "main",
         baseSha: TEST_MAIN_SHA,
@@ -87,6 +86,7 @@ describe("CLI run, publish, and report commands", () => {
         diffStat: " src/a.ts | 2 ++\n 1 file changed, 2 insertions(+)",
         diff: "",
         changedFiles: ["src/a.ts"],
+        commitMessages: ["Add a"],
       },
       checkCommand: "npm run check",
       check: { status: "passed" },

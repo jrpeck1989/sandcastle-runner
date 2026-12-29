@@ -325,9 +325,18 @@ You are fixing independent review findings for ticket {{TICKET_ID}} on branch \`
    and withdraw it.
 3. Keep changes strictly scoped to the findings and ticket acceptance criteria. Follow
    \`AGENTS.md\`, the repository instructions below, and the pinned engineering/TDD skills.
-4. Run the shared verification check \`{{CHECK_COMMAND}}\` before finishing and ensure it passes.
-   The orchestrator will re-run verification checks in a clean secret-free container after
-   you finish.
+4. Use focused tests and type checks while you work. Finish every edit, including
+   documentation, and then run the shared verification check \`{{CHECK_COMMAND}}\` once. It
+   must pass before you finish. Keep its exit code and full output in that one run; do not
+   pipe it through \`tail\` or \`grep\`:
+
+   \`\`\`sh
+   ( {{CHECK_COMMAND}} ) > /tmp/check.log 2>&1; echo "exit code: $?"
+   \`\`\`
+
+   If it fails, fix the problem using focused checks and run the full check again. After it
+   passes, do not run it again unless you change a file. The orchestrator repeats the check
+   in a clean secret-free container after you finish.
 5. Commit all fixes cleanly to \`{{BRANCH}}\` and leave nothing uncommitted. Do NOT create,
    rename, or switch branches, do NOT rewrite existing history, and do NOT push or call
    any issue tracker API.

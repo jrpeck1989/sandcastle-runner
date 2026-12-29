@@ -34,6 +34,19 @@ describe("data-driven harness and model registry", () => {
     expect(registry.harnesses.codex.structuredOutput).toBe("native-json-schema");
     expect(registry.harnesses.antigravity.structuredOutput).toBe("native-json-schema");
     expect(registry.harnesses.opencode.structuredOutput).toBe("tagged-json");
+
+    expect(registry.models["claude-sonnet-5-6"]).toMatchObject({
+      harness: "claude-code",
+      modelId: "claude-sonnet-5-6",
+      verified: true,
+      allowedRoles: ["implement", "fix", "review"],
+    });
+    expect(registry.models["claude-opus-5-6"]).toMatchObject({
+      harness: "claude-code",
+      modelId: "claude-opus-5-6",
+      verified: true,
+      allowedRoles: ["implement", "fix", "review"],
+    });
   });
 
   it("supports project-level model ID and brand-new preset overrides without code changes", () => {

@@ -172,6 +172,7 @@ const makeStubWorkspace = (
         diffStat: " src/app.ts | 10 ++++++++++\n 1 file changed, 10 insertions(+)",
         diff: "diff --git a/src/app.ts b/src/app.ts\n+export const ok = true;\n",
         changedFiles: ["src/app.ts"],
+        commitMessages: ["Add app"],
       }),
     runReview: async (request) => {
       const idx = reviewCalls;

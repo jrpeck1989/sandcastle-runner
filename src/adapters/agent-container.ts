@@ -116,6 +116,114 @@ const notStarted = (error: string, setupMs = 0): SandboxExecResult => ({
   error,
 });
 
+export const DEFAULT_IMAGE_INSPECT_MS = 20_000;
+export const DEFAULT_IMAGE_PULL_MS = 5 * 60_000;
+
+export interface EnsureContainerImageOptions {
+  readonly runtime: ContainerRuntime;
+  readonly image: string;
+  readonly exec?: ContainerExecFn;
+  /** Source of the allow-listed variables the container CLI itself needs (zero provider or GitHub secrets). */
+  readonly hostEnv: Readonly<Record<string, string | undefined>>;
+  readonly inspectTimeoutMs?: number;
+  readonly pullTimeoutMs?: number;
+  readonly onLine?: (line: string) => void;
+}
+
+export type EnsureContainerImageResult =
+  | {
+      readonly ok: true;
+      readonly status: "present" | "pulled";
+      readonly durationMs: number;
+      readonly lines: readonly string[];
+    }
+  | {
+      readonly ok: false;
+      readonly timedOut: boolean;
+      readonly reason: string;
+      readonly durationMs: number;
+      readonly lines: readonly string[];
+    };
+
+/**
+ * Ensures `image` is present in the local container daemon before preflight probes run.
+ *
+ * Inspects locally first so offline and locally prebuilt images work with zero network
+ * calls; only pulls (under the `setupMs` budget, default 5 minutes) when the image is
+ * missing locally.
+ */
+export const ensureContainerImage = async (
+  options: EnsureContainerImageOptions,
+): Promise<EnsureContainerImageResult> => {
+  const exec = options.exec ?? execContainerCli;
+  const cliEnv = containerCliEnvironment(options.hostEnv);
+  const inspectTimeoutMs = options.inspectTimeoutMs ?? DEFAULT_IMAGE_INSPECT_MS;
+  const pullTimeoutMs = options.pullTimeoutMs ?? DEFAULT_IMAGE_PULL_MS;
+  const started = performance.now();
+
+  const inspected = await exec({
+    command: options.runtime,
+    args: ["image", "inspect", options.image],
+    env: cliEnv,
+    timeoutMs: inspectTimeoutMs,
+  });
+  if (inspected.exitCode === 0) {
+    return {
+      ok: true,
+      status: "present",
+      durationMs: performance.now() - started,
+      lines: [],
+    };
+  }
+
+  const delivered = { count: 0 };
+  const onLine = options.onLine;
+  const pulled = await exec({
+    command: options.runtime,
+    args: ["pull", options.image],
+    env: cliEnv,
+    timeoutMs: pullTimeoutMs,
+    ...(onLine === undefined
+      ? {}
+      : {
+          onLine: (line) => {
+            delivered.count += 1;
+            onLine(line);
+          },
+        }),
+  });
+  if (delivered.count === 0 && onLine !== undefined) {
+    for (const line of pulled.lines) onLine(line);
+  }
+  const durationMs = performance.now() - started;
+
+  if (pulled.timedOut) {
+    return {
+      ok: false,
+      timedOut: true,
+      reason: `Timed out after ${String(Math.round(pullTimeoutMs / 1_000))}s pulling container image "${options.image}" with ${options.runtime}.`,
+      durationMs,
+      lines: pulled.lines,
+    };
+  }
+  if (pulled.exitCode !== 0) {
+    const detail = pulled.error ?? (pulled.lines.slice(-3).join(" ") || `exit code ${String(pulled.exitCode ?? "unknown")}`);
+    return {
+      ok: false,
+      timedOut: false,
+      reason: `Failed to pull container image "${options.image}" with ${options.runtime}: ${detail}`,
+      durationMs,
+      lines: pulled.lines,
+    };
+  }
+  return {
+    ok: true,
+    status: "pulled",
+    durationMs,
+    lines: pulled.lines,
+  };
+};
+
 export const createContainerSandboxRunner = (options: ContainerSandboxRunnerOptions): SandboxRunner => {
   const exec = options.exec ?? execContainerCli;
 
@@ -139,6 +247,8 @@ export const createContainerSandboxRunner = (options: ContainerSandboxRunnerOpti
       const containerName = `sandcastle-agent-${randomBytes(8).toString("hex")}`;
       const cliEnv = containerCliEnvironment(options.hostEnv);
       const started = performance.now();
+      const delivered = { count: 0 };
+      const onLine = request.onLine;
       const run = await exec({
         command: spec.runtime,
         args: buildAgentContainerArgs({
@@ -154,6 +264,14 @@ export const createContainerSandboxRunner = (options: ContainerSandboxRunnerOpti
         env: { ...cliEnv, ...env },
         stdin: agent.stdin,
         timeoutMs: limits.taskMs,
+        ...(onLine === undefined
+          ? {}
+          : {
+              onLine: (line) => {
+                delivered.count += 1;
+                onLine(line);
+              },
+            }),
       });
       const executionMs = performance.now() - started;
 
@@ -172,7 +290,9 @@ export const createContainerSandboxRunner = (options: ContainerSandboxRunnerOpti
         }
       }
 
-      for (const line of run.lines) request.onLine?.(line);
+      if (delivered.count === 0 && onLine !== undefined) {
+        for (const line of run.lines) onLine(line);
+      }
       if (run.exitCode === CONTAINER_START_FAILED || (run.exitCode === undefined && !run.timedOut)) {
         const detail = run.error ?? (run.lines.slice(-3).join(" ") || "no output");
         return { ...notStarted(`The ${spec.runtime} container could not run: ${detail}`, executionMs), teardown };

@@ -55,6 +55,7 @@ describe("buildInitScaffold", () => {
     });
     expect(job?.with?.["config-path"]).toBe(DEFAULT_CONFIG_PATH);
     expect(job?.with?.["review-app"]).toBe("");
+    expect(workflowFile?.content).toContain("disables autoDrain");
     expect(workflowFile?.content).toContain("REPLACE WITH RELEASE COMMIT SHA");
     expect(result.notes.some((note) => note.includes("review-app"))).toBe(true);
   });

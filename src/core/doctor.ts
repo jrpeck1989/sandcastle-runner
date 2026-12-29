@@ -957,7 +957,9 @@ const auditContainer = (
         (inst.keyword === "COPY" && /--from=harness-binaries\b/i.test(inst.args)) ||
         (inst.keyword === "FROM" && /sandcastle-runner-/i.test(inst.args)),
     );
-    if (!usesHarnessBinaries) {
+    const hasCustomPrebuiltImage =
+      config?.container.image !== undefined && config.container.image.trim() !== "";
+    if (!usesHarnessBinaries && !hasCustomPrebuiltImage) {
       findings.push({
         id: "container.dockerfile-no-harness-binaries",
         category: "container",

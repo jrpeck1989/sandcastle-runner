@@ -87,6 +87,8 @@ export interface StackWork {
   /** The change request being answered, or null when the ticket's ordinary budget applies. */
   readonly request: PullReview | null;
   readonly resume: Resume;
+  /** Number of the open runner PR this work continues, when it has one. */
+  readonly openPull?: number;
 }
 
 export type StackCandidate = StackWork | { readonly ticket: TrackedTicket; readonly park: Omit<ParkInput, "ticket"> } | null;
@@ -195,7 +197,7 @@ export const createStackSelector = (deps: StackSelectorDeps): StackSelector => {
       // If the branch moved since the review, somebody may have answered it already, so look before fixing.
       const kind = isSameWork(state, request.commitId, head) ? "fix-first" : "review-first";
       const unresolved = parkedFor(state, request.id)?.findings ?? [];
-      return { ticket, base, head, request, resume: { kind, findings: unresolved.length > 0 ? unresolved : findings } };
+      return { ticket, base, head, request, resume: { kind, findings: unresolved.length > 0 ? unresolved : findings }, openPull: pull.number };
     }
 
     const reparkIfOrdinaryExhausted = (): StackCandidate => {
@@ -221,7 +223,7 @@ export const createStackSelector = (deps: StackSelectorDeps): StackSelector => {
           suggestedFix: "Reproduce and fix the failing CI checks, verify all project checks pass, and commit the fix.",
         },
       ];
-      return { ticket, base, head, request: null, resume: { kind: "fix-first", findings } };
+      return { ticket, base, head, request: null, resume: { kind: "fix-first", findings }, openPull: pull.number };
     }
 
     if (!handedBack && !state.needsReview) return null;
@@ -238,9 +240,10 @@ export const createStackSelector = (deps: StackSelectorDeps): StackSelector => {
     });
     // Already approved at exactly this commit and base: the engine only finishes publishing.
     if (resumable.status === "resume" && resumable.skipReview === true) {
-      return { ticket, base, head, request: null, resume: { kind: "engine" } };
+      return { ticket, base, head, request: null, resume: { kind: "engine" }, openPull: pull.number };
     }
-    return { ticket, base, head, request: null, resume: { kind: "review-first", findings: parkedFor(state, null)?.findings ?? [] } };
+    const findings = parkedFor(state, null)?.findings ?? [];
+    return { ticket, base, head, request: null, resume: { kind: "review-first", findings }, openPull: pull.number };
   };
 
   /** Picks the next repair: change requests first, and never above a PR that still needs work itself. */
@@ -381,7 +384,7 @@ export const seedCheckpoint = (
     readonly alreadyRun: number;
   },
 ): CheckpointRecord | null => {
-  const { ticket, base, head, resume } = work;
+  const { ticket, base, head, resume, openPull } = work;
   if (resume.kind === "engine" || head === null) return null;
   const fixFirst = resume.kind === "fix-first";
   return {
@@ -406,6 +409,8 @@ export const seedCheckpoint = (
       allFindingIds: resume.findings.map((finding) => finding.id),
       rounds: [],
     },
+    // A fix changes what the PR has to say, so only commits that are reviewed as they are keep its copy.
+    ...(fixFirst || openPull === undefined ? {} : { keepCopyOfPull: openPull }),
   };
 };
 
