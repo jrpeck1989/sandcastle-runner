@@ -196,7 +196,9 @@ describe("action-stages pure core", () => {
       expect(new Set(providerSecretSlotNames("codex"))).toEqual(
         new Set(["SANDCASTLE_CODEX_API_KEY", "SANDCASTLE_CODEX_SUBSCRIPTION_TOKEN"]),
       );
-      expect(providerSecretSlotNames("antigravity")).toEqual(["SANDCASTLE_ANTIGRAVITY_API_KEY"]);
+      expect(new Set(providerSecretSlotNames("antigravity"))).toEqual(
+        new Set(["SANDCASTLE_ANTIGRAVITY_API_KEY", "SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN"]),
+      );
       expect(providerSecretSlotNames("opencode")).toEqual(["SANDCASTLE_OPENROUTER_API_KEY"]);
     });
   });

@@ -14,6 +14,7 @@
  *    their value is empty (`""`), because Sandcastle's `resolveEnv` fills
  *    blank values from `process.env`.
  */
+import { isAntigravitySubscriptionToken } from "./antigravity-credential.ts";
 import { HOST_ONLY_KEYS, isGitHubCredentialName, PROVIDER_KEYS } from "./env-guard.ts";
 import {
   getDefaultRegistry,
@@ -96,8 +97,9 @@ export const allProviderCredentialNames = (registry: HarnessRegistry = getDefaul
 };
 
 /**
- * Checks known provider credential prefixes to catch values pasted into the
- * wrong billing slot before any live request is sent.
+ * Checks known provider credential shapes to catch values pasted into the wrong
+ * billing slot before any live request is sent. The returned text never quotes
+ * the value.
  */
 export const validateProviderCredentialValue = (
   harness: HarnessId,
@@ -111,6 +113,17 @@ export const validateProviderCredentialValue = (
       return "an API key is stored in the subscription token slot";
     }
     if (mode === "api-key" && trimmed.startsWith("sk-ant-oat")) {
+      return "a subscription token is stored in the API key slot";
+    }
+  }
+  if (harness === "antigravity") {
+    if (mode === "subscription" && trimmed.startsWith("AIza")) {
+      return "an API key is stored in the subscription token slot";
+    }
+    if (mode === "subscription" && !isAntigravitySubscriptionToken(trimmed)) {
+      return "the value is not an Antigravity sign-in file (raw or base64-encoded JSON with a token.refresh_token)";
+    }
+    if (mode === "api-key" && (trimmed.startsWith("{") || isAntigravitySubscriptionToken(trimmed))) {
       return "a subscription token is stored in the API key slot";
     }
   }

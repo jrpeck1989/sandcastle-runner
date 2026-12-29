@@ -18,6 +18,8 @@ import {
 } from "./config-schema.ts";
 import { checkContainerEnv, checkSecretFreeEnv } from "./credential-guard.ts";
 import {
+  credentialModeFromEnv,
+  egressHostsFor,
   getDefaultRegistry,
   type CredentialMode,
   type HarnessId,
@@ -150,6 +152,7 @@ export const resolveEgressPolicy = (
   harness?: HarnessId,
   registry: HarnessRegistry = getDefaultRegistry(),
   networkName?: string,
+  credentialMode?: CredentialMode,
 ): ResolvedEgressPolicy => {
   if (egress.profile === "none") {
     return { profile: "none", networkMode: "none", allowedHosts: [] };
@@ -159,7 +162,7 @@ export const resolveEgressPolicy = (
   }
   const hosts = new Set<string>();
   if (egress.profile === "provider-only" && harness !== undefined) {
-    for (const host of registry.harnesses[harness].defaultEgressHosts) {
+    for (const host of egressHostsFor(registry.harnesses[harness], credentialMode)) {
       hosts.add(host.toLowerCase());
     }
   }
@@ -238,8 +241,17 @@ export const buildSandboxSpec = (input: BuildSandboxSpecInput): BuildSandboxSpec
   const resources = input.resources ?? roleOverride?.resources ?? input.config?.container.resources ?? DEFAULT_CONTAINER_RESOURCES;
   const mounts = input.mounts ?? roleOverride?.mounts ?? input.config?.container.mounts ?? [];
   const rawEgress = input.egress ?? roleOverride?.egress ?? input.config?.container.egress ?? { profile: "provider-only", allowedHosts: [] };
-  const activeHarness = input.credentialPolicy.kind === "harness" ? input.credentialPolicy.harness : undefined;
-  const egress = resolveEgressPolicy(rawEgress, activeHarness, registry, input.egressNetworkName);
+  const policy = input.credentialPolicy;
+  const egress =
+    policy.kind === "harness"
+      ? resolveEgressPolicy(
+          rawEgress,
+          policy.harness,
+          registry,
+          input.egressNetworkName,
+          policy.credentialMode ?? credentialModeFromEnv(registry, policy.harness, input.env),
+        )
+      : resolveEgressPolicy(rawEgress, undefined, registry, input.egressNetworkName);
 
   const problems: string[] = [];
   if (imageName === "" || /\s/.test(imageName)) {

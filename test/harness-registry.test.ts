@@ -2,12 +2,14 @@ import { describe, expect, it } from "vitest";
 import {
   applyRegistryOverrides,
   canonicalUnderlyingModel,
+  egressHostsFor,
   getDefaultRegistry,
   HARNESS_IDS,
   matchesRequestedModel,
   parseRegistry,
   resolveRoleAssignments,
   sameUnderlyingModel,
+  type HarnessOverride,
 } from "../src/core/harness-registry.ts";
 
 describe("data-driven harness and model registry", () => {
@@ -18,7 +20,14 @@ describe("data-driven harness and model registry", () => {
 
     expect(registry.harnesses["claude-code"].supportedCredentialModes).toEqual(["subscription", "api-key"]);
     expect(registry.harnesses.codex.supportedCredentialModes).toEqual(["subscription", "api-key"]);
-    expect(registry.harnesses.antigravity.supportedCredentialModes).toEqual(["api-key"]);
+    expect(registry.harnesses.antigravity).toMatchObject({
+      supportedCredentialModes: ["subscription", "api-key"],
+      defaultCredentialMode: "api-key",
+      credentials: {
+        subscription: { containerEnvVar: "ANTIGRAVITY_OAUTH_TOKEN", hostEnvVar: "SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN" },
+      },
+    });
+    expect(registry.harnesses.opencode.supportedCredentialModes).toEqual(["api-key"]);
     expect(registry.harnesses.opencode.supportedCredentialModes).toEqual(["api-key"]);
 
     expect(registry.harnesses["claude-code"].structuredOutput).toBe("native-json-schema");
@@ -197,11 +206,11 @@ describe("role assignment resolution and requireDistinctReviewer", () => {
     expect(resolved.ok).toBe(true);
   });
 
-  it("rejects unsupported credentialMode for a harness (e.g. antigravity subscription)", () => {
+  it("rejects unsupported credentialMode for a harness (e.g. opencode subscription)", () => {
     const registry = getDefaultRegistry();
     const resolved = resolveRoleAssignments(registry, {
       roles: {
-        implement: { harness: "antigravity", model: "gemini-4-neon", credentialMode: "subscription" },
+        implement: { harness: "opencode", model: "openrouter/deepseek/deepseek-v4.1-flash-1017", credentialMode: "subscription" },
       },
       requireDistinctReviewer: true,
       prCopyMode: "deterministic",
@@ -210,6 +219,32 @@ describe("role assignment resolution and requireDistinctReviewer", () => {
     expect(resolved.ok).toBe(false);
     if (resolved.ok) return;
     expect(resolved.issues.map((issue) => issue.code)).toContain("CONFIG_CREDENTIAL_MODE_UNSUPPORTED");
+  });
+
+  it("uses a credential mode's own egress hosts unless the project sets a list, and rejects invalid ones", () => {
+    const registry = getDefaultRegistry();
+    const { antigravity, codex } = registry.harnesses;
+    const subscriptionHosts = ["oauth2.googleapis.com", "www.googleapis.com", "daily-cloudcode-pa.googleapis.com"];
+    expect(egressHostsFor(antigravity)).toEqual(["generativelanguage.googleapis.com"]);
+    expect(egressHostsFor(antigravity, "subscription")).toEqual(subscriptionHosts);
+    expect(egressHostsFor(codex, "subscription")).toEqual(["api.openai.com"]);
+
+    const hostsAfter = (patch: HarnessOverride) => {
+      const result = applyRegistryOverrides(registry, { harnesses: { antigravity: patch } });
+      if (!result.ok) throw new Error("override was refused");
+      return egressHostsFor(result.registry.harnesses.antigravity, "subscription");
+    };
+    expect(hostsAfter({ label: "agy" })).toEqual(subscriptionHosts);
+    expect(hostsAfter({ defaultEgressHosts: ["proxy.example.com"] })).toEqual(["proxy.example.com"]);
+
+    const subscription = { ...antigravity.credentials.subscription, egressHosts: ["not a host"] };
+    const invalid = parseRegistry({
+      ...registry,
+      harnesses: { ...registry.harnesses, antigravity: { ...antigravity, credentials: { ...antigravity.credentials, subscription } } },
+    });
+    expect(invalid.ok ? [] : invalid.issues.map((issue) => issue.path)).toContain(
+      "harnesses.antigravity.credentials.subscription.egressHosts",
+    );
   });
 
   it("applies per-project verified-capability overrides to verify custom models and disable harnesses", () => {

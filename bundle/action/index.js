@@ -8339,6 +8339,31 @@ var pushOutcome = (branch, push, context5) => {
 import { spawn as spawn3 } from "node:child_process";
 import { randomBytes } from "node:crypto";
 
+// src/core/antigravity-credential.ts
+var BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+var parseTokens = (json2) => {
+  try {
+    const parsed = JSON.parse(json2);
+    return isRecord(parsed) && isRecord(parsed.token) ? parsed.token : void 0;
+  } catch {
+    return void 0;
+  }
+};
+var readTokens = (value2) => {
+  if (value2.includes("{")) return parseTokens(value2);
+  const encoded = value2.replace(/\s+/g, "");
+  if (encoded.length % 4 !== 0 || !BASE64.test(encoded)) return void 0;
+  return parseTokens(Buffer.from(encoded, "base64").toString("utf8"));
+};
+var isAntigravitySubscriptionToken = (value2) => {
+  const refreshToken = readTokens(value2)?.refresh_token;
+  return typeof refreshToken === "string" && refreshToken.trim() !== "";
+};
+var antigravityTokensWithin = (value2) => {
+  const tokens = readTokens(value2);
+  return [tokens?.access_token, tokens?.refresh_token].filter((token) => typeof token === "string");
+};
+
 // src/data/default-registry.json
 var default_registry_default = {
   $comment: "Versioned default harness and model registry for sandcastle-runner. Projects can override model IDs, add presets, or adjust verified capabilities in their project config without code changes.",
@@ -8395,12 +8420,17 @@ var default_registry_default = {
     antigravity: {
       label: "Antigravity",
       liveSupported: true,
-      supportedCredentialModes: ["api-key"],
+      supportedCredentialModes: ["subscription", "api-key"],
       defaultCredentialMode: "api-key",
       credentials: {
         "api-key": {
           containerEnvVar: "GEMINI_API_KEY",
           hostEnvVar: "SANDCASTLE_ANTIGRAVITY_API_KEY"
+        },
+        subscription: {
+          containerEnvVar: "ANTIGRAVITY_OAUTH_TOKEN",
+          hostEnvVar: "SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN",
+          egressHosts: ["oauth2.googleapis.com", "www.googleapis.com", "daily-cloudcode-pa.googleapis.com"]
         }
       },
       effortSupport: "unverified",
@@ -8638,6 +8668,7 @@ var parseLimits = (raw, path2, issues) => {
   }
   return { timeoutMs, maxTurns, maxBudgetUsd };
 };
+var isHostList = (value2) => Array.isArray(value2) && value2.every((host) => typeof host === "string" && HOSTNAME_PATTERN.test(host));
 var parseHarnessDefinition = (id3, raw, issues) => {
   const path2 = `harnesses.${id3}`;
   if (!isRecord(raw)) {
@@ -8695,7 +8726,19 @@ var parseHarnessDefinition = (id3, raw, issues) => {
       });
       return void 0;
     }
-    credentials[mode] = { containerEnvVar: slot.containerEnvVar, hostEnvVar: slot.hostEnvVar };
+    if (slot.egressHosts !== void 0 && !isHostList(slot.egressHosts)) {
+      issues.push({
+        code: "REGISTRY_INVALID_HARNESS",
+        path: `${path2}.credentials.${mode}.egressHosts`,
+        message: `"egressHosts" must be an array of valid hostnames.`
+      });
+      return void 0;
+    }
+    credentials[mode] = {
+      containerEnvVar: slot.containerEnvVar,
+      hostEnvVar: slot.hostEnvVar,
+      ...slot.egressHosts !== void 0 ? { egressHosts: [...slot.egressHosts] } : {}
+    };
   }
   if (typeof raw.effortSupport !== "string" || !EFFORT_SUPPORT_LEVELS.includes(raw.effortSupport)) {
     issues.push({ code: "REGISTRY_INVALID_HARNESS", path: `${path2}.effortSupport`, message: `Invalid effortSupport value.` });
@@ -8714,7 +8757,7 @@ var parseHarnessDefinition = (id3, raw, issues) => {
     issues.push({ code: "REGISTRY_INVALID_HARNESS", path: `${path2}.structuredOutput`, message: `Invalid structuredOutput mode.` });
     return void 0;
   }
-  if (!Array.isArray(raw.defaultEgressHosts) || !raw.defaultEgressHosts.every((host) => typeof host === "string" && HOSTNAME_PATTERN.test(host))) {
+  if (!isHostList(raw.defaultEgressHosts)) {
     issues.push({
       code: "REGISTRY_INVALID_HARNESS",
       path: `${path2}.defaultEgressHosts`,
@@ -8933,6 +8976,10 @@ var getDefaultRegistry = () => {
   cachedDefaultRegistry = parsed.registry;
   return cachedDefaultRegistry;
 };
+var withoutEgressHosts = (credentials) => Object.fromEntries(
+  Object.entries(credentials).map(([mode, { containerEnvVar, hostEnvVar }]) => [mode, { containerEnvVar, hostEnvVar }])
+);
+var egressHostsFor = (harness, credentialMode = harness.defaultCredentialMode) => harness.credentials[credentialMode]?.egressHosts ?? harness.defaultEgressHosts;
 var applyRegistryOverrides = (base, overrides) => {
   if (overrides === void 0) return { ok: true, registry: base };
   const issues = [];
@@ -8979,6 +9026,8 @@ var applyRegistryOverrides = (base, overrides) => {
         supportedCredentialModes: [...nextModes],
         defaultCredentialMode: nextDefaultMode,
         ...patch9.effortSupport !== void 0 ? { effortSupport: patch9.effortSupport } : {},
+        // A project's own host list applies to every credential mode.
+        ...patch9.defaultEgressHosts !== void 0 ? { credentials: withoutEgressHosts(existing.credentials) } : {},
         defaultEgressHosts: [...nextHosts]
       };
     }
@@ -9247,6 +9296,7 @@ var PROVIDER_SECRET_KEYS = [
   "CODEX_ACCESS_TOKEN",
   "OPENAI_API_KEY",
   "GEMINI_API_KEY",
+  "ANTIGRAVITY_OAUTH_TOKEN",
   "GOOGLE_API_KEY",
   "OPENROUTER_API_KEY"
 ];
@@ -9280,6 +9330,7 @@ var PROVIDER_KEYS = [
   "CODEX_API_KEY",
   "CODEX_ACCESS_TOKEN",
   "GEMINI_API_KEY",
+  "ANTIGRAVITY_OAUTH_TOKEN",
   "GOOGLE_API_KEY",
   "OPENROUTER_API_KEY"
 ];
@@ -9387,6 +9438,17 @@ var validateProviderCredentialValue = (harness, mode, value2) => {
       return "an API key is stored in the subscription token slot";
     }
     if (mode === "api-key" && trimmed2.startsWith("sk-ant-oat")) {
+      return "a subscription token is stored in the API key slot";
+    }
+  }
+  if (harness === "antigravity") {
+    if (mode === "subscription" && trimmed2.startsWith("AIza")) {
+      return "an API key is stored in the subscription token slot";
+    }
+    if (mode === "subscription" && !isAntigravitySubscriptionToken(trimmed2)) {
+      return "the value is not an Antigravity sign-in file (raw or base64-encoded JSON with a token.refresh_token)";
+    }
+    if (mode === "api-key" && (trimmed2.startsWith("{") || isAntigravitySubscriptionToken(trimmed2))) {
       return "a subscription token is stored in the API key slot";
     }
   }
@@ -13462,6 +13524,9 @@ var FALLBACK_SECRET_SHAPES = [
   /\bsk-proj-[A-Za-z0-9_-]{16,}/g,
   /\blin_api_[A-Za-z0-9]{16,}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}\b/g,
+  // Google OAuth access and refresh tokens. `agy` mints new access tokens that no stored secret contains.
+  /\bya29\.[A-Za-z0-9._-]{20,}/g,
+  /\b1\/\/0[A-Za-z0-9_-]{20,}/g,
   /\bBearer\s+[A-Za-z0-9._~+/-]{16,}=*/gi,
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
 ];
@@ -13489,7 +13554,8 @@ var collectRedactableValues = ({
 var stripAnsi = (text3) => text3.replace(ANSI, "");
 var redactSecrets = (text3, secrets) => {
   let out = stripAnsi(text3);
-  const uniqueSecrets = [...new Set(secrets.filter((value2) => value2.trim().length >= MIN_SECRET_LENGTH))].sort(
+  const all11 = secrets.flatMap((value2) => [value2, ...antigravityTokensWithin(value2)]);
+  const uniqueSecrets = [...new Set(all11.filter((value2) => value2.trim().length >= MIN_SECRET_LENGTH))].sort(
     (a2, b) => b.length - a2.length
   );
   for (const secret3 of uniqueSecrets) {
@@ -16960,17 +17026,9 @@ var proofMatchesRoles = (claims, expectedRoles) => {
 
 // src/core/harness-credentials.ts
 var hasValue = (value2) => value2 !== void 0 && value2.trim() !== "";
-var CLAUDE_API_KEY_PREFIX = ["sk", "ant", "api"].join("-");
-var CLAUDE_OAUTH_TOKEN_PREFIX = ["sk", "ant", "oat"].join("-");
-var checkClaudePrefixMismatch = (mode, value2) => {
-  const trimmed2 = value2.trim();
-  if (mode === "subscription" && trimmed2.startsWith(CLAUDE_API_KEY_PREFIX)) {
-    return "credential mismatch: an API key is stored in the subscription token slot";
-  }
-  if (mode === "api-key" && trimmed2.startsWith(CLAUDE_OAUTH_TOKEN_PREFIX)) {
-    return "credential mismatch: a subscription token is stored in the API key slot";
-  }
-  return void 0;
+var checkCredentialMismatch = (harness, mode, value2) => {
+  const problem = validateProviderCredentialValue(harness, mode, value2);
+  return problem === void 0 ? void 0 : `credential mismatch: ${problem}`;
 };
 var containerVarsForHarness = (harness) => harness.supportedCredentialModes.flatMap((mode) => {
   const slot = harness.credentials[mode];
@@ -17009,9 +17067,9 @@ var validateContainerEnv = (harnessId, env, requestedMode, registry = getDefault
         );
       } else if (!(expectedVar in env) || !hasValue(env[expectedVar])) {
         problems.push(`${expectedVar} is missing or empty, so ${harnessId} cannot authenticate in "${requestedMode}" mode.`);
-      } else if (harnessId === "claude-code") {
-        const prefixProblem = checkClaudePrefixMismatch(requestedMode, env[expectedVar]);
-        if (prefixProblem !== void 0) problems.push(`${expectedVar}: ${prefixProblem}.`);
+      } else {
+        const mismatch = checkCredentialMismatch(harnessId, requestedMode, env[expectedVar]);
+        if (mismatch !== void 0) problems.push(`${expectedVar}: ${mismatch}.`);
       }
     }
   } else if (presentOwn.length === 0) {
@@ -17020,10 +17078,10 @@ var validateContainerEnv = (harnessId, env, requestedMode, registry = getDefault
     const activeVar = presentOwn[0];
     if (activeVar !== void 0 && !hasValue(env[activeVar])) {
       problems.push(`${activeVar} is empty, so ${harnessId} cannot authenticate.`);
-    } else if (harnessId === "claude-code" && activeVar !== void 0) {
+    } else if (activeVar !== void 0) {
       const mode = activeVar === harness.credentials.subscription?.containerEnvVar ? "subscription" : "api-key";
-      const prefixProblem = checkClaudePrefixMismatch(mode, env[activeVar] ?? "");
-      if (prefixProblem !== void 0) problems.push(`${activeVar}: ${prefixProblem}.`);
+      const mismatch = checkCredentialMismatch(harnessId, mode, env[activeVar] ?? "");
+      if (mismatch !== void 0) problems.push(`${activeVar}: ${mismatch}.`);
     }
   }
   return problems;
@@ -17971,7 +18029,10 @@ var parsePreflightScenario = (input) => {
   throw new Error(`Unknown preflight scenario "${value2}". Use one of: ${PREFLIGHT_SCENARIOS.join(", ")}.`);
 };
 var preflightScenarioPlan = (name) => SCENARIO_PLANS[name];
-var dummyCredentialFor = (harness) => `dummy-simulated-${harness}-credential`;
+var dummyCredentialFor = (harness, mode) => {
+  const dummy = `dummy-simulated-${harness}-credential`;
+  return harness === "antigravity" && mode === "subscription" ? JSON.stringify({ token: { refresh_token: dummy } }) : dummy;
+};
 var simulatedHostEnvForConfig = (config2, plan) => {
   const assignments = [
     config2.roles.implement,
@@ -17985,7 +18046,7 @@ var simulatedHostEnvForConfig = (config2, plan) => {
     if (assignment.harness === withheldHarness) continue;
     const slot = config2.registry.harnesses[assignment.harness].credentials[assignment.credentialMode];
     if (slot !== void 0) {
-      env[slot.hostEnvVar] = dummyCredentialFor(assignment.harness);
+      env[slot.hostEnvVar] = dummyCredentialFor(assignment.harness, assignment.credentialMode);
     }
   }
   return env;
@@ -18060,7 +18121,7 @@ var sandboxRunTimeouts = (limits) => ({
   idleTimeoutSeconds: Math.ceil(limits.taskMs / 1e3) + 30,
   completionTimeoutSeconds: 10
 });
-var resolveEgressPolicy = (egress, harness, registry = getDefaultRegistry(), networkName) => {
+var resolveEgressPolicy = (egress, harness, registry = getDefaultRegistry(), networkName, credentialMode) => {
   if (egress.profile === "none") {
     return { profile: "none", networkMode: "none", allowedHosts: [] };
   }
@@ -18069,7 +18130,7 @@ var resolveEgressPolicy = (egress, harness, registry = getDefaultRegistry(), net
   }
   const hosts = /* @__PURE__ */ new Set();
   if (egress.profile === "provider-only" && harness !== void 0) {
-    for (const host of registry.harnesses[harness].defaultEgressHosts) {
+    for (const host of egressHostsFor(registry.harnesses[harness], credentialMode)) {
       hosts.add(host.toLowerCase());
     }
   }
@@ -18139,8 +18200,14 @@ var buildSandboxSpec = (input) => {
   const resources = input.resources ?? roleOverride?.resources ?? input.config?.container.resources ?? DEFAULT_CONTAINER_RESOURCES;
   const mounts = input.mounts ?? roleOverride?.mounts ?? input.config?.container.mounts ?? [];
   const rawEgress = input.egress ?? roleOverride?.egress ?? input.config?.container.egress ?? { profile: "provider-only", allowedHosts: [] };
-  const activeHarness = input.credentialPolicy.kind === "harness" ? input.credentialPolicy.harness : void 0;
-  const egress = resolveEgressPolicy(rawEgress, activeHarness, registry, input.egressNetworkName);
+  const policy = input.credentialPolicy;
+  const egress = policy.kind === "harness" ? resolveEgressPolicy(
+    rawEgress,
+    policy.harness,
+    registry,
+    input.egressNetworkName,
+    policy.credentialMode ?? credentialModeFromEnv(registry, policy.harness, input.env)
+  ) : resolveEgressPolicy(rawEgress, void 0, registry, input.egressNetworkName);
   const problems = [];
   if (imageName === "" || /\s/.test(imageName)) {
     problems.push(`Invalid container image name "${imageName}".`);
@@ -83455,13 +83522,37 @@ var withAnsweringModelReport = (agyCommand) => [
   'exit "$agy_exit"'
 ].join("\n");
 
+// src/adapters/antigravity-subscription-auth.ts
+var STAGING_FAILED = `AGY_ERROR: ${JSON.stringify({
+  short_error: "could not store the Antigravity sign-in file in the sandbox home directory",
+  status: "UNAUTHENTICATED"
+})}`;
+var withSubscriptionAuth = (command, envVar) => [
+  'agy_auth="$HOME/.gemini/antigravity-cli/antigravity-oauth-token-unified"',
+  `trap 'rm -f "$agy_auth" "$agy_auth-session"' EXIT`,
+  // In a subshell, so the umask does not reach the files the agent writes.
+  "(",
+  "  umask 077",
+  '  mkdir -p "$HOME/.gemini/antigravity-cli" && rm -f "$agy_auth" "$agy_auth-session" &&',
+  `  case "$${envVar}" in`,
+  `    *'{'*) printf '%s' "$${envVar}" > "$agy_auth" ;;`,
+  `    *) printf '%s' "$${envVar}" | tr -d '[:space:]' | base64 -d > "$agy_auth" ;;`,
+  '  esac && : > "$agy_auth-session" && chmod 600 "$agy_auth" "$agy_auth-session"',
+  `) || { echo ${shellQuote2(STAGING_FAILED)}; exit 1; }`,
+  `unset ${envVar}`,
+  command
+].join("\n");
+
 // src/adapters/antigravity.ts
 var READ_ONLY_DENIED_ACTIONS = ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "mcp(*)"];
 var isReadOnly = (mode) => mode !== "implement" && mode !== "fix";
-var settingsFor = (mode) => JSON.stringify({
-  modelProvider: "gemini",
-  ...isReadOnly(mode) ? { permissions: { deny: READ_ONLY_DENIED_ACTIONS } } : {}
-});
+var settingsArgs = (mode, credentialMode) => {
+  const settings2 = {
+    ...credentialMode === "api-key" ? { modelProvider: "gemini" } : {},
+    ...isReadOnly(mode) ? { permissions: { deny: READ_ONLY_DENIED_ACTIONS } } : {}
+  };
+  return Object.keys(settings2).length === 0 ? [] : ["--settings", shellQuote2(JSON.stringify(settings2))];
+};
 var asFiniteNumber = (value2) => typeof value2 === "number" && Number.isFinite(value2) ? value2 : void 0;
 var antigravityStdin = (prompt) => `${JSON.stringify({ event: "user", message: { role: "user", content: prompt } })}
 `;
@@ -83475,8 +83566,7 @@ var buildAntigravityCommand = (invocation) => {
     "stream-json",
     "--output-format",
     "stream-json",
-    "--settings",
-    shellQuote2(settingsFor(invocation.mode)),
+    ...settingsArgs(invocation.mode, invocation.credentialMode),
     "--model",
     shellQuote2(invocation.modelId),
     ...invocation.effort !== void 0 ? ["--effort", invocation.effort] : [],
@@ -83491,7 +83581,11 @@ var buildAntigravityCommand = (invocation) => {
   if (invocation.outputSchema !== void 0) {
     args2.push("--json-schema", shellQuote2(JSON.stringify(invocation.outputSchema)));
   }
-  return withAnsweringModelReport(args2.join(" "));
+  const command = withAnsweringModelReport(args2.join(" "));
+  if (invocation.credentialMode !== "subscription") return command;
+  const slot = (invocation.registry ?? getDefaultRegistry()).harnesses.antigravity.credentials.subscription;
+  if (slot === void 0) throw new Error("the registry defines no antigravity subscription credential");
+  return withSubscriptionAuth(command, slot.containerEnvVar);
 };
 var extractUsage = (result2) => {
   const usage = isRecord(result2?.usage) ? result2.usage : void 0;
@@ -90478,7 +90572,7 @@ var dummyHostEnvForConfig = (config2) => {
   for (const assignment of assignments) {
     const slot = config2.registry.harnesses[assignment.harness].credentials[assignment.credentialMode];
     if (slot !== void 0) {
-      env[slot.hostEnvVar] = dummyCredentialFor(assignment.harness);
+      env[slot.hostEnvVar] = dummyCredentialFor(assignment.harness, assignment.credentialMode);
     }
   }
   return env;

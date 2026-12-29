@@ -49,6 +49,30 @@ If no prompt appears or [the loop persists](https://community.openai.com/t/canno
 
 `sandcastle-runner.config.json` sets `registry.harnesses.codex.defaultCredentialMode` to `subscription`. Without it, a Codex preflight assumes API-key billing and fails with a billing-mode mismatch, because the preflight never guesses the billing mode from whichever secret is present.
 
+## Antigravity on a personal subscription
+
+Antigravity can run on a personal Google subscription instead of a Gemini API key. The credential is the sign-in file that `agy login` writes, stored as `SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN`. The runner passes it to the container as `ANTIGRAVITY_OAUTH_TOKEN`.
+
+1. On a Linux machine with `agy` 1.6.0, run `agy login --no-browser` and finish the sign-in.
+2. Store the file, base64-encoded, in the `sandcastle-antigravity` environment:
+
+   ```sh
+   base64 < ~/.gemini/antigravity-cli/antigravity-oauth-token-unified | tr -d '\n' |
+     gh secret set SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN --env sandcastle-antigravity
+   ```
+
+   The file's raw JSON works too. Base64 needs no quoting in a shell or a `.env` file.
+3. Set `registry.harnesses.antigravity.defaultCredentialMode` to `subscription` in `sandcastle-runner.config.json`, or set `credentialMode` on each role that uses Antigravity.
+4. Run a manual preflight.
+
+Things to know:
+
+- **Treat the file like a password.** It holds a refresh token for your Google account that keeps working until you revoke it. The agent runs with it inside its container and can read it, as it can any model credential. To revoke it, remove Antigravity from [your Google account's connections](https://myaccount.google.com/connections), then sign in again and replace the secret.
+- **It does not need refreshing.** `agy` renews its one-hour access token in each container, and the stored refresh token stays the same.
+- **Do not also set `SANDCASTLE_ANTIGRAVITY_API_KEY`.** Having both is refused as ambiguous access. A Gemini API key in the subscription slot, or a sign-in file in the API key slot, is refused too.
+- **Network.** With `provider-only` egress, each mode allows only its own hosts. An API key uses `generativelanguage.googleapis.com`. A subscription uses `oauth2.googleapis.com`, `www.googleapis.com`, and `daily-cloudcode-pa.googleapis.com`. Setting `registry.harnesses.antigravity.defaultEgressHosts` replaces the list for both modes.
+- **After moving the `agy` pin,** run a live preflight. The sign-in files are undocumented and can change between versions.
+
 ## Weekly scheduled run
 
 The workflow also runs every Monday at 06:00 UTC. The goal is to catch a retired model, a model ID that has drifted, or an expired key before a real delivery fails.

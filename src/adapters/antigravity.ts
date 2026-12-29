@@ -1,10 +1,13 @@
 /**
  * Hardened Antigravity (`agy`) headless harness adapter for the `agy` 1.6 protocol.
  *
- * - Authenticates strictly via `GEMINI_API_KEY` (`api-key`); subscription mode
- *   is explicitly refused until an unattended authentication path is verified.
- * - Passes inline session settings (`--settings`) for the Gemini provider and
- *   permissions instead of scripting temporary home settings files.
+ * - Authenticates strictly via `GEMINI_API_KEY` (`api-key`) or
+ *   `ANTIGRAVITY_OAUTH_TOKEN` (`subscription`) with zero silent fallback.
+ * - Subscription mode signs in through files in the container's home directory
+ *   (see `antigravity-subscription-auth.ts`).
+ * - Passes inline session settings (`--settings`) for the Gemini API provider
+ *   (`api-key` only) and permissions instead of scripting temporary home
+ *   settings files.
  * - Uses explicit unattended flags (`--mode auto --dangerously-skip-permissions`)
  *   for `implement`/`fix`. Every other mode is read-only through deny rules.
  * - Never uses `--mode plan`: in headless `agy` 1.6 it restricts nothing. It only
@@ -38,8 +41,10 @@ import {
   type HarnessUsage,
   type PrepareCommandResult,
 } from "../core/harness-runner.ts";
+import { getDefaultRegistry, type CredentialMode } from "../core/harness-registry.ts";
 import { isRecord } from "../core/primitives.ts";
 import { withAnsweringModelReport } from "./antigravity-answering-model.ts";
+import { withSubscriptionAuth } from "./antigravity-subscription-auth.ts";
 import { shellQuote } from "./shell-quote.ts";
 
 /**
@@ -51,11 +56,14 @@ const READ_ONLY_DENIED_ACTIONS = ["command(*)", "write_file(*)", "read_url(*)", 
 
 const isReadOnly = (mode: HarnessInvocationMode): boolean => mode !== "implement" && mode !== "fix";
 
-const settingsFor = (mode: HarnessInvocationMode): string =>
-  JSON.stringify({
-    modelProvider: "gemini",
+/** `modelProvider: "gemini"` selects the Gemini API, which bills an API key, so a subscription must not set it. */
+const settingsArgs = (mode: HarnessInvocationMode, credentialMode: CredentialMode): readonly string[] => {
+  const settings = {
+    ...(credentialMode === "api-key" ? { modelProvider: "gemini" } : {}),
     ...(isReadOnly(mode) ? { permissions: { deny: READ_ONLY_DENIED_ACTIONS } } : {}),
-  });
+  };
+  return Object.keys(settings).length === 0 ? [] : ["--settings", shellQuote(JSON.stringify(settings))];
+};
 
 const asFiniteNumber = (value: unknown): number | undefined =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
@@ -75,8 +83,7 @@ export const buildAntigravityCommand = (invocation: HarnessInvocation): string =
     "stream-json",
     "--output-format",
     "stream-json",
-    "--settings",
-    shellQuote(settingsFor(invocation.mode)),
+    ...settingsArgs(invocation.mode, invocation.credentialMode),
     "--model",
     shellQuote(invocation.modelId),
     ...(invocation.effort !== undefined ? ["--effort", invocation.effort] : []),
@@ -94,7 +101,11 @@ export const buildAntigravityCommand = (invocation: HarnessInvocation): string =
     args.push("--json-schema", shellQuote(JSON.stringify(invocation.outputSchema)));
   }
 
-  return withAnsweringModelReport(args.join(" "));
+  const command = withAnsweringModelReport(args.join(" "));
+  if (invocation.credentialMode !== "subscription") return command;
+  const slot = (invocation.registry ?? getDefaultRegistry()).harnesses.antigravity.credentials.subscription;
+  if (slot === undefined) throw new Error("the registry defines no antigravity subscription credential");
+  return withSubscriptionAuth(command, slot.containerEnvVar);
 };
 
 /**

@@ -263,6 +263,17 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     }
   });
 
+  it("passes every billing mode of a provider wherever it passes one, so no mode silently reads as missing", () => {
+    for (const file of ["delivery.yml", "live-preflight.yml"]) {
+      for (const [jobId, job] of Object.entries(readWorkflow(file).parsed.jobs)) {
+        const secrets = collectSecretsReferenced(job);
+        for (const provider of providersForSecrets(secrets)) {
+          expect(secrets, `${file}:${jobId}`).toEqual(expect.arrayContaining([...providerSecretSlotNames(provider)]));
+        }
+      }
+    }
+  });
+
   it("scopes Job 3 (publish) to contents/PR/issues write ONLY (never checks:write) with zero provider, Linear, or review-app secrets", () => {
     const job = parsed.jobs.publish;
     expect(job).toBeDefined();

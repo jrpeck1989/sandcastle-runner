@@ -324,6 +324,7 @@ jobs:
         env:
           SANDCASTLE_PROVIDER_MODE: live
           SANDCASTLE_ANTIGRAVITY_API_KEY: ${{ secrets.SANDCASTLE_ANTIGRAVITY_API_KEY }}
+          SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN: ${{ secrets.SANDCASTLE_ANTIGRAVITY_SUBSCRIPTION_TOKEN }}
         with:
           stage: preflight
           mode: live

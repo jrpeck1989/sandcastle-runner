@@ -3,7 +3,7 @@
  * Every credential used in a simulation is a dummy placeholder value.
  */
 import type { ResolvedRunnerConfig } from "./config-schema.ts";
-import type { ExecutionLimits, HarnessId, Role } from "./harness-registry.ts";
+import type { CredentialMode, ExecutionLimits, HarnessId, Role } from "./harness-registry.ts";
 import { DEFAULT_PROBE_LIMITS, type PreflightReport, type PreflightStage } from "./preflight.ts";
 import type { ProbeFailure } from "./provider-result.ts";
 import type { SimulationBehaviour } from "./simulated-clients.ts";
@@ -86,7 +86,11 @@ export const parsePreflightScenario = (input: string | undefined): PreflightScen
 
 export const preflightScenarioPlan = (name: PreflightScenario): PreflightScenarioPlan => SCENARIO_PLANS[name];
 
-export const dummyCredentialFor = (harness: HarnessId): string => `dummy-simulated-${harness}-credential`;
+/** A fake credential that has the shape its slot requires. */
+export const dummyCredentialFor = (harness: HarnessId, mode: CredentialMode): string => {
+  const dummy = `dummy-simulated-${harness}-credential`;
+  return harness === "antigravity" && mode === "subscription" ? JSON.stringify({ token: { refresh_token: dummy } }) : dummy;
+};
 
 /** Builds dummy host credentials for all active roles except any role withheld by the scenario. */
 export const simulatedHostEnvForConfig = (
@@ -109,7 +113,7 @@ export const simulatedHostEnvForConfig = (
     if (assignment.harness === withheldHarness) continue;
     const slot = config.registry.harnesses[assignment.harness].credentials[assignment.credentialMode];
     if (slot !== undefined) {
-      env[slot.hostEnvVar] = dummyCredentialFor(assignment.harness);
+      env[slot.hostEnvVar] = dummyCredentialFor(assignment.harness, assignment.credentialMode);
     }
   }
   return env;
