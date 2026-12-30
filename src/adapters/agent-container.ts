@@ -9,6 +9,7 @@
  * trusts the agent's clone.
  */
 import { randomBytes } from "node:crypto";
+import { posix } from "node:path";
 import { AGENT_WORKSPACE_DIR, buildAgentContainerArgs, CONTAINER_START_FAILED } from "../core/agent-container.ts";
 import type { TeardownReport } from "../core/bounded-sandbox.ts";
 import { containerCliEnvironment } from "../core/check-container.ts";
@@ -224,6 +225,10 @@ export const ensureContainerImage = async (
   };
 };
 
+/** True for the workspace itself or any parent of it, however the path is spelled. Mounts inside it are fine. */
+const coversWorkspace = (target: string): boolean =>
+  `${AGENT_WORKSPACE_DIR}/`.startsWith(`${posix.normalize(target).replace(/\/+$/, "")}/`);
+
 export const createContainerSandboxRunner = (options: ContainerSandboxRunnerOptions): SandboxRunner => {
   const exec = options.exec ?? execContainerCli;
 
@@ -232,7 +237,7 @@ export const createContainerSandboxRunner = (options: ContainerSandboxRunnerOpti
     run: async (request) => {
       const { spec, limits } = request;
       const problems = isolationProblems(request);
-      if (spec.mounts.some(({ target }) => `${AGENT_WORKSPACE_DIR}/`.startsWith(`${target.replace(/\/+$/, "")}/`))) {
+      if (spec.mounts.some(({ target }) => coversWorkspace(target))) {
         problems.push(`A configured mount would cover the repository at ${AGENT_WORKSPACE_DIR}.`);
       }
       if (problems.length > 0) return notStarted(`Refused to start the agent container: ${problems.join(" ")}`);

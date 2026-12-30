@@ -12,6 +12,12 @@ import type { HarnessInvocationMode } from "./harness-runner.ts";
 import type { BaseRef, BranchFacts, BranchPlan } from "./issue-branch.ts";
 import type { PublishResult } from "./publish-plan.ts";
 
+/** A host directory shared with one agent run. Runners must always mount it read-only. */
+export interface ReadOnlyMount {
+  readonly source: string;
+  readonly target: string;
+}
+
 export interface AgentRunRequest {
   readonly prompt: string;
   readonly assignment?: ResolvedRoleAssignment;
@@ -22,6 +28,8 @@ export interface AgentRunRequest {
   /** Native JSON Schema enforced by harnesses supporting `native-json-schema`. */
   readonly outputSchema?: Readonly<Record<string, unknown>>;
   readonly structuredOutputMode?: StructuredOutputMode;
+  /** Extra mounts for this run only, on top of the configured ones. */
+  readonly readOnlyMounts?: readonly ReadOnlyMount[];
 }
 
 export interface AgentRunResult extends ProcessResult {
@@ -84,7 +92,10 @@ export interface WorkSession {
   readonly publish: () => Promise<PublishResult>;
   /** Computes the exact diff and stat between the verified immediate parent commit (`base.sha`) and current `head`. */
   readonly diffAgainstBase: () => Promise<ReviewDiffContext>;
-  /** Runs the independent reviewer in a fresh, isolated checkout and detects any working-tree or git mutation. */
+  /**
+   * Runs the independent reviewer in a fresh, isolated checkout and detects any working-tree or git mutation.
+   * The `node_modules` of a passed `runCheck` on the same commit is offered to the run as a read-only mount.
+   */
   readonly runReview: (request: AgentRunRequest) => Promise<ReviewRunOutcome>;
   /** Reads the current remote tip of the selected base branch to detect parent-only movement / base drift. */
   readonly checkBaseTip: () => Promise<string | null>;

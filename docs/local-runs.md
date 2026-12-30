@@ -69,7 +69,7 @@ For the full Linear reference — including branch naming, CI `LINEAR_API_KEY` j
 { "container": { "mounts": [{ "source": "~/.cache/my-tool", "target": "/opt/cache" }] } }
 ```
 
-Mounts are read-only unless you set `"readOnly": false`. `source` may start with `~` or be relative to the repository. Set `roles.<role>.container.mounts` to give one role different mounts. Check containers get no mounts. Do not mount directories that hold credentials: the agent can read them.
+Mounts are read-only unless you set `"readOnly": false`. `source` may start with `~` or be relative to the repository. Set `roles.<role>.container.mounts` to give one role different mounts. Check containers get no mounts. Independent reviews also get the `node_modules` that the passed check installed for the same commit, always read-only, unless the commit tracks its own `node_modules` or you mount something there yourself. Do not mount directories that hold credentials: the agent can read them.
 
 ## Alerts
 

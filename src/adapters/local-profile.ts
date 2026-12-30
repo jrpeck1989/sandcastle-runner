@@ -193,6 +193,22 @@ const releaseAbandonedClaim = async (
   return true;
 };
 
+const withTrailingSlash = (path: string): string => `${path.replace(/\/+$/, "")}/`;
+
+/**
+ * Adds a run's own mounts to the configured ones, always read-only. A configured mount at or below the
+ * same target wins, because container runtimes refuse duplicate targets and cannot nest inside a read-only mount.
+ */
+const withReadOnlyMounts = (
+  configured: readonly ContainerMount[],
+  requested: AgentRunRequest["readOnlyMounts"] = [],
+): readonly ContainerMount[] => [
+  ...configured,
+  ...requested
+    .filter(({ target }) => !configured.some((mount) => withTrailingSlash(mount.target).startsWith(withTrailingSlash(target))))
+    .map(({ source, target }) => ({ source, target, readOnly: true })),
+];
+
 /** Exported for tests. */
 export const agentRunner =
   (
@@ -228,7 +244,7 @@ export const agentRunner =
     const run = await runner.run({
       repoDir: cwd,
       branch: "",
-      spec: built.spec,
+      spec: { ...built.spec, mounts: withReadOnlyMounts(built.spec.mounts, request.readOnlyMounts) },
       agent: {
         kind: "command",
         name: assignment.harness,

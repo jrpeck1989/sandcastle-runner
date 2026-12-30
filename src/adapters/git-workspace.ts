@@ -21,10 +21,14 @@
  *   container runner in production, or local cleared-env runner in offline
  *   simulations) on a git-less, owner-only randomized checkout copy, followed
  *   by a tamper diff returning a distinct `tampered` outcome.
+ * - Only the `node_modules` of a passed check is kept, only for reviews of that
+ *   exact commit, and only as a read-only mount. Every new check discards it first.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { AGENT_WORKSPACE_DIR } from "../core/agent-container.ts";
+import { errorMessage } from "../core/bounded-sandbox.ts";
 import { checkOutcome, type CheckOutcome } from "../core/check-outcome.ts";
 import type {
   AgentRunRequest,
@@ -32,6 +36,7 @@ import type {
   BranchState,
   CheckCommandRunner,
   GitWorkspace,
+  ReadOnlyMount,
   ReviewDiffContext,
   ReviewRunOutcome,
   WorkSession,
@@ -455,6 +460,9 @@ interface FetchedAgentState {
   readonly quarantineRef?: string;
 }
 
+/** Never follows a symlink: agent-written code created whatever is at `path`. */
+const statWithoutFollowing = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+
 const session = (ctx: SessionContext): WorkSession => {
   const { repo, paths, branch, base } = ctx;
   const { inRepo } = repo;
@@ -463,6 +471,37 @@ const session = (ctx: SessionContext): WorkSession => {
   let lastKnownRemoteTip = ctx.lastKnownRemoteTip;
   let currentAnchorTip = ctx.startTip;
   const warn = ctx.warn ?? ((message: string) => void process.stderr.write(`sandcastle-runner: ${message}\n`));
+
+  // Under the check prefix, so `removePaths` also clears one that a crashed run left behind.
+  const dependenciesDir = join(paths.root, `${paths.checkPrefix}-deps`);
+  let retainedDependencies: { readonly tip: string; readonly nodeModulesDir: string } | undefined;
+
+  const discardDependencies = (): void => {
+    retainedDependencies = undefined;
+    const reason = removeTree(dependenciesDir);
+    if (reason !== null) warn(`could not remove ${dependenciesDir}: ${reason}`);
+  };
+
+  /** Best effort: a review without installed dependencies is better than a failed check. */
+  const retainDependencies = (tree: string, tip: string): void => {
+    try {
+      const installed = join(tree, "node_modules");
+      if (statWithoutFollowing(installed)?.isDirectory() !== true) return;
+      mkdirSync(dependenciesDir, { mode: 0o700 });
+      const nodeModulesDir = join(realpathSync(dependenciesDir), "node_modules");
+      renameSync(installed, nodeModulesDir);
+      retainedDependencies = { tip, nodeModulesDir };
+    } catch (error) {
+      warn(`could not keep the check's node_modules for the review: ${errorMessage(error)}`);
+      discardDependencies();
+    }
+  };
+
+  /** Nothing is mounted over a `node_modules` entry that the commit itself tracks, a dangling symlink included. */
+  const dependencyMounts = (reviewDir: string, tip: string): readonly ReadOnlyMount[] =>
+    retainedDependencies?.tip === tip && statWithoutFollowing(join(reviewDir, "node_modules")) === undefined
+      ? [{ source: retainedDependencies.nodeModulesDir, target: `${AGENT_WORKSPACE_DIR}/node_modules` }]
+      : [];
 
   const randomIndexPath = (dir: string, prefix: string): string =>
     join(dir, `${prefix}-${randomBytes(8).toString("hex")}`);
@@ -618,6 +657,7 @@ const session = (ctx: SessionContext): WorkSession => {
     },
 
     runCheck: async (): Promise<CheckOutcome> => {
+      discardDependencies();
       const { tip } = fetchedAgentState ?? (await readAgentBranch());
       const home = realpathSync(mkdtempSync(join(paths.root, `${paths.checkPrefix}-`)));
       const tree = join(home, "tree");
@@ -638,7 +678,9 @@ const session = (ctx: SessionContext): WorkSession => {
           timeoutMs: ctx.checkLimitMs,
         });
         const { changed } = await compareWithCommit(tree, tip, verifyIndex);
-        return checkOutcome(ctx.checkCommand, run, changed);
+        const outcome = checkOutcome(ctx.checkCommand, run, changed);
+        if (outcome.status === "passed") retainDependencies(tree, tip);
+        return outcome;
       } finally {
         const reason = removeTree(home);
         if (reason !== null) warn(`could not remove ${home}: ${reason}`);
@@ -744,9 +786,15 @@ const session = (ctx: SessionContext): WorkSession => {
           inReviewDir,
         );
 
-        const run = await ctx.runAgent(reviewDir, { ...request, mode: request.mode ?? "review" });
+        const readOnlyMounts = [...(request.readOnlyMounts ?? []), ...dependencyMounts(reviewDir, tip)];
+        const run = await ctx.runAgent(reviewDir, {
+          ...request,
+          mode: request.mode ?? "review",
+          ...(readOnlyMounts.length === 0 ? {} : { readOnlyMounts }),
+        });
 
         // Fail-closed mutation checks: inspect working tree, HEAD symref, HEAD commit, and all branch refs.
+        // The container runtime leaves an empty `node_modules` mountpoint here; git does not report empty directories.
         const mutationReasons: string[] = [];
         const { changed, added } = await compareWithCommit(reviewDir, tip, verifyIndex);
         const mutatedFiles = [...changed, ...added].sort();

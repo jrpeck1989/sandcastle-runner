@@ -64,6 +64,37 @@ describe("running an agent directly on its disposable clone", () => {
     ]);
   });
 
+  it("allows a read-only mount inside the workspace, such as node_modules, after the workspace itself", async () => {
+    const { calls, exec } = runtimeThat(() => ({}));
+    const result = await createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {} }).run(
+      requestWith({ mounts: [{ source: "/deps/node_modules", target: "/home/agent/workspace/node_modules", readOnly: true }] }),
+    );
+    expect(result.sandboxFailed).toBe(false);
+    expect(flagValues(calls[0]?.args ?? [], "-v")).toEqual([
+      "/work/clone:/home/agent/workspace",
+      "/deps/node_modules:/home/agent/workspace/node_modules:ro",
+    ]);
+  });
+
+  it.each([
+    "/home/agent/workspace",
+    "/home/agent/workspace/",
+    "/home/agent/workspace/.",
+    "/home/agent//workspace",
+    "//home/agent/workspace",
+    "/home/agent",
+    "/home",
+    "/",
+  ])("refuses a mount at %s, which would cover the workspace", async (target) => {
+    const { calls, exec } = runtimeThat(() => ({}));
+    const result = await createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {} }).run(
+      requestWith({ mounts: [{ source: "/elsewhere", target, readOnly: true }] }),
+    );
+    expect(calls).toEqual([]);
+    expect(result.sandboxFailed).toBe(true);
+    expect(result.error).toContain("would cover the repository");
+  });
+
   it("drops privileges and keeps the credential out of the visible command line", async () => {
     const { calls, exec } = runtimeThat(() => ({}));
     const runner = createContainerSandboxRunner({
