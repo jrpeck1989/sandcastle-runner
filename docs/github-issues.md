@@ -142,5 +142,5 @@ For **Stack** configuration, **Restack** rules, **Formal Change Request**s, CI *
 ## Settling and closing tickets
 
 - When `Publish` and `Report` succeed, `Settle Ticket` moves the issue to `factory:awaiting-human` without posting a noise comment.
-- When a run fails, is cancelled, or is not approved, `Settle Ticket` moves the issue to `factory:blocked` and posts a **Handoff** comment with next steps.
+- When a run fails, is cancelled, or is not approved, `Settle Ticket` moves the issue to `factory:blocked` and posts a **Handoff** comment with next steps. When an **Engineer** job failed, the comment also says why in general terms, for example that preflight stopped because a provider credential is missing. The full error stays in the run.
 - The runner never merges pull requests and never closes GitHub issues. Humans review and merge **Runner PR**s and close the corresponding issues as usual.

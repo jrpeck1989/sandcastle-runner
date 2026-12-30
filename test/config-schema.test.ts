@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  clampContainerResources,
   DEFAULT_CONTAINER_RESOURCES,
   parseRunnerConfig,
   validateConfigPath,
@@ -20,7 +21,7 @@ describe("public config schema validation", () => {
     expect(result.config.prCopyMode).toBe("llm");
     expect(result.config.container.runtime).toBe("docker");
     expect(result.config.container.resources).toEqual(DEFAULT_CONTAINER_RESOURCES);
-    expect(result.config.container.resources).toEqual({ memory: "4g", cpus: 2, pidsLimit: 512 });
+    expect(result.config.container.resources).toEqual({ memory: "4g", cpus: 4, pidsLimit: 512 });
     expect(result.config.container.mounts).toEqual([]);
     expect(result.config.container.egress).toEqual({ profile: "provider-only", allowedHosts: [] });
     expect(result.config.verifiedCapabilities.requireVerifiedModels).toBe(true);
@@ -336,4 +337,30 @@ describe("optional github-native stack limits", () => {
     const parsed = parseRunnerConfig({ schemaVersion: 1, stack: { [key]: value } });
     expect(parsed.ok ? [] : parsed.issues.map((issue) => issue.path)).toEqual([`stack.${key}`]);
   });
+});
+
+describe("clampContainerResources", () => {
+  it("caps cpus when requested cpus exceed host availableCpus while preserving other fields", () => {
+    const clamped = clampContainerResources({ memory: "8g", cpus: 4, pidsLimit: 1024 }, 2);
+    expect(clamped).toEqual({ memory: "8g", cpus: 2, pidsLimit: 1024 });
+
+    const fractional = clampContainerResources(DEFAULT_CONTAINER_RESOURCES, 0.5);
+    expect(fractional).toEqual({ memory: "4g", cpus: 0.5, pidsLimit: 512 });
+  });
+
+  it("returns the original resources unchanged when cpus are within host availableCpus", () => {
+    const exact = { memory: "4g", cpus: 4, pidsLimit: 512 };
+    expect(clampContainerResources(exact, 4)).toBe(exact);
+
+    const below = { memory: "4g", cpus: 2, pidsLimit: 512 };
+    expect(clampContainerResources(below, 8)).toBe(below);
+  });
+
+  it.each([0, -2, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    "returns the original resources unchanged when availableCpus is non-positive or non-finite (%s)",
+    (availableCpus) => {
+      const resources = { memory: "4g", cpus: 4, pidsLimit: 512 };
+      expect(clampContainerResources(resources, availableCpus)).toBe(resources);
+    },
+  );
 });

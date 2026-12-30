@@ -100,6 +100,7 @@ import { parseRepositorySlug, previewQueue, type NextCandidate, type QueueAction
 import { redactSecrets, sanitise, secretValuesFrom } from "../core/redaction.ts";
 import { loaded, missing, type NativeStack } from "../core/pull-evidence.ts";
 import { validateReviewApproval } from "../core/review-verdict.ts";
+import { engineerFailureKind } from "../core/engineer-failure.ts";
 import { decideSettlement, parseSettleJobs, renderSettleHandover } from "../core/settle-ticket.ts";
 import {
   deliveryFrom,
@@ -827,6 +828,7 @@ const runEngineerStage = async ({ cwd, env, writeLog }: ActionContext): Promise<
         approved: approved ? "true" : "false",
         needs_fix: result.outcome === "needs-fix" ? "true" : "false",
         checkpoint_path: checkpointPath,
+        failure_kind: engineerFailureKind(result),
       });
 
       const redactList = [...secretValuesFrom(env), ...Object.values(dummyHostEnvForConfig(config))];

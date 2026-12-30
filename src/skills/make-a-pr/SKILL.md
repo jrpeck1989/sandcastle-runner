@@ -42,25 +42,25 @@ Not in this PR: <one line naming what a reader might expect here and where it li
 
 ## Test it yourself
 
-About <N> minutes. Start with `git fetch origin && git checkout <branch>`.
+About <N> minutes. Start with `git fetch origin && git checkout <branch>`. Manual steps below were not run by the author.
 
 <Keep only the headings below that this PR gives the reviewer something to do under.>
 
 ### Command line
 
-1. `<exact command>` (Not run by the author — PR writer is read-only.)
+1. `<exact command>`
    Expect: <what a pass looks like: the line of output, the exit code, or the file created>.
 
 ### UI
 
-1. Start the app with `<command>` and open <URL>. (Not run by the author — PR writer is read-only.)
-2. <Action on a screen this PR built or changed>. (Not run by the author — PR writer is read-only.)
+1. Start the app with `<command>` and open <URL>.
+2. <Action on a screen this PR built or changed>.
    Expect: <what you should see>.
 
 ### GitHub and admin consoles
 
-1. Open <full URL or exact click path>. (Not run by the author — PR writer is read-only.)
-2. <Action>. (Not run by the author — PR writer is read-only.)
+1. Open <full URL or exact click path>.
+2. <Action>.
    Expect: <what you should see>.
 
 ## Decisions needed
@@ -98,7 +98,8 @@ State the problem, not the solution. "The factory could claim an issue with a mo
 These are steps for the reviewer to repeat by hand. They are separate from Checks, which reports what the runner already ran.
 
 - Start by checking out the branch by name (`git fetch origin && git checkout <branch>`), because no pull request number exists yet when the description is written.
-- You cannot run commands, so mark every step "Not run by the author" unless it is the exact check command the runner itself ran.
+- State once at the top of `## Test it yourself` that the manual steps were not run by the author; do not repeat a boilerplate tag on every numbered step, and never mention internal runner roles (such as "PR writer is read-only").
+- Do not list unit-test commands that already ran inside the repository's verification check under `### Command line` as unrun manual steps.
 - Every step has an "Expect" line. A step without one cannot fail, so it proves nothing.
 - Show the new behaviour first. When the PR adds a guard or a refusal, add one step that triggers it and shows it refusing.
 - Keep to the shortest path that would convince a sceptical reviewer, usually three to six steps under each heading you use. This is a demonstration, not the test suite.

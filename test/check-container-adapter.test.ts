@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { availableParallelism, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -168,6 +168,45 @@ describe("createContainerCheckRunner", () => {
       command: "podman",
       args: ["rm", "-f", containerName],
     });
+  });
+
+  it("clamps default and configured container CPUs to availableCpus", async () => {
+    const cpuArgFor = async (options: {
+      resources?: { memory: string; cpus: number; pidsLimit: number };
+      availableCpus?: number;
+    }): Promise<string | undefined> => {
+      const calls: ContainerExecCall[] = [];
+      const runner = createContainerCheckRunner({
+        runtime: "docker",
+        image: "node:24-bookworm-slim",
+        ...options,
+        exec: (call) => {
+          calls.push(call);
+          return Promise.resolve({ lines: [], exitCode: 0, timedOut: false });
+        },
+      });
+      await runner({
+        workspaceHostDir: "/tmp/check-cpu/tree",
+        ceilingDir: "/tmp/check-cpu",
+        command: "npm run check",
+        timeoutMs: 30_000,
+      });
+      const args = calls[0]?.args ?? [];
+      const idx = args.indexOf("--cpus");
+      return idx === -1 ? undefined : args[idx + 1];
+    };
+
+    // Default 4 CPUs clamped down on a 2-CPU host, preserved on 4-CPU and 8-CPU hosts.
+    expect(await cpuArgFor({ availableCpus: 2 })).toBe("2");
+    expect(await cpuArgFor({ availableCpus: 4 })).toBe("4");
+    expect(await cpuArgFor({ availableCpus: 8 })).toBe("4");
+
+    // Explicit resources exceeding host CPUs are clamped; lower requests are preserved.
+    expect(await cpuArgFor({ resources: { memory: "8g", cpus: 8, pidsLimit: 1024 }, availableCpus: 4 })).toBe("4");
+    expect(await cpuArgFor({ resources: { memory: "4g", cpus: 2, pidsLimit: 512 }, availableCpus: 4 })).toBe("2");
+
+    // Omitting availableCpus defaults to os.availableParallelism().
+    expect(await cpuArgFor({})).toBe(String(Math.min(4, availableParallelism())));
   });
 
   it.skipIf(LOCAL_DOCKER_IMAGE === null)(

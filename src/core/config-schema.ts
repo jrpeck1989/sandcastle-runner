@@ -217,11 +217,27 @@ export type ConfigPathValidationResult =
   | { readonly ok: true }
   | { readonly ok: false; readonly issue: ConfigIssue };
 
-/** Engineering-grade container defaults (4 GB RAM, 2 CPUs, 512 PIDs). */
+/** Engineering-grade container defaults (4 GB RAM, 4 CPUs, 512 PIDs). */
 export const DEFAULT_CONTAINER_RESOURCES: ContainerResources = {
   memory: "4g",
-  cpus: 2,
+  cpus: 4,
   pidsLimit: 512,
+};
+
+/**
+ * Caps `resources.cpus` so it never exceeds the host's `availableCpus`,
+ * preventing container runtimes from rejecting `--cpus` values larger than
+ * the host CPU count. Returns `resources` unchanged when `availableCpus` is
+ * not a positive finite number or `resources.cpus <= availableCpus`.
+ */
+export const clampContainerResources = (
+  resources: ContainerResources,
+  availableCpus: number,
+): ContainerResources => {
+  if (!Number.isFinite(availableCpus) || availableCpus <= 0 || resources.cpus <= availableCpus) {
+    return resources;
+  }
+  return { ...resources, cpus: availableCpus };
 };
 
 export const DEFAULT_CHECKS_TIMEOUT_MS = 600_000;

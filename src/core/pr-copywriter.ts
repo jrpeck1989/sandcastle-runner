@@ -547,10 +547,44 @@ const buildTrustedChecksSection = (
   ].join("\n");
 };
 
+const MANUAL_STEPS_NOT_RUN_NOTICE = "_Note: Manual verification steps below were not run by the runner._";
+
 /**
- * Ensures `## Test it yourself` uses the branch name (never `gh pr checkout <number>`)
- * and marks every numbered step `"Not run by the author"` unless it is the exact
- * check command the runner itself ran.
+ * Strips any leaked "PR writer is read-only" phrasing from a single non-fenced
+ * line of `## Test it yourself`, preserving surrounding sentence punctuation.
+ */
+const stripLeakedPrWriterReadOnly = (line: string): string => {
+  const withoutFullTag = line
+    .replace(
+      /[ \t]*[_*]?\(\s*not run by the author\s*(?:[—–-]{1,2}|[,:;])\s*pr writer is read-only\.?\s*\)[_*]?/gi,
+      "",
+    )
+    .replace(
+      /[ \t]*[_*]?\(\s*pr writer is read-only\s*(?:[—–-]{1,2}|[,:;])\s*not run by the author\.?\s*\)[_*]?/gi,
+      "",
+    );
+  const preservePeriod = (match: string, dot: string, offset: number, full: string): string => {
+    const charBefore = full[offset - 1];
+    const charAfter = full[offset + match.length];
+    return dot === "." && charBefore !== "." && charAfter !== "." ? "." : "";
+  };
+  const withoutParenClause = withoutFullTag.replace(
+    /[ \t]*[_*]?\(\s*pr writer is read-only(\.?)\s*\)[_*]?/gi,
+    preservePeriod,
+  );
+  const withoutDashClause = withoutParenClause.replace(
+    /[ \t]*(?:[—–-]{1,2}|[,:;])[ \t]*pr writer is read-only(\.?)/gi,
+    preservePeriod,
+  );
+  return withoutDashClause.replace(/[ \t]+$/, "");
+};
+
+/**
+ * Ensures `## Test it yourself` uses the branch name (never `gh pr checkout <number>`),
+ * strips any leaked "PR writer is read-only" boilerplate, and prepends a single
+ * section-level notice when numbered manual steps exist (excluding the runner's
+ * own check command) and the section does not already state that manual steps
+ * were not run by the author or runner.
  */
 const hardenTestItYourselfSection = (rawSection: string, context: DeterministicPrCopyInput): string => {
   const checkoutCmd = `git fetch origin && git checkout ${context.branch}`;
@@ -560,37 +594,46 @@ const hardenTestItYourselfSection = (rawSection: string, context: DeterministicP
   );
   const checkCmd = context.checkCommand.trim();
   const lines = withBranchCheckout.split("\n");
-  const out: string[] = [];
+  const cleanedLines: string[] = [];
   let inFence = false;
+  let hasManualNumberedStep = false;
+  let hasNotRunNotice = false;
 
-  for (let i = 0; i < lines.length; i += 1) {
-    const line = lines[i] ?? "";
-    if (isFenceDelimiter(line)) {
+  for (const rawLine of lines) {
+    if (isFenceDelimiter(rawLine)) {
       inFence = !inFence;
-      out.push(line);
+      cleanedLines.push(rawLine);
       continue;
     }
-    if (!inFence && /^\s*\d+\.\s+\S/.test(line)) {
-      // Gather continuation lines belonging to this numbered step to check if already annotated.
-      const stepLines = [line];
-      for (let j = i + 1; j < lines.length; j += 1) {
-        const next = lines[j] ?? "";
-        if (/^\s*\d+\.\s+\S/.test(next) || /^#{1,6}\s+/.test(next) || next.trim() === "") break;
-        stepLines.push(next);
-      }
-      const stepBlock = stepLines.join(" ");
-      const alreadyMarked = /not run by the author/i.test(stepBlock);
+    if (inFence) {
+      cleanedLines.push(rawLine);
+      continue;
+    }
+    const line = stripLeakedPrWriterReadOnly(rawLine);
+    if (rawLine.trim() !== "" && line.trim() === "") {
+      continue;
+    }
+    cleanedLines.push(line);
+
+    if (/\bnot run by the (?:author|runner)\b/i.test(line)) {
+      hasNotRunNotice = true;
+    }
+
+    if (/^\s*\d+\.\s+\S/.test(line)) {
       const isRunnerCheckStep =
         checkCmd !== "" &&
         (line.includes(`\`${checkCmd}\``) || line.replace(/^\s*\d+\.\s+/, "").trim() === checkCmd);
-      if (!alreadyMarked && !isRunnerCheckStep) {
-        out.push(`${line} _(Not run by the author.)_`);
-        continue;
+      if (!isRunnerCheckStep) {
+        hasManualNumberedStep = true;
       }
     }
-    out.push(line);
   }
-  return out.join("\n");
+
+  const cleaned = cleanedLines.join("\n").trim();
+  if (hasManualNumberedStep && !hasNotRunNotice) {
+    return `${MANUAL_STEPS_NOT_RUN_NOTICE}\n\n${cleaned}`;
+  }
+  return cleaned;
 };
 
 const buildCollapsedDetailsBlock = (
@@ -611,7 +654,7 @@ const buildCollapsedDetailsBlock = (
   const innerLines: string[] = [
     `- Branch: \`${context.branch}\``,
     `- Reviewed base commit: \`${context.base.branch}\` @ \`${context.base.sha}\``,
-    `- Reviewed head commit: \`${context.headSha}\` (${String(commitsAheadOfBase(context.diff))} commit(s) ahead of base)`,
+    `- Reviewed head commit: \`${context.headSha}\` (${String(commitsAheadOfBase(context.diff))} work commit(s))`,
     `- Files changed: ${String(changedCount)}`,
     ...(context.ticket.parent !== undefined && context.ticket.parent !== null
       ? [
@@ -817,7 +860,7 @@ export const generateDeterministicPrCopy = (
       `_Generated without a PR writer model${fallbackDetail}: a narrative summary of the problem could not be written automatically; see the linked ticket._`,
     ].join("\n"),
     "What shipped": [
-      `- Automated delivery of ${input.ticket.displayId} on branch \`${input.branch}\` targeting \`${input.base.branch}\` (\`${shortSha(input.base.sha)}\`): ${String(commitsAheadOfBase(input.diff))} commit(s) touching ${String(changedCount)} file(s).`,
+      `- Automated delivery of ${input.ticket.displayId} on branch \`${input.branch}\` targeting \`${input.base.branch}\` (\`${shortSha(input.base.sha)}\`): ${String(commitsAheadOfBase(input.diff))} work commit(s) touching ${String(changedCount)} file(s).`,
       "- _Capability descriptions could not be written without a PR writer model; see the changed files and diff stat in the collapsed notes below._",
     ].join("\n"),
     Checks: buildTrustedChecksSection(input),
@@ -855,7 +898,7 @@ const FALLBACK_WRITING_RULES = [
   "1. `## Why`: 1-3 sentences stating the problem that existed before, ending with a neutral ticket reference (e.g. `Ref: #N`).",
   "2. `## What shipped`: at most 6 bullets naming user/system capabilities (not file lists).",
   "3. `## Checks`: include a `Not checked:` bullet naming anything unverified, simulated, or assumed (the runner populates check results, approval, and SHAs).",
-  "4. `## Test it yourself`: manual verification steps using `git fetch origin && git checkout <branch>` under only the applicable headings (`### Command line`, `### UI`, `### GitHub and admin consoles`), each step with an `Expect:` line and marked `Not run by the author` unless it is the runner's check command. If no heading applies, write one line naming the check that covers the change.",
+  '4. `## Test it yourself`: manual verification steps using `git fetch origin && git checkout <branch>` under only the applicable headings (`### Command line`, `### UI`, `### GitHub and admin consoles`), each step with an `Expect:` line. State once at the top of the section that the manual steps were not run by the author (do not tag every numbered step and never mention internal runner roles such as "PR writer is read-only"), and do not list unit-test commands already run in the repository\'s verification check under `### Command line`. If no heading applies, write one line naming the check that covers the change.',
   "5. `## Decisions needed`: lettered options with the recommended option A first, or `None. This can merge once reviewed.`",
   "6. `## Risk`: `**Door:** <one-way or two-way>. **Blast radius:** <widest thing that could break>.`",
 ].join("\n");
@@ -928,8 +971,8 @@ export const buildPrWriterPrompt = (input: PrWriterPromptInput): string => {
           "- Not checked: <anything unverified, simulated, or assumed>",
           "",
           "## Test it yourself",
-          `About <N> minutes. Start with \`git fetch origin && git checkout ${input.branch}\`.`,
-          "<Only applicable ### Command line / ### UI / ### GitHub and admin consoles headings, with steps marked 'Not run by the author' unless it is the check command, or one line naming the check>",
+          `About <N> minutes. Start with \`git fetch origin && git checkout ${input.branch}\`. Manual steps below were not run by the author.`,
+          "<Only applicable ### Command line / ### UI / ### GitHub and admin consoles headings without per-step 'Not run by the author' tags or unit-test commands already run by the verification check, or one line naming the check>",
           "",
           "## Decisions needed",
           "<Lettered options with recommendation A first, or 'None. This can merge once reviewed.'>",
@@ -956,7 +999,8 @@ export const buildPrWriterPrompt = (input: PrWriterPromptInput): string => {
     "- Never use GitHub automatic issue-closing keywords (Closes, Fixes, Resolves + #N or issue URL) anywhere in the title or body.",
     `- Reference the ticket neutrally as \`Ref: ${input.ticket.displayId}\` (or \`Relates to ${input.ticket.displayId}\`).`,
     `- For local checkout in \`## Test it yourself\`, use \`git fetch origin && git checkout ${input.branch}\` (never a pull request number).`,
-    `- Because you cannot run commands, mark every step in \`## Test it yourself\` with "Not run by the author" unless it is the exact check command \`${redactSecrets(input.checkCommand, secrets)}\` that the runner already ran.`,
+    `- State once at the top of \`## Test it yourself\` that the manual steps were not run by the author; do not repeat a boilerplate tag on every numbered step, and never mention internal runner roles (such as "PR writer is read-only").`,
+    `- Do not duplicate unit-test commands already run inside \`${redactSecrets(input.checkCommand, secrets)}\` under \`### Command line\` as unrun manual steps.`,
     "- Do NOT emit raw `<details>` HTML blocks — the runner appends the collapsed changed files, diff stat, reviewed commit SHAs, and Pipeline review record automatically from its own verified evidence.",
     "- Do NOT fabricate check results, approval claims, or commit SHAs — the runner fills `## Checks` from its own evidence while keeping your honest `Not checked:` caveat.",
     "- Never include secrets, tokens, credentials, or `@username` mentions.",
@@ -977,7 +1021,7 @@ export const buildPrWriterPrompt = (input: PrWriterPromptInput): string => {
     "",
     `- Branch: \`${input.branch}\``,
     `- Base: \`${input.base.branch}\` @ \`${shortSha(input.base.sha)}\``,
-    `- Head: \`${shortSha(input.headSha)}\` (${String(commitsAheadOfBase(input.diff))} commit(s) ahead of base)`,
+    `- Head: \`${shortSha(input.headSha)}\` (${String(commitsAheadOfBase(input.diff))} work commit(s))`,
     `- Verification check (\`${redactSecrets(input.checkCommand, secrets)}\`): ${describeCheck(input.check)}`,
     "",
     "<review-outcome>",

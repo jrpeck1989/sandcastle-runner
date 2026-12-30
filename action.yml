@@ -139,6 +139,8 @@ outputs:
     description: "'true' when independent review approved the candidate."
   needs_fix:
     description: "'true' when independent review requested bounded fixes."
+  failure_kind:
+    description: "Engineer stage: why it stopped, from a closed list of names (empty on success)."
   published:
     description: "'true' when PR publication succeeded."
   pr_number:

@@ -93,7 +93,7 @@ describe("filesystem config loader", () => {
     expect(loaded.ok).toBe(true);
     if (!loaded.ok) return;
     expect(loaded.sourcePath).toBeUndefined();
-    expect(loaded.config.container.resources).toEqual({ memory: "4g", cpus: 2, pidsLimit: 512 });
+    expect(loaded.config.container.resources).toEqual({ memory: "4g", cpus: 4, pidsLimit: 512 });
   });
 
   it("rejects path traversal, external absolute paths, and symlink escapes (STD-5)", () => {

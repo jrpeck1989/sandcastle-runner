@@ -885,7 +885,7 @@ const auditContainer = (
         status: "warn",
         code: "DOCTOR_CONTAINER_LOW_RESOURCES",
         message: `Container resource limits (memory=${config.container.resources.memory}, pidsLimit=${config.container.resources.pidsLimit}) are below recommended engineering minimums (1g RAM, 256 PIDs).`,
-        remediation: 'Raise `container.resources` (default is memory "4g", cpus 2, pidsLimit 512) to avoid OOM failures during builds and tests.',
+        remediation: 'Raise `container.resources` (default is memory "4g", cpus 4, pidsLimit 512) to avoid OOM failures during builds and tests.',
       });
     }
 

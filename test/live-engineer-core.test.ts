@@ -7,9 +7,11 @@ import {
 import { createInMemoryCheckpointStore } from "../src/core/checkpoint.ts";
 import { brandSimulatedWriter } from "../src/core/claim-gate.ts";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
-import { runTicket } from "../src/core/delivery-engine.ts";
+import { runTicket, type BlockedResult, type RefusedResult } from "../src/core/delivery-engine.ts";
+import { engineerFailureKind } from "../src/core/engineer-failure.ts";
 import type { GitWorkspace, WorkSession } from "../src/core/git-workspace-port.ts";
-import { runPreflight, type ProbeFn } from "../src/core/preflight.ts";
+import type { BlockCode } from "../src/core/implement-outcome.ts";
+import { runPreflight, type PreflightStage, type ProbeFn } from "../src/core/preflight.ts";
 import { PROBE_ANSWER } from "../src/core/probe-prompt.ts";
 import { createSimulatedTracker } from "../src/core/simulated-tracker.ts";
 import { SIMULATION_REPORT, simulatedOutput } from "../src/core/simulated-clients.ts";
@@ -116,6 +118,69 @@ describe("role-scoped preflight", () => {
     expect(report.ready).toBe(true);
     expect(probedRoles).toEqual(["implement"]);
     expect(report.roles.map((r) => r.role)).toEqual(["implement"]);
+  });
+});
+
+describe("engineerFailureKind", () => {
+  const refusedAt = (stage?: PreflightStage): RefusedResult => ({
+    outcome: "refused",
+    ticketId: "7",
+    displayId: "#7",
+    stage: "preflight",
+    reasons: ["free text that must never reach the output"],
+    ...(stage === undefined ? {} : { preflight: { ready: stage === "ready", mode: "live", stage, roles: [], probeSource: "unknown" } }),
+  });
+  const blockedBy = (...codes: BlockCode[]): BlockedResult => ({
+    outcome: "blocked",
+    ticketId: "7",
+    displayId: "#7",
+    branch: "factory/issue-7",
+    base: null,
+    head: null,
+    published: "not-attempted",
+    resumed: false,
+    newCommits: 0,
+    check: null,
+    reasons: codes.map((code) => ({ code, detail: "free text that must never reach the output" })),
+    handover: { labelled: true, commented: true, failures: [] },
+  });
+
+  it.each(["selection", "model-ids", "access", "probe"] as const)("names the preflight stage that refused: %s", (stage) => {
+    expect(engineerFailureKind(refusedAt(stage))).toBe(`preflight-${stage}`);
+  });
+
+  it("calls every refusal outside preflight plain failed", () => {
+    expect(engineerFailureKind(refusedAt())).toBe("failed");
+    expect(engineerFailureKind({ ...refusedAt("ready"), stage: "eligibility" })).toBe("failed");
+  });
+
+  it.each([
+    ["check-failed", ["checks-failed"]],
+    ["check-failed", ["checks-tampered"]],
+    ["check-failed", ["agent-blocked", "checks-failed"]],
+    ["review-rejected", ["review-exhausted"]],
+    ["review-rejected", ["change-request-exhausted"]],
+    ["blocked", ["agent-blocked"]],
+    ["blocked", ["review-exhausted", "review-error"]],
+  ] as const)("reports %s for a run blocked by %j", (kind, codes) => {
+    expect(engineerFailureKind(blockedBy(...codes))).toBe(kind);
+  });
+
+  it("is empty for a run that did not fail", () => {
+    expect(
+      engineerFailureKind({
+        outcome: "ready-for-review",
+        ticketId: "7",
+        displayId: "#7",
+        branch: "factory/issue-7",
+        base: { branch: "main", sha: BASE_SHA },
+        head: HEAD_1,
+        resumed: false,
+        resumedFromCheckpoint: false,
+        newCommits: 1,
+        next: "independent-review",
+      }),
+    ).toBe("");
   });
 });
 

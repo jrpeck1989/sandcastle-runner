@@ -12,6 +12,7 @@ import {
   readFileSync,
   renameSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -21,7 +22,7 @@ import { git, gitTry } from "../src/adapters/git.ts";
 import { gitWorkspace, type GitWorkspaceOptions } from "../src/adapters/git-workspace.ts";
 import { runProcess } from "../src/adapters/process-run.ts";
 import { createTempProject, type TempProject } from "../src/adapters/temp-project.ts";
-import type { WorkSession } from "../src/core/git-workspace-port.ts";
+import type { AgentRunRequest, CheckCommandRunner, WorkSession } from "../src/core/git-workspace-port.ts";
 import { baseRecordMessage, planBranch } from "../src/core/issue-branch.ts";
 import { keptRef } from "../src/core/kept-commits.ts";
 
@@ -852,4 +853,206 @@ describe("independent review isolation, diff scoping, mutation detection, and mu
 
     await session.close();
   }, 30_000);
+});
+
+describe("sharing the checked node_modules with the review", { timeout: 30_000 }, () => {
+  const TARGET = "/home/agent/workspace/node_modules";
+  const DEPS = "factory-issue-7.check-deps";
+  const PASSED = { lines: [], exitCode: 0, timedOut: false };
+
+  /** A check that installs `node_modules/dep/index.js` holding `content`, then ends with `result`. */
+  const installing =
+    (content: string, result: Awaited<ReturnType<CheckCommandRunner>> = PASSED): CheckCommandRunner =>
+    ({ workspaceHostDir }) => {
+      mkdirSync(join(workspaceHostDir, "node_modules", "dep"), { recursive: true });
+      writeFileSync(join(workspaceHostDir, "node_modules", "dep", "index.js"), content);
+      return Promise.resolve(result);
+    };
+
+  interface SeenReview {
+    readonly request: AgentRunRequest;
+    /** What the mounted dependency held while the reviewer was running. */
+    readonly dependency: string | undefined;
+  }
+
+  const setUp = async () => {
+    const p = await start();
+    const reviews: SeenReview[] = [];
+    const warnings: string[] = [];
+    const checks: { run: CheckCommandRunner } = { run: installing("v1") };
+    const reviewer: { act: (cwd: string) => void } = { act: () => undefined };
+    const session = await openSession(p, {
+      checkRunner: (input) => checks.run(input),
+      warn: (message) => warnings.push(message),
+      runAgent: (cwd, request) => {
+        if (request.mode !== "review") return runProcess({ cwd, command: request.prompt, timeoutMs: 30_000 });
+        const source = request.readOnlyMounts?.find(({ target }) => target === TARGET)?.source;
+        reviews.push({
+          request,
+          dependency: source === undefined ? undefined : readFileSync(join(source, "dep", "index.js"), "utf8"),
+        });
+        reviewer.act(cwd);
+        return Promise.resolve(PASSED);
+      },
+    });
+    await runAgent(session, CODE);
+    await session.state();
+    const review = async () => {
+      const outcome = await session.runReview({ prompt: "review" });
+      return { outcome, seen: reviews.at(-1) };
+    };
+    const commit = async (script: readonly string[]) => {
+      await runAgent(session, script);
+      await session.state();
+    };
+    return { p, session, checks, reviews, reviewer, warnings, review, commit };
+  };
+
+  it("mounts the passed check's node_modules for every review of that commit, then removes it on close", async () => {
+    const { p, session, review, warnings } = await setUp();
+    expect(await session.runCheck()).toEqual({ status: "passed" });
+
+    for (let round = 0; round < 2; round += 1) {
+      const { outcome, seen } = await review();
+      expect(outcome.mutated).toBe(false);
+      expect(seen?.dependency).toBe("v1");
+      expect(seen?.request.readOnlyMounts).toEqual([{ source: join(p.worktreeRoot, DEPS, "node_modules"), target: TARGET }]);
+    }
+    expect(statSync(join(p.worktreeRoot, DEPS)).mode & 0o777).toBe(0o700);
+
+    await session.close();
+    expect(readdirSync(p.worktreeRoot)).toEqual([]);
+    expect(warnings).toEqual([]);
+  });
+
+  it("adds to the mounts the caller asked for", async () => {
+    const { session, reviews } = await setUp();
+    await session.runCheck();
+    const own = { source: "/own", target: "/opt/own" };
+    await session.runReview({ prompt: "review", readOnlyMounts: [own] });
+    expect(reviews.at(-1)?.request.readOnlyMounts).toEqual([own, expect.objectContaining({ target: TARGET })]);
+    await session.close();
+  });
+
+  it("does not report the empty mountpoint the container runtime leaves behind as a mutation, but still reports files in it", async () => {
+    const { session, reviewer, review } = await setUp();
+    await session.runCheck();
+
+    reviewer.act = (cwd) => {
+      mkdirSync(join(cwd, "node_modules"));
+    };
+    expect((await review()).outcome).toMatchObject({ mutated: false, mutatedFiles: [] });
+
+    reviewer.act = (cwd) => {
+      mkdirSync(join(cwd, "node_modules"));
+      writeFileSync(join(cwd, "node_modules", "planted.js"), "x");
+    };
+    expect((await review()).outcome).toMatchObject({ mutated: true, mutatedFiles: ["node_modules/planted.js"] });
+    await session.close();
+  });
+
+  it("mounts nothing when no check ran or the check installed nothing", async () => {
+    const { p, session, checks, review } = await setUp();
+    expect((await review()).seen?.request).not.toHaveProperty("readOnlyMounts");
+    checks.run = () => Promise.resolve(PASSED);
+    expect(await session.runCheck()).toEqual({ status: "passed" });
+    expect((await review()).seen?.request).not.toHaveProperty("readOnlyMounts");
+    expect(existsSync(join(p.worktreeRoot, DEPS))).toBe(false);
+    await session.close();
+  });
+
+  it("never mounts an older commit's dependencies, and replaces them once the new commit passes", async () => {
+    const { session, checks, review, commit } = await setUp();
+    await session.runCheck();
+    await commit(["echo '# more' >> greeting.sh", "git add greeting.sh", `${COMMIT} 'Fix'`]);
+    expect((await review()).seen?.request).not.toHaveProperty("readOnlyMounts");
+
+    checks.run = installing("v2");
+    await session.runCheck();
+    expect((await review()).seen?.dependency).toBe("v2");
+    await session.close();
+  });
+
+  it.each([
+    ["failed", installing("bad", { lines: ["no"], exitCode: 1, timedOut: false })],
+    ["timed-out", installing("bad", { lines: [], exitCode: undefined, timedOut: true })],
+    [
+      "tampered",
+      ((input) => {
+        writeFileSync(join(input.workspaceHostDir, "README.md"), "tampered\n");
+        return installing("bad")(input);
+      }) satisfies CheckCommandRunner,
+    ],
+  ] as const)("discards kept dependencies when a later check of the same commit is %s", async (status, run) => {
+    const { p, session, checks, review } = await setUp();
+    await session.runCheck();
+    checks.run = run;
+    expect((await session.runCheck()).status).toBe(status);
+    expect(existsSync(join(p.worktreeRoot, DEPS))).toBe(false);
+    expect((await review()).seen?.request).not.toHaveProperty("readOnlyMounts");
+    await session.close();
+  });
+
+  it("discards kept dependencies when the check runner throws", async () => {
+    const { p, session, checks, review } = await setUp();
+    await session.runCheck();
+    checks.run = () => Promise.reject(new Error("runtime gone"));
+    await expect(session.runCheck()).rejects.toThrow("runtime gone");
+    expect(existsSync(join(p.worktreeRoot, DEPS))).toBe(false);
+    expect((await review()).seen?.request).not.toHaveProperty("readOnlyMounts");
+    await session.close();
+  });
+
+  it("never follows a node_modules symlink the check created", async () => {
+    const { p, session, checks, review } = await setUp();
+    const outside = join(p.root, "outside");
+    mkdirSync(outside);
+    writeFileSync(join(outside, "keep.txt"), "keep");
+    checks.run = ({ workspaceHostDir }) => {
+      symlinkSync(outside, join(workspaceHostDir, "node_modules"));
+      return Promise.resolve(PASSED);
+    };
+    expect(await session.runCheck()).toEqual({ status: "passed" });
+    expect((await review()).seen?.request).not.toHaveProperty("readOnlyMounts");
+    await session.close();
+    expect(readFileSync(join(outside, "keep.txt"), "utf8")).toBe("keep");
+  });
+
+  it.each([
+    ["directory", ["mkdir node_modules", "echo tracked > node_modules/own.js"]],
+    ["dangling symlink", ["ln -s missing-target node_modules"]],
+  ])("does not mount over a tracked node_modules %s", async (_kind, script) => {
+    const { session, checks, review, commit } = await setUp();
+    await commit([...script, "git add -f node_modules", `${COMMIT} 'Track node_modules'`]);
+    checks.run = () => Promise.resolve(PASSED);
+    expect(await session.runCheck()).toEqual({ status: "passed" });
+    const { outcome, seen } = await review();
+    expect(outcome.mutated).toBe(false);
+    expect(seen?.request).not.toHaveProperty("readOnlyMounts");
+    await session.close();
+  });
+
+  it("still passes the check, with a warning, when node_modules cannot be kept", async () => {
+    const { p, session, checks, review, warnings } = await setUp();
+    checks.run = (input) => {
+      // Something else takes the directory's name while the check runs.
+      writeFileSync(join(p.worktreeRoot, DEPS), "in the way");
+      return installing("v1")(input);
+    };
+    expect(await session.runCheck()).toEqual({ status: "passed" });
+    expect(warnings.join("\n")).toContain("could not keep the check's node_modules");
+    expect((await review()).seen?.request).not.toHaveProperty("readOnlyMounts");
+    await session.close();
+    expect(readdirSync(p.worktreeRoot)).toEqual([]);
+  });
+
+  it("clears dependencies that a crashed run left behind when the next session opens", async () => {
+    const { p, session } = await setUp();
+    await session.runCheck();
+    expect(existsSync(join(p.worktreeRoot, DEPS))).toBe(true);
+    // No close(): the process died here.
+    const next = await openSession(p, { allowReviveDeletedBranch: true });
+    expect(existsSync(join(p.worktreeRoot, DEPS))).toBe(false);
+    await next.close();
+  });
 });

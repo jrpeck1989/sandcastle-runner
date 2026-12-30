@@ -164,13 +164,11 @@ const validMakeAPrBody = (overrides: Partial<Record<(typeof MAKE_A_PR_SECTIONS)[
     ].join("\n"),
     Checks: "- Not checked: live production traffic.",
     "Test it yourself": [
-      "About 2 minutes. Start with `git fetch origin && git checkout factory/issue-42`.",
+      "About 2 minutes. Start with `git fetch origin && git checkout factory/issue-42`. Manual steps below were not run by the author.",
       "",
       "### Command line",
       "",
-      "1. `npm run check`",
-      "   Expect: exits 0 with all checks green.",
-      "2. `node -e \"console.log('ok')\"` (Not run by the author)",
+      "1. `node -e \"console.log('ok')\"`",
       "   Expect: prints `ok`.",
     ].join("\n"),
     "Decisions needed": "None. This can merge once reviewed.",
@@ -518,25 +516,26 @@ describe("deterministic PR copywriter (make-a-pr six-section no-model format)", 
   });
 });
 
-describe("commit count ahead of base", () => {
+describe("work commit count", () => {
   it.each([
     { name: "a fresh branch", commitMessages: ["Add greeting parser"] },
     { name: "a resumed branch", commitMessages: ["Add greeting parser", "Handle empty input safely"] },
     { name: "a long branch", commitMessages: Array.from({ length: 23 }, (_, i) => `Commit ${String(i)}`) },
-  ])("matches the commit list for $name in deterministic copy, LLM copy, and the writer prompt", ({ commitMessages }) => {
+  ])("matches the work commit list for $name in deterministic copy, LLM copy, and the writer prompt", ({ commitMessages }) => {
     const input = makePrInput({ diff: { ...makePrInput().diff, commitMessages } });
     const count = String(commitMessages.length);
 
     const deterministic = generateDeterministicPrCopy(input);
-    expect(deterministic.body).toContain(`: ${count} commit(s) touching 2 file(s).`);
+    expect(deterministic.body).toContain(`: ${count} work commit(s) touching 2 file(s).`);
     const llm = finalizeLlmPrCopy({ title: "Parse greetings", body: validMakeAPrBody() }, input);
     expect(llm.mode).toBe("llm");
     for (const copy of [deterministic, llm]) {
-      expect(copy.body).toContain(`- Reviewed head commit: \`${HEAD_SHA}\` (${count} commit(s) ahead of base)`);
+      expect(copy.body).toContain(`- Reviewed head commit: \`${HEAD_SHA}\` (${count} work commit(s))`);
+      expect(copy.body).not.toContain("commit(s) ahead of base");
     }
-    expect(buildPrWriterPrompt({ ...input, structuredOutputMode: "tagged-json" })).toContain(
-      `(${count} commit(s) ahead of base)`,
-    );
+    const prompt = buildPrWriterPrompt({ ...input, structuredOutputMode: "tagged-json" });
+    expect(prompt).toContain(`(${count} work commit(s))`);
+    expect(prompt).not.toContain("commit(s) ahead of base");
   });
 });
 
@@ -572,7 +571,10 @@ describe("LLM pr-writer prompt, parsing, validation, trust boundaries, and fallb
     expect(prompt).toContain("Never add AI attribution");
     expect(prompt).toContain("## Why");
     expect(prompt).toContain("## Test it yourself");
-    expect(prompt).toContain("Not run by the author");
+    expect(prompt).toContain("Manual steps below were not run by the author.");
+    expect(prompt).toContain("do not repeat a boilerplate tag on every numbered step");
+    expect(prompt).toContain("Do not duplicate unit-test commands already run inside `npm run check`");
+    expect(prompt).not.toContain("mark every step");
     expect(prompt).toContain("Add greeting parser");
     expect(prompt).toContain("diff --git a/src/app.ts");
     expect(prompt).toContain("Approved on round 2");
@@ -581,6 +583,13 @@ describe("LLM pr-writer prompt, parsing, validation, trust boundaries, and fallb
     expect(prompt).not.toContain(secret.slice(0, 12));
     expect(prompt.length).toBeLessThan(80_000);
     expect(PR_COPY_JSON_SCHEMA.required).toEqual(["title", "body"]);
+
+    const fallbackRulesPrompt = buildPrWriterPrompt({
+      ...makePrInput(),
+      structuredOutputMode: "native-json-schema",
+    });
+    expect(fallbackRulesPrompt).toContain("do not tag every numbered step");
+    expect(fallbackRulesPrompt).toContain("do not list unit-test commands already run in the repository's verification check");
 
     const fromJson = parsePrWriterOutput({
       structuredOutput: { title: "Parse greetings safely (#42)", body: validMakeAPrBody() },
@@ -649,10 +658,15 @@ describe("LLM pr-writer prompt, parsing, validation, trust boundaries, and fallb
     expect(finalized.body).toContain("Not checked:");
     expect(finalized.body).toContain("live external webhook calls");
 
-    // Branch name replaces gh pr checkout <number>, and non-check manual step gets "Not run by the author"!
+    // Branch name replaces gh pr checkout <number>, and a single section-level notice is prepended instead of tagging each step!
     expect(finalized.body).not.toContain("gh pr checkout 999");
     expect(finalized.body).toContain("git fetch origin && git checkout factory/issue-42");
-    expect(finalized.body).toMatch(/2\. `node \.\/cli\.js --help`.*Not run by the author/i);
+    expect(finalized.body).toContain(
+      "## Test it yourself\n\n_Note: Manual verification steps below were not run by the runner._\n\nAbout 2 minutes.",
+    );
+    expect(finalized.body).toContain("1. `npm run check`\n   Expect: exits 0.");
+    expect(finalized.body).toContain("2. `node ./cli.js --help`\n   Expect: prints usage.");
+    expect(finalized.body).not.toContain("_(Not run by the author.)_");
 
     // Model cannot forge or break out of <details> blocks!
     const openDetailsCount = (finalized.body.match(/<details>/g) ?? []).length;
@@ -677,6 +691,91 @@ describe("LLM pr-writer prompt, parsing, validation, trust boundaries, and fallb
     expect(finalized.warnings.some((w) => /make-a-pr|section|fell back/i.test(w))).toBe(true);
     const beforeDetails = finalized.body.split("<details>")[0] ?? "";
     expect(extractH2Headings(beforeDetails)).toEqual([...MAKE_A_PR_SECTIONS]);
+  });
+
+  it("strips leaked 'PR writer is read-only' boilerplate from Test it yourself and adds one section-level notice when needed", () => {
+    const leakyPerStep = validMakeAPrBody({
+      "Test it yourself": [
+        "About 2 minutes. Start with `git fetch origin && git checkout factory/issue-42`.",
+        "",
+        "### Command line",
+        "",
+        "1. `node ./cli.js --help` (Not run by the author — PR writer is read-only.)",
+        "   Expect: prints usage.",
+        "2. `node ./cli.js --version` _(Not run by the author — PR writer is read-only.)_",
+        "   Expect: prints version.",
+      ].join("\n"),
+    });
+
+    const cleaned = finalizeLlmPrCopy({ title: "Parse greetings (#42)", body: leakyPerStep }, makePrInput());
+    expect(cleaned.mode).toBe("llm");
+    expect(cleaned.body).not.toMatch(/PR writer is read-only/i);
+    expect(cleaned.body).toContain(
+      "## Test it yourself\n\n_Note: Manual verification steps below were not run by the runner._\n\nAbout 2 minutes.",
+    );
+    expect(cleaned.body).toContain("1. `node ./cli.js --help`\n   Expect: prints usage.");
+    expect(cleaned.body).toContain("2. `node ./cli.js --version`\n   Expect: prints version.");
+
+    // Idempotent when finalized a second time.
+    const twice = finalizeLlmPrCopy(
+      { title: cleaned.title, body: cleaned.body.split("\n\n<details>")[0] ?? "" },
+      makePrInput(),
+    );
+    expect(twice.body).toBe(cleaned.body);
+
+    // Stripping a leaked clause from an intro line keeps the remaining notice and avoids duplicating `_Note: ..._`.
+    const leakyIntro = validMakeAPrBody({
+      "Test it yourself": [
+        "About 2 minutes. Start with `git fetch origin && git checkout factory/issue-42`. Manual steps below were not run by the author — PR writer is read-only.",
+        "",
+        "### Command line",
+        "",
+        "1. `node ./cli.js --help`",
+        "   Expect: prints usage.",
+      ].join("\n"),
+    });
+    const cleanedIntro = finalizeLlmPrCopy({ title: "Parse greetings (#42)", body: leakyIntro }, makePrInput());
+    expect(cleanedIntro.body).not.toMatch(/PR writer is read-only/i);
+    expect(cleanedIntro.body).toContain(
+      "## Test it yourself\n\nAbout 2 minutes. Start with `git fetch origin && git checkout factory/issue-42`. Manual steps below were not run by the author.",
+    );
+    expect(cleanedIntro.body).not.toContain("_Note: Manual verification steps below were not run by the runner._");
+  });
+
+  it("does not prepend a manual-steps notice when Test it yourself already states one or has no manual numbered steps", () => {
+    const withAuthorNotice = finalizeLlmPrCopy(
+      { title: "Parse greetings (#42)", body: validMakeAPrBody() },
+      makePrInput(),
+    );
+    expect(withAuthorNotice.body).not.toContain("_Note: Manual verification steps below were not run by the runner._");
+    expect(withAuthorNotice.body).toContain("1. `node -e \"console.log('ok')\"`\n   Expect: prints `ok`.");
+
+    const proseOnly = finalizeLlmPrCopy(
+      {
+        title: "Parse greetings (#42)",
+        body: validMakeAPrBody({ "Test it yourself": "Covered by `npm run check`." }),
+      },
+      makePrInput(),
+    );
+    expect(proseOnly.body).not.toContain("_Note: Manual verification steps below were not run by the runner._");
+
+    const checkStepOnly = finalizeLlmPrCopy(
+      {
+        title: "Parse greetings (#42)",
+        body: validMakeAPrBody({
+          "Test it yourself": [
+            "About 1 minute. Start with `git fetch origin && git checkout factory/issue-42`.",
+            "",
+            "### Command line",
+            "",
+            "1. `npm run check`",
+            "   Expect: exits 0.",
+          ].join("\n"),
+        }),
+      },
+      makePrInput(),
+    );
+    expect(checkStepOnly.body).not.toContain("_Note: Manual verification steps below were not run by the runner._");
   });
 });
 

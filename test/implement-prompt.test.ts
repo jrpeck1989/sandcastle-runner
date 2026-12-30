@@ -94,6 +94,12 @@ describe("buildImplementPrompt", () => {
 
     const prompt = result.prompt.replace(/\s+/g, " ");
     expect(prompt).toContain("run only focused tests and type checks");
+    expect(prompt).toContain(
+      "If `make lint && make test` includes a dependency install step, install once up front when needed and iterate with focused commands rather than repeating the full check pipeline mid-task.",
+    );
+    expect(prompt).toContain(
+      "Before running the full `make lint && make test`, run fast static checks (typecheck, lint, schema validation) and focused tests on the files you changed so lint or type errors are caught in seconds rather than failing a slow full run.",
+    );
     expect(prompt).toMatch(/Finish every edit, including documentation, and then run .*`make lint && make test`, once/);
     expect(prompt).toContain("It must pass before you finish");
     // Grouped, so a compound command is redirected as a whole.

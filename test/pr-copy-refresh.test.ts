@@ -240,4 +240,47 @@ describe("refreshRunnerOwnedCopy", () => {
     expect(body).toMatch(/a line of output\n```\n\n… \(truncated\)\n\n<\/details>$/);
     expect(body).toContain("### Diff stat");
   });
+
+  it("refreshes both old 'commit(s) ahead of base' and new 'work commit(s)' PR bodies cleanly", () => {
+    const legacyLive = written
+      .replace(`- Reviewed head commit: \`${OLD.head}\` (1 work commit(s))`, `- Reviewed head commit: \`${OLD.head}\` (1 commit(s) ahead of base)`)
+      .replace(
+        "Covered by `npm run check`.",
+        [
+          "About 1 minute. Start with `git fetch origin && git checkout factory/issue-42`.",
+          "",
+          "### Command line",
+          "",
+          "1. `node ./greet.js` (Not run by the author — PR writer is read-only.)",
+          "   Expect: prints hello.",
+        ].join("\n"),
+      );
+
+    const refreshedFromLegacy = refresh(legacyLive);
+    expectCurrent(refreshedFromLegacy);
+    expect(refreshedFromLegacy).toContain(`- Reviewed head commit: \`${NEW.head}\` (1 work commit(s))`);
+    expect(refreshedFromLegacy).not.toContain("commit(s) ahead of base");
+    expect(refreshedFromLegacy).toContain("1. `node ./greet.js` (Not run by the author — PR writer is read-only.)");
+
+    const modernLive = finalizeLlmPrCopy(
+      {
+        title: "Greet people (#42)",
+        body: [
+          "## Why", "", "Nobody was greeted. Ref: #42.", "", "## What shipped", "", "- People are greeted.", "",
+          "## Checks", "", "- Not checked: the wording in other languages.", "",
+          "## Test it yourself", "",
+          "About 1 minute. Start with `git fetch origin && git checkout factory/issue-42`. Manual steps below were not run by the author.",
+          "", "### Command line", "", "1. `node ./greet.js`", "   Expect: prints hello.", "",
+          "## Decisions needed", "", "None.", "", "## Risk", "", "**Door:** two-way.",
+        ].join("\n"),
+      },
+      contextFor(OLD),
+    ).body;
+
+    const refreshedFromModern = refresh(modernLive);
+    expectCurrent(refreshedFromModern);
+    expect(refreshedFromModern).toContain(`- Reviewed head commit: \`${NEW.head}\` (1 work commit(s))`);
+    expect(refreshedFromModern).toContain("Manual steps below were not run by the author.");
+    expect(refreshedFromModern).toContain("1. `node ./greet.js`\n   Expect: prints hello.");
+  });
 });

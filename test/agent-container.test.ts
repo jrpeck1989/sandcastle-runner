@@ -64,6 +64,37 @@ describe("running an agent directly on its disposable clone", () => {
     ]);
   });
 
+  it("allows a read-only mount inside the workspace, such as node_modules, after the workspace itself", async () => {
+    const { calls, exec } = runtimeThat(() => ({}));
+    const result = await createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {} }).run(
+      requestWith({ mounts: [{ source: "/deps/node_modules", target: "/home/agent/workspace/node_modules", readOnly: true }] }),
+    );
+    expect(result.sandboxFailed).toBe(false);
+    expect(flagValues(calls[0]?.args ?? [], "-v")).toEqual([
+      "/work/clone:/home/agent/workspace",
+      "/deps/node_modules:/home/agent/workspace/node_modules:ro",
+    ]);
+  });
+
+  it.each([
+    "/home/agent/workspace",
+    "/home/agent/workspace/",
+    "/home/agent/workspace/.",
+    "/home/agent//workspace",
+    "//home/agent/workspace",
+    "/home/agent",
+    "/home",
+    "/",
+  ])("refuses a mount at %s, which would cover the workspace", async (target) => {
+    const { calls, exec } = runtimeThat(() => ({}));
+    const result = await createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {} }).run(
+      requestWith({ mounts: [{ source: "/elsewhere", target, readOnly: true }] }),
+    );
+    expect(calls).toEqual([]);
+    expect(result.sandboxFailed).toBe(true);
+    expect(result.error).toContain("would cover the repository");
+  });
+
   it("drops privileges and keeps the credential out of the visible command line", async () => {
     const { calls, exec } = runtimeThat(() => ({}));
     const runner = createContainerSandboxRunner({
@@ -257,6 +288,14 @@ describe("running an agent directly on its disposable clone", () => {
     );
     expect(result.outcome).toBe("succeeded");
     expect(received).toEqual(["line-1", "line-2"]);
+  });
+
+  it("clamps --cpus to host availableCpus so containers never exceed the runner CPU count", async () => {
+    const { calls, exec } = runtimeThat(() => ({}));
+    const runner = createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {}, availableCpus: 2 });
+    const result = await runner.run(requestWith({ resources: { memory: "4g", cpus: 4, pidsLimit: 512 } }));
+    expect(result.outcome).toBe("succeeded");
+    expect(flagValues(calls[0]?.args ?? [], "--cpus")).toEqual(["2"]);
   });
 });
 

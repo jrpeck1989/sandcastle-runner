@@ -5,6 +5,7 @@
  *
  * Pure core module: zero I/O and zero `@ai-hero/sandcastle` imports.
  */
+import { explainEngineerFailure, parseEngineerFailureKind, type EngineerFailureKind } from "./engineer-failure.ts";
 import { renderBlockedNotice } from "./implement-handover.ts";
 import type { LabelVocabulary } from "./issue-tracker.ts";
 import { isRecord } from "./primitives.ts";
@@ -64,6 +65,8 @@ export interface BlockedSettlement {
   /** Jobs that failed. Empty after a cancel, because GitHub marks every waiting job as cancelled too. */
   readonly jobs: readonly string[];
   readonly prUrl?: string;
+  /** Why the Engineer job failed, when it reported a cause from the closed list. */
+  readonly failureKind?: EngineerFailureKind;
   /** Set when a stack drain could not save this run's fix budget. */
   readonly budgetUnsaved?: true;
 }
@@ -111,8 +114,19 @@ const settleDelivery = (jobs: SettleJobs): TicketSettlement => {
   if (published) return stoppedBy("Report", "report", report.result);
   if (planClaim.result !== "success") return stoppedBy("Plan & Claim", "plan-claim", planClaim.result);
 
-  const failed = [...engineers].filter(([, job]) => job.result === "failure").map(([id]) => id);
-  if (failed.length > 0) return { stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: failed };
+  const failed = [...engineers].filter(([, job]) => job.result === "failure");
+  if (failed.length > 0) {
+    // One explanation covers every job named, so it is given only when they all report the same cause.
+    const kinds = new Set(failed.map(([, job]) => parseEngineerFailureKind(job.outputs.failure_kind)));
+    const [failureKind] = kinds;
+    return {
+      stage: "blocked",
+      stoppedAt: "Engineer",
+      reason: "failed",
+      jobs: failed.map(([id]) => id),
+      ...(kinds.size > 1 || failureKind === undefined ? {} : { failureKind }),
+    };
+  }
   if ([...engineers.values()].some((job) => job.result === "cancelled")) {
     return { stage: "blocked", stoppedAt: "Engineer", reason: "cancelled", jobs: [] };
   }
@@ -198,6 +212,7 @@ export const renderSettleHandover = (settlement: BlockedSettlement, options: Set
     "### Why it stopped",
     "",
     whyItStopped(settlement),
+    ...(settlement.failureKind === undefined ? [] : ["", explainEngineerFailure(settlement.failureKind)]),
     "",
     "### What to do next",
     "",
