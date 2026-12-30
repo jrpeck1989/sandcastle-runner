@@ -77,6 +77,10 @@ describe("pinned skills", () => {
     expect(rules).toContain("## Risk");
     expect(rules).not.toContain("Closes #");
     expect(rules).not.toContain("gh pr checkout <number>");
+    expect(rules).not.toContain("— PR writer is read-only");
+    expect(rules).toContain("Manual steps below were not run by the author.");
+    expect(rules).toContain("do not repeat a boilerplate tag on every numbered step");
+    expect(rules).toContain("Do not list unit-test commands that already ran inside the repository's verification check");
 
     const tampered = (path: string) =>
       path === "make-a-pr/SKILL.md" ? `${readSkillFile(path)}\nTampered line.\n` : readSkillFile(path);
