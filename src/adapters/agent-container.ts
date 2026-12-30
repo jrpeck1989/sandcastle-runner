@@ -9,11 +9,12 @@
  * trusts the agent's clone.
  */
 import { randomBytes } from "node:crypto";
+import { availableParallelism } from "node:os";
 import { posix } from "node:path";
 import { AGENT_WORKSPACE_DIR, buildAgentContainerArgs, CONTAINER_START_FAILED } from "../core/agent-container.ts";
 import type { TeardownReport } from "../core/bounded-sandbox.ts";
 import { containerCliEnvironment } from "../core/check-container.ts";
-import type { ContainerRuntime } from "../core/config-schema.ts";
+import { clampContainerResources, type ContainerRuntime } from "../core/config-schema.ts";
 import { checkContainerEnv, checkSecretFreeEnv } from "../core/credential-guard.ts";
 import { credentialModeFromEnv, getDefaultRegistry } from "../core/harness-registry.ts";
 import type { HarnessInvocationMode } from "../core/harness-runner.ts";
@@ -33,6 +34,8 @@ export interface ContainerSandboxRunnerOptions {
   readonly hostEnv: Readonly<Record<string, string | undefined>>;
   /** `uid:gid`; see `hostContainerUser`. */
   readonly user?: string;
+  /** Host CPU count used to clamp container `--cpus`. Defaults to `os.availableParallelism()`. */
+  readonly availableCpus?: number;
 }
 
 /**
@@ -254,10 +257,14 @@ export const createContainerSandboxRunner = (options: ContainerSandboxRunnerOpti
       const started = performance.now();
       const delivered = { count: 0 };
       const onLine = request.onLine;
+      const clampedSpec = {
+        ...spec,
+        resources: clampContainerResources(spec.resources, options.availableCpus ?? availableParallelism()),
+      };
       const run = await exec({
-        command: spec.runtime,
+        command: clampedSpec.runtime,
         args: buildAgentContainerArgs({
-          spec,
+          spec: clampedSpec,
           workspaceHostDir: request.repoDir,
           containerName,
           envNames: Object.keys(env),

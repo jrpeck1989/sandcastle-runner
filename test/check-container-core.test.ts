@@ -86,7 +86,7 @@ describe("buildCheckContainerArgs", () => {
       "--memory",
       "4g",
       "--cpus",
-      "2",
+      "4",
       "--pids-limit",
       "512",
       "--network",

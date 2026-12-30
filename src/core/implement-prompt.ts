@@ -42,8 +42,13 @@ answer a question.
 3. Follow the pinned implement and tdd instructions at the end of this prompt.
    Work test-first: write one failing test for one behaviour, make it pass, then
    repeat. Do not write all the tests first.
-4. While you work, run only focused tests and type checks. Finish every edit,
-   including documentation, and then run the shared verification check,
+4. While you work, run only focused tests and type checks. If \`{{CHECK_COMMAND}}\`
+   includes a dependency install step, install once up front when needed and iterate
+   with focused commands rather than repeating the full check pipeline mid-task.
+   Before running the full \`{{CHECK_COMMAND}}\`, run fast static checks (typecheck,
+   lint, schema validation) and focused tests on the files you changed so lint or
+   type errors are caught in seconds rather than failing a slow full run. Finish
+   every edit, including documentation, and then run the shared verification check,
    \`{{CHECK_COMMAND}}\`, once. It must pass before you finish. Keep its exit code
    and full output in that one run; do not pipe it through \`tail\` or \`grep\`:
 

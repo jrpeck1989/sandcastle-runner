@@ -8,9 +8,15 @@
  */
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { availableParallelism } from "node:os";
 import { buildCheckContainerArgs, containerCliEnvironment } from "../core/check-container.ts";
 import type { ProcessResult } from "../core/check-outcome.ts";
-import type { ContainerResources, ContainerRuntime } from "../core/config-schema.ts";
+import {
+  clampContainerResources,
+  DEFAULT_CONTAINER_RESOURCES,
+  type ContainerResources,
+  type ContainerRuntime,
+} from "../core/config-schema.ts";
 import type { CheckCommandRunner } from "../core/git-workspace-port.ts";
 import { runProcess } from "./process-run.ts";
 
@@ -33,6 +39,8 @@ export interface ContainerCheckRunnerOptions {
   readonly runtime: ContainerRuntime;
   readonly image: string;
   readonly resources?: ContainerResources;
+  /** Host CPU count used to clamp container `--cpus`. Defaults to `os.availableParallelism()`. */
+  readonly availableCpus?: number;
   readonly containerWorkdir?: string;
   readonly network?: "none" | "default";
   /** Optional explicit non-secret environment variables for the check container. */
@@ -142,6 +150,10 @@ export const createContainerCheckRunner = (options: ContainerCheckRunnerOptions)
 
   return async ({ workspaceHostDir, command, timeoutMs }) => {
     const containerName = `sandcastle-check-${randomBytes(8).toString("hex")}`;
+    const resources = clampContainerResources(
+      options.resources ?? DEFAULT_CONTAINER_RESOURCES,
+      options.availableCpus ?? availableParallelism(),
+    );
     const built = buildCheckContainerArgs({
       runtime: options.runtime,
       image: options.image,
@@ -149,7 +161,7 @@ export const createContainerCheckRunner = (options: ContainerCheckRunnerOptions)
       command,
       timeoutMs,
       containerName,
-      ...(options.resources === undefined ? {} : { resources: options.resources }),
+      resources,
       ...(options.containerWorkdir === undefined ? {} : { containerWorkdir: options.containerWorkdir }),
       ...(options.network === undefined ? {} : { network: options.network }),
       ...(options.env === undefined ? {} : { env: options.env }),

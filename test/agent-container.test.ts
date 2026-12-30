@@ -289,6 +289,14 @@ describe("running an agent directly on its disposable clone", () => {
     expect(result.outcome).toBe("succeeded");
     expect(received).toEqual(["line-1", "line-2"]);
   });
+
+  it("clamps --cpus to host availableCpus so containers never exceed the runner CPU count", async () => {
+    const { calls, exec } = runtimeThat(() => ({}));
+    const runner = createContainerSandboxRunner({ runtime: "docker", exec, hostEnv: {}, availableCpus: 2 });
+    const result = await runner.run(requestWith({ resources: { memory: "4g", cpus: 4, pidsLimit: 512 } }));
+    expect(result.outcome).toBe("succeeded");
+    expect(flagValues(calls[0]?.args ?? [], "--cpus")).toEqual(["2"]);
+  });
 });
 
 describe("pre-pulling container.image before preflight (ensureContainerImage)", () => {
