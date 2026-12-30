@@ -53,6 +53,7 @@ export * from "./checkpoint.ts";
 export * from "./engine-ports.ts";
 export * from "./notifier.ts";
 export * from "./implement-handover.ts";
+export * from "./engineer-failure.ts";
 export * from "./settle-ticket.ts";
 export * from "./simulated-tracker.ts";
 export * from "./simulated-implementer.ts";

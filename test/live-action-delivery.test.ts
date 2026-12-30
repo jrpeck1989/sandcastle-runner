@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { runActionStage } from "../src/action/stages.ts";
 import { git, gitTry } from "../src/adapters/git.ts";
 import { createTempProject, type TempProject } from "../src/adapters/temp-project.ts";
-import { createFakeContainerRuntime } from "./helpers/fake-container-runtime.ts";
+import { createFakeContainerRuntime, type FakeRuntimeOptions } from "./helpers/fake-container-runtime.ts";
 import { createFakeLinearServer } from "./helpers/fake-linear.ts";
 
 const REPO = "example-org/example-repo";
@@ -1029,6 +1029,129 @@ describe("live GitHub Actions delivery (Plan & Claim -> Engineer -> Publish -> R
     expect(engineered.exitCode).toBe(1);
     expect(engineered.stdout).toContain("GITHUB_TOKEN");
     expect(runtime.containers()).toEqual([]);
+  }, 60_000);
+});
+
+describe("live Engineer failure causes", () => {
+  /** Runs Plan & Claim, then one live Engineer job as the workflow would, and returns everything it left behind. */
+  const failEngineer = async (options: {
+    readonly runtime?: FakeRuntimeOptions;
+    readonly checkCommand?: string;
+    readonly roleScope?: "all" | "implement";
+    readonly env?: Record<string, string>;
+    readonly beforeEngineer?: (artifactDir: string) => void;
+  }) => {
+    const project = await createTempProject();
+    cleanups.push(project.cleanup);
+    const scratch = makeTempDir("sandcastle-failure-kind-");
+    const runtime = createFakeContainerRuntime(join(scratch, "runtime"), options.runtime ?? { images: ["sandbox:test"] });
+    writeFileSync(
+      join(project.repoDir, "sandcastle-runner.config.json"),
+      JSON.stringify({
+        schemaVersion: 1,
+        checks: { command: options.checkCommand ?? "sh check.sh", timeoutMs: 20_000 },
+        verifiedCapabilities: { requireVerifiedModels: false },
+        container: { image: "sandbox:test", egress: { profile: "unrestricted" } },
+      }),
+    );
+    await sh(["add", "sandcastle-runner.config.json"], project.repoDir);
+    await sh(["commit", "--quiet", "-m", "Add runner config"], project.repoDir);
+    await sh(["push", "--quiet", "origin", "HEAD:refs/heads/main"], project.repoDir);
+    const github = createFakeGitHub(project, await sh(["rev-parse", "HEAD"], project.repoDir));
+    const artifactDir = join(scratch, "artifacts");
+    const planned = await planAndClaim(project, github, artifactDir, { "INPUT_CONFIG-PATH": "sandcastle-runner.config.json" });
+    expect(planned.result.exitCode, planned.result.stdout).toBe(0);
+    options.beforeEngineer?.(artifactDir);
+
+    const cwd = join(scratch, "empty");
+    mkdirSync(cwd);
+    const diagnosticsDir = join(scratch, "diagnostics");
+    const outFile = join(scratch, "out.txt");
+    const summaryFile = join(scratch, "summary.md");
+    writeFileSync(outFile, "");
+    writeFileSync(summaryFile, "");
+    const result = await runActionStage({
+      cwd,
+      env: {
+        PATH: runtime.path,
+        HOME: scratch,
+        INPUT_STAGE: "engineer",
+        INPUT_MODE: "live",
+        "INPUT_ROLE-SCOPE": options.roleScope ?? "all",
+        INPUT_PROVIDER: "claude-code",
+        "INPUT_PLAN-PATH": join(artifactDir, "delivery-plan.json"),
+        "INPUT_ARTIFACT-DIR": artifactDir,
+        "INPUT_DIAGNOSTICS-DIR": diagnosticsDir,
+        GITHUB_ACTIONS: "true",
+        GITHUB_OUTPUT: outFile,
+        GITHUB_STEP_SUMMARY: summaryFile,
+        SANDCASTLE_PROVIDER_MODE: "live",
+        SANDCASTLE_CLAUDE_API_KEY: CLAUDE_KEY,
+        ...options.env,
+      },
+    });
+    const outputs = parseGitHubOutputs(readFileSync(outFile, "utf8"));
+    return { result, outputs, summary: readFileSync(summaryFile, "utf8"), runtime, diagnosticsDir, github, planOutputs: planned.outputs };
+  };
+
+  it.each(["all", "implement"] as const)(
+    "refuses a missing provider secret before it touches the container runtime, the image, or the bundle (scope %s)",
+    async (roleScope) => {
+      const { result, outputs, summary, runtime, diagnosticsDir, github, planOutputs } = await failEngineer({
+        roleScope,
+        env: { SANDCASTLE_CLAUDE_API_KEY: "" },
+        // Any of these would produce another failure if the job got that far.
+        runtime: { down: ["docker"], images: [], pullBehaviour: "fail" },
+        beforeEngineer: (artifactDir) => {
+          rmSync(join(artifactDir, "repo-base.bundle"));
+        },
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toContain('finished with outcome "refused"');
+      expect(outputs).toEqual({
+        fix_cycles_run: "0",
+        outcome: "refused",
+        approved: "false",
+        needs_fix: "false",
+        checkpoint_path: "",
+        failure_kind: "preflight-access",
+      });
+      expect(summary).toContain('the preflight stopped at "access"');
+      expect(summary).toContain("SANDCASTLE_CLAUDE_API_KEY");
+      expect(runtime.pulls()).toEqual([]);
+      expect(runtime.containers()).toEqual([]);
+      const metrics = JSON.parse(readFileSync(join(diagnosticsDir, "stage-metrics.json"), "utf8")) as unknown[];
+      expect(metrics).toEqual([expect.objectContaining({ stage: "preflight", status: "failed", detail: "refused at access" })]);
+
+      const settled = await settleTicket(github, planOutputs, {
+        "engineer-claude": { result: "failure", outputs },
+        publish: SKIPPED,
+        report: SKIPPED,
+      });
+      expect(settled.exitCode, settled.stdout).toBe(0);
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0]).toContain("a required provider credential is missing or invalid");
+      expect(github.comments[0]).not.toContain("SANDCASTLE_CLAUDE_API_KEY");
+    },
+    60_000,
+  );
+
+  it.each([
+    ["docker-unavailable", "failed", { runtime: { down: ["docker"] } }],
+    ["image-pull", "failed", { runtime: { images: [], pullBehaviour: "fail" } }],
+    ["failed", "failed", { beforeEngineer: (artifactDir: string) => { rmSync(join(artifactDir, "repo-base.bundle")); } }],
+    ["blocked", "blocked", { runtime: { images: ["sandbox:test"], behaviour: "blocked" } }],
+    ["check-failed", "blocked", { checkCommand: "exit 3" }],
+  ] as const)("reports %s", async (kind, outcome, options) => {
+    const { result, outputs } = await failEngineer(options);
+    expect(result.exitCode, result.stdout).toBe(1);
+    expect(outputs).toMatchObject({ outcome, approved: "false", failure_kind: kind });
+  }, 60_000);
+
+  it("reports no cause when the job succeeds", async () => {
+    const { result, outputs } = await failEngineer({ roleScope: "implement" });
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(outputs).toMatchObject({ outcome: "ready-for-review", failure_kind: "" });
   }, 60_000);
 });
 

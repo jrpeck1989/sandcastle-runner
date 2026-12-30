@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ENGINEER_FAILURE_KINDS, explainEngineerFailure } from "../src/core/engineer-failure.ts";
 import { resolveLabelVocabulary } from "../src/core/issue-tracker.ts";
 import { decideSettlement, fixCyclesStarted, parseSettleJobs, renderSettleHandover, type SettleJobs } from "../src/core/settle-ticket.ts";
 
@@ -202,6 +203,60 @@ describe("renderSettleHandover", () => {
     for (const overrides of [{ report: failure }, { publish: failure, report: SKIPPED }, { publish: SKIPPED, report: SKIPPED }]) {
       expect(render(overrides)).not.toMatch(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:#|https?:)/i);
     }
+  });
+});
+
+describe("failure_kind of a failed Engineer job", () => {
+  const settle = (engineers: Record<string, unknown>) => {
+    const settlement = decideSettlement(jobs({ "engineer-claude": SKIPPED, publish: SKIPPED, report: SKIPPED, ...engineers }));
+    if (settlement.stage !== "blocked") throw new Error("expected a blocked settlement");
+    const body = renderSettleHandover(settlement, { displayId: "#7", labels: resolveLabelVocabulary(), secrets: [] });
+    return { settlement, body };
+  };
+  const failedWith = (failure_kind?: unknown) => ({ result: "failure", outputs: failure_kind === undefined ? {} : { failure_kind } });
+  const JOB = "engineer-implement-antigravity";
+  const unexplained = settle({ [JOB]: failedWith() });
+
+  it.each(ENGINEER_FAILURE_KINDS)("explains %s after the existing wording", (failureKind) => {
+    const { settlement, body } = settle({ [JOB]: failedWith(failureKind) });
+    expect(settlement).toEqual({ stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: [JOB], failureKind });
+    expect(body).toContain(
+      `The **Engineer** stage failed (\`${JOB}\`). Nothing was published.\n\n${explainEngineerFailure(failureKind)}\n\n### What to do next`,
+    );
+    expect(body).not.toMatch(/\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?):?\s+(?:#|https?:)/i);
+  });
+
+  it("says a missing provider credential stopped preflight, and that a failed pull stopped the image", () => {
+    expect(settle({ [JOB]: failedWith("preflight-access") }).body).toMatch(/stopped at `access`.*provider credential is missing or invalid/);
+    expect(settle({ [JOB]: failedWith("image-pull") }).body).toContain("container image could not be pulled");
+  });
+
+  it.each([
+    ["free text", "preflight-access @everyone [click](https://example.com)"],
+    ["different case", "Preflight-Access"],
+    ["surrounding space", " image-pull "],
+    ["an object key every object has", "constructor"],
+    ["an empty value", ""],
+    ["a list", ["image-pull"]],
+    ["nothing", undefined],
+  ])("keeps the existing comment, and repeats none of the value, for %s", (_name, value) => {
+    const { settlement, body } = settle({ [JOB]: failedWith(value) });
+    expect(settlement).not.toHaveProperty("failureKind");
+    expect(body).toBe(unexplained.body);
+  });
+
+  it("gives no single cause when the failed jobs do not agree on one", () => {
+    const other = "engineer-review-codex";
+    expect(settle({ [JOB]: failedWith("image-pull"), [other]: failedWith("image-pull") }).settlement.failureKind).toBe("image-pull");
+    for (const second of [failedWith("check-failed"), failedWith("nonsense"), failedWith()]) {
+      const { settlement } = settle({ [JOB]: failedWith("image-pull"), [other]: second });
+      expect(settlement).toEqual({ stage: "blocked", stoppedAt: "Engineer", reason: "failed", jobs: [JOB, other] });
+    }
+  });
+
+  it("ignores the value of a job that did not fail", () => {
+    const rejected = { result: "success", outputs: { approved: "false", failure_kind: "review-rejected" } };
+    expect(settle({ "engineer-claude": rejected }).settlement).toEqual({ stage: "blocked", stoppedAt: "Engineer", reason: "not-approved", jobs: [] });
   });
 });
 

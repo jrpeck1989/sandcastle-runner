@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseRunnerConfig } from "../src/core/config-schema.ts";
 import { createLiveProofAuthority } from "../src/core/live-proof.ts";
-import { runPreflight } from "../src/core/preflight.ts";
+import { runPreflight, runStaticPreflight } from "../src/core/preflight.ts";
 import { simulatedHostEnvForConfig, preflightScenarioPlan } from "../src/core/preflight-scenarios.ts";
 import { PROBE_ANSWER } from "../src/core/probe-prompt.ts";
 import { SIMULATION_REPORT } from "../src/core/simulated-clients.ts";
@@ -89,6 +89,43 @@ describe("preflight pipeline", () => {
     expect(report.stage).toBe("access");
     expect(probeCalls).toBe(0);
     expect(report.roles.every((r) => r.status === "fail" && r.failure === "missing-access")).toBe(true);
+  });
+
+  describe("runStaticPreflight", () => {
+    const HOST_ENV = { SANDCASTLE_CLAUDE_API_KEY: "live-key" };
+
+    it("returns every active role and exactly the variables its container may receive", () => {
+      const result = runStaticPreflight({ mode: "live", config: makeConfig(), hostEnv: { ...HOST_ENV, UNRELATED: "x" } });
+      if (!result.ok) throw new Error(`refused at ${result.report.stage}`);
+      expect(result.assignments.map(({ role }) => role)).toEqual(["implement", "review", "fix", "pr-writer"]);
+      for (const { role } of result.assignments) expect(result.plannedEnvs.get(role)).toEqual({ ANTHROPIC_API_KEY: "live-key" });
+    });
+
+    it("checks only the requested roles", () => {
+      const result = runStaticPreflight({ mode: "live", config: makeConfig(), hostEnv: HOST_ENV, roles: ["review"] });
+      expect(result.ok && [...result.plannedEnvs.keys()]).toEqual(["review"]);
+    });
+
+    const complete = makeConfig();
+    const withoutWriter = { ...complete, roles: { implement: complete.roles.implement, review: complete.roles.review, fix: complete.roles.fix } };
+    // The config parser already refuses a disabled harness, so this one is disabled after parsing.
+    const disabled = {
+      ...complete,
+      verifiedCapabilities: { ...complete.verifiedCapabilities, harnesses: { "claude-code": { enabled: false } } },
+    };
+    it.each([
+      ["selection", withoutWriter, HOST_ENV, "pr-writer", "invalid-selection"],
+      ["model-ids", disabled, HOST_ENV, "implement", "invalid-selection"],
+      ["access", complete, {}, "implement", "missing-access"],
+    ] as const)("refuses at %s with the same report as the full preflight, which then never probes", async (stage, config, hostEnv, role, failure) => {
+      const input = { mode: "live", config, hostEnv } as const;
+      const result = runStaticPreflight(input);
+      if (result.ok) throw new Error("expected a refusal");
+      expect(result.report).toMatchObject({ ready: false, mode: "live", stage });
+      expect(result.report.roles.find((report) => report.role === role)).toMatchObject({ status: "fail", failure });
+      const full = await runPreflight({ ...input, probe: () => Promise.reject(new Error("must not probe")) });
+      expect(full).toEqual(result.report);
+    });
   });
 
   it("refuses live preflight when probe output looks live but lacks an unforgeable RoleLiveProof", async () => {

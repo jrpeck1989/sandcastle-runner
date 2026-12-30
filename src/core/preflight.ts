@@ -153,17 +153,35 @@ const stopAt = (
   }),
 });
 
-export const runPreflight = async (options: PreflightOptions): Promise<PreflightReport> => {
+export type StaticPreflightOptions = Pick<
+  PreflightOptions,
+  "mode" | "config" | "hostEnv" | "roles" | "requireVerifiedModels"
+>;
+
+export type StaticPreflightResult =
+  | {
+      readonly ok: true;
+      readonly assignments: readonly ResolvedRoleAssignment[];
+      /** Exactly the variables each role's container may receive. */
+      readonly plannedEnvs: ReadonlyMap<Role, Readonly<Record<string, string>>>;
+    }
+  | { readonly ok: false; readonly report: PreflightReport };
+
+/**
+ * Stages 1-3 (`selection -> model-ids -> access`). They need only the config and
+ * the host environment, so a caller can refuse a run before it starts any slow
+ * setup such as pulling the sandbox image.
+ */
+export const runStaticPreflight = (options: StaticPreflightOptions): StaticPreflightResult => {
   const { config, mode } = options;
   const assignments = activeAssignments(config, options.roles);
-  const probeLimits = options.probeLimits ?? DEFAULT_PROBE_LIMITS;
-  const promptTemplate = options.promptTemplate ?? DEFAULT_PROBE_PROMPT_TEMPLATE;
   const requireVerifiedModels = options.requireVerifiedModels ?? config.verifiedCapabilities.requireVerifiedModels;
+  const refuse = (report: PreflightReport): StaticPreflightResult => ({ ok: false, report });
 
   // Stage 1: ensure pr-writer role is resolved whenever prCopyMode is "llm" and pr-writer is in scope.
   const needsPrWriter = options.roles === undefined || options.roles.includes("pr-writer");
   if (needsPrWriter && config.prCopyMode === "llm" && config.roles["pr-writer"] === undefined) {
-    return {
+    return refuse({
       ready: false,
       mode,
       stage: "selection",
@@ -184,7 +202,7 @@ export const runPreflight = async (options: PreflightOptions): Promise<Preflight
           detail: 'prCopyMode is "llm" but no pr-writer model assignment was resolved',
         },
       ],
-    };
+    });
   }
 
   // Stage 2: model-ids & live harness capability checks (selection already validated in config).
@@ -216,7 +234,7 @@ export const runPreflight = async (options: PreflightOptions): Promise<Preflight
     }
   }
   if (Object.keys(modelFailures).length > 0) {
-    return stopAt(mode, "model-ids", assignments, modelFailures);
+    return refuse(stopAt(mode, "model-ids", assignments, modelFailures));
   }
 
   // Stage 3: strict per-role credential plan & container env isolation check.
@@ -242,8 +260,20 @@ export const runPreflight = async (options: PreflightOptions): Promise<Preflight
     }
   }
   if (Object.keys(accessFailures).length > 0) {
-    return stopAt(mode, "access", assignments, accessFailures);
+    return refuse(stopAt(mode, "access", assignments, accessFailures));
   }
+
+  return { ok: true, assignments, plannedEnvs };
+};
+
+export const runPreflight = async (options: PreflightOptions): Promise<PreflightReport> => {
+  const { config, mode } = options;
+  const probeLimits = options.probeLimits ?? DEFAULT_PROBE_LIMITS;
+  const promptTemplate = options.promptTemplate ?? DEFAULT_PROBE_PROMPT_TEMPLATE;
+
+  const staticPreflight = runStaticPreflight(options);
+  if (!staticPreflight.ok) return staticPreflight.report;
+  const { assignments, plannedEnvs } = staticPreflight;
 
   // Stage 4: bounded probe per role (deduplicated for identical live probe targets).
   const roleReports: RolePreflightReport[] = [];

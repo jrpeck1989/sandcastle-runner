@@ -52,10 +52,11 @@ import {
   type CheckpointRecord,
   type CheckpointStore,
 } from "../core/checkpoint.ts";
-import { brandLiveWriter, validateParentSpecification } from "../core/claim-gate.ts";
+import { brandLiveWriter, preflightFailureReasons, validateParentSpecification } from "../core/claim-gate.ts";
 import type { ResolvedRunnerConfig } from "../core/config-schema.ts";
 import { allProviderCredentialNames } from "../core/credential-guard.ts";
 import { runTicket, type RunTicketResult } from "../core/delivery-engine.ts";
+import { engineerFailureKind, type EngineerFailureKind } from "../core/engineer-failure.ts";
 import {
   extractStreamProgress,
   formatElapsedDuration,
@@ -82,7 +83,7 @@ import {
 } from "../core/issue-tracker.ts";
 import { liveHostEnvForHarnesses } from "../core/live-preflight.ts";
 import { createLiveProofAuthority } from "../core/live-proof.ts";
-import type { ProbeFn } from "../core/preflight.ts";
+import { runStaticPreflight, type ProbeFn } from "../core/preflight.ts";
 import { loaded } from "../core/pull-evidence.ts";
 import { redactSecrets, secretValuesFrom } from "../core/redaction.ts";
 import type { ReviewRecord } from "../core/review-verdict.ts";
@@ -95,6 +96,7 @@ type HostEnv = Readonly<Record<string, string | undefined>>;
 
 const RUNTIME_QUERY_MS = 20_000;
 const LIVE_CHECK_LOG_LINE_CAP = 200;
+const FAILED_OUTPUTS = { outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" } as const;
 
 export interface LiveEngineerOptions {
   readonly cwd: string;
@@ -295,14 +297,14 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
   reportFixCycles();
 
   if (artifactDir === undefined || artifactDir.trim() === "") {
-    writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    writeOutputs({ ...FAILED_OUTPUTS, failure_kind: "failed" });
     const safe = redactSecrets("Live Engineer requires INPUT_ARTIFACT-DIR pointing to the plan/stage artifact directory.", secrets);
     return { exitCode: 1, stdout: errorCommand(safe), stderr: `${safe}\n` };
   }
   const outDir = resolve(cwd, artifactDir);
   const diagDir = diagnosticsDir !== undefined && diagnosticsDir.trim() !== "" ? resolve(cwd, diagnosticsDir) : undefined;
   if (diagDir !== undefined && isOverlappingPath(outDir, diagDir)) {
-    writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    writeOutputs({ ...FAILED_OUTPUTS, failure_kind: "failed" });
     const safe = redactSecrets(
       `Diagnostics directory "${diagDir}" must be separate from artifact directory "${outDir}".`,
       secrets,
@@ -329,9 +331,9 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
     }
   };
 
-  const failClosed = (message: string): CliResult => {
+  const failClosed = (message: string, failureKind: EngineerFailureKind = "failed"): CliResult => {
     writeDiagnosticsSummary();
-    writeOutputs({ outcome: "failed", approved: "false", needs_fix: "false", checkpoint_path: "" });
+    writeOutputs({ ...FAILED_OUTPUTS, failure_kind: failureKind });
     const safe = redactSecrets(message, secrets);
     const stageTable = stageMetrics.length > 0 ? renderStageSummaryTable(stageMetrics, secrets) : "";
     if (stageTable !== "") {
@@ -408,6 +410,56 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
   const runtime = config.container.runtime;
   const image = config.container.image ?? DEFAULT_SANDBOX_IMAGE;
   const effectiveConfig: ResolvedRunnerConfig = { ...config, container: { ...config.container, runtime, image } };
+  const policy = queuePolicyFromConfig(effectiveConfig);
+
+  const scopedRoles = rolesForEngineerScope(roleScope, effectiveConfig);
+  const activeHarnesses = [
+    ...new Set(
+      scopedRoles
+        .map((role) => effectiveConfig.roles[role]?.harness)
+        .filter((h): h is HarnessId => h !== undefined),
+    ),
+  ];
+  const hostEnv = liveHostEnvForHarnesses(env, activeHarnesses, effectiveConfig.registry);
+  // Strip provider secrets from process.env once captured in hostEnv so git/container CLIs never inherit them.
+  if (env === process.env) {
+    for (const name of allProviderCredentialNames(effectiveConfig.registry)) {
+      Reflect.deleteProperty(process.env, name);
+    }
+  }
+
+  // The config and the credentials already decide these preflight stages, so refuse before the slow image pull.
+  const staticStarted = performance.now();
+  const staticPreflight = runStaticPreflight({
+    mode: "live",
+    config: effectiveConfig,
+    hostEnv,
+    // `scopedRoles` leaves out an unassigned pr-writer, so for "all" let preflight pick the roles and report it,
+    // exactly as `runTicket` does.
+    ...(roleScope === "all" ? {} : { roles: scopedRoles }),
+  });
+  if (!staticPreflight.ok) {
+    const { report } = staticPreflight;
+    const result: RunTicketResult = {
+      outcome: "refused",
+      ticketId: plan.ticketId,
+      displayId: ticketContext.ticket.displayId,
+      stage: "preflight",
+      reasons: preflightFailureReasons(report),
+      preflight: report,
+    };
+    recordStage({
+      stage: "preflight",
+      label: "preflight (static)",
+      status: "failed",
+      durationMs: performance.now() - staticStarted,
+      detail: `refused at ${report.stage}`,
+    });
+    writeDiagnosticsSummary();
+    writeOutputs({ ...FAILED_OUTPUTS, outcome: result.outcome, failure_kind: engineerFailureKind(result) });
+    return finishEngineerJob({ result, roleScope, env, secrets, labels: policy.labels, stageMetrics });
+  }
+
   const exec = createContainerCliExec();
   const info = await exec({
     command: runtime,
@@ -418,6 +470,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
   if (info.exitCode !== 0) {
     return failClosed(
       `${runtime} is not available for live Engineer: ${info.error ?? (info.lines.slice(-1).join("") || "`info` failed")}.`,
+      "docker-unavailable",
     );
   }
 
@@ -458,7 +511,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
   );
   log(formatGroupEnd());
   if (!ensured.ok) {
-    return failClosed(ensured.reason);
+    return failClosed(ensured.reason, "image-pull");
   }
 
   const workDir = mkdtempSync(join(tmpdir(), "sandcastle-live-engineer-"));
@@ -494,22 +547,6 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
     const instructions = await gitTry([...ORCHESTRATOR_GIT_FLAGS, "show", `${plan.baseSha}:AGENTS.md`], {
       cwd: unpacked.originDir,
     });
-
-    const scopedRoles = rolesForEngineerScope(roleScope, effectiveConfig);
-    const activeHarnesses = [
-      ...new Set(
-        scopedRoles
-          .map((role) => effectiveConfig.roles[role]?.harness)
-          .filter((h): h is HarnessId => h !== undefined),
-      ),
-    ];
-    const hostEnv = liveHostEnvForHarnesses(env, activeHarnesses, effectiveConfig.registry);
-    // Strip provider secrets from process.env once captured in hostEnv so git/container CLIs never inherit them.
-    if (env === process.env) {
-      for (const name of allProviderCredentialNames(effectiveConfig.registry)) {
-        Reflect.deleteProperty(process.env, name);
-      }
-    }
 
     const user = hostContainerUser();
     const sandboxRunner = createContainerSandboxRunner({
@@ -729,7 +766,6 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       }
     };
 
-    const policy = queuePolicyFromConfig(effectiveConfig);
     const tracker = createOfflineTicketTracker(effectiveConfig.tracker.type, plan.repositoryId, ticketContext);
     // Engineer holds ZERO GitHub/Linear credentials; stage labels are updated only by Plan & Claim / Publish / Report.
     const noopWriter: IssueTrackerWriter = {
@@ -864,6 +900,7 @@ export const runLiveEngineer = async (options: LiveEngineerOptions): Promise<Cli
       approved: approved ? "true" : "false",
       needs_fix: needsFix ? "true" : "false",
       checkpoint_path: existsSync(checkpointPath) ? checkpointPath : "",
+      failure_kind: engineerFailureKind(result),
     });
 
     return finishEngineerJob({ result, roleScope, env, secrets, labels: policy.labels, stageMetrics });

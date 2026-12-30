@@ -495,6 +495,24 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
     expect(upload?.if).toContain("steps.plan.outputs.auto_drain == 'true'");
   });
 
+  it("reports why each Engineer job failed straight from its live step, and lets no job condition or script act on it", () => {
+    const engineerJobs = Object.entries(parsed.jobs).filter(([jobId]) => jobId.startsWith("engineer-"));
+    expect(engineerJobs).toHaveLength(40);
+    for (const [jobId, job] of engineerJobs) {
+      // A later step never runs once the live step fails, so the output must name the live step itself.
+      const live = (job.steps ?? []).find((step) => step.env?.INPUT_MODE === "live");
+      expect(live?.id, `${jobId} must give its live step an ID`).toMatch(/-live$/);
+      expect(job.outputs?.failure_kind, jobId).toBe(`\${{ steps.${live?.id ?? ""}.outputs.failure_kind }}`);
+    }
+    // It is only for the comment: Settle Ticket reads it through `toJSON(needs)`, and nothing else reads it at all.
+    for (const [jobId, { outputs, ...rest }] of Object.entries(parsed.jobs)) {
+      expect(JSON.stringify(rest), `${jobId} must not read failure_kind`).not.toContain("failure_kind");
+      if (!jobId.startsWith("engineer-")) expect(outputs ?? {}, jobId).not.toHaveProperty("failure_kind");
+    }
+    const actionManifest = parseYaml(readFileSync(join(root, "action.yml"), "utf8")) as { readonly outputs: Record<string, unknown> };
+    expect(actionManifest.outputs).toHaveProperty("failure_kind");
+  });
+
   it("never interpolates an expression into a shell script", () => {
     for (const [jobId, job] of Object.entries(parsed.jobs)) {
       for (const step of job.steps ?? []) expect(step.run ?? "", `${jobId} must pass values through env`).not.toContain("${{");
@@ -638,6 +656,7 @@ describe("reusable 5-job delivery workflow (.github/workflows/delivery.yml)", ()
       expect(parsed.jobs[id]?.outputs, id).toEqual({
         needs_fix: "${{ steps.rereview.outputs.needs_fix }}",
         approved: "${{ steps.rereview.outputs.approved }}",
+        failure_kind: "${{ steps.rereview-live.outputs.failure_kind }}",
       });
     }
     for (const suffix of suffixes) {

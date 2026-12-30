@@ -312,6 +312,7 @@ jobs:
     outputs:
       approved: ${{ steps.eng.outputs.approved }}
       fix_cycles_run: ${{ steps.eng-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.eng-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -382,6 +383,7 @@ jobs:
     outputs:
       approved: ${{ steps.eng.outputs.approved }}
       fix_cycles_run: ${{ steps.eng-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.eng-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -452,6 +454,7 @@ jobs:
     outputs:
       approved: ${{ steps.eng.outputs.approved }}
       fix_cycles_run: ${{ steps.eng-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.eng-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -522,6 +525,7 @@ jobs:
     outputs:
       approved: ${{ steps.eng.outputs.approved }}
       fix_cycles_run: ${{ steps.eng-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.eng-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -598,6 +602,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {}
+    outputs:
+      failure_kind: ${{ steps.implement-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -621,6 +627,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Implement + Secret-Free Verify (live, Claude-only)
+        id: implement-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -658,6 +665,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {}
+    outputs:
+      failure_kind: ${{ steps.implement-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -681,6 +690,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Implement + Secret-Free Verify (live, Codex-only)
+        id: implement-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -718,6 +728,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {}
+    outputs:
+      failure_kind: ${{ steps.implement-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -741,6 +753,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Implement + Secret-Free Verify (live, Antigravity-only)
+        id: implement-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -778,6 +791,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions: {}
+    outputs:
+      failure_kind: ${{ steps.implement-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -801,6 +816,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run Implement + Secret-Free Verify (live, OpenCode-only)
+        id: implement-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -853,6 +869,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.review.outputs.needs_fix }}
       approved: ${{ steps.review.outputs.approved }}
+      failure_kind: ${{ steps.review-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -951,6 +968,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.review.outputs.needs_fix }}
       approved: ${{ steps.review.outputs.approved }}
+      failure_kind: ${{ steps.review-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -1049,6 +1067,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.review.outputs.needs_fix }}
       approved: ${{ steps.review.outputs.approved }}
+      failure_kind: ${{ steps.review-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -1147,6 +1166,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.review.outputs.needs_fix }}
       approved: ${{ steps.review.outputs.approved }}
+      failure_kind: ${{ steps.review-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -1247,6 +1267,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-review
       FIX_ARTIFACT: engineer-fix-1
@@ -1325,6 +1346,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-review
       FIX_ARTIFACT: engineer-fix-1
@@ -1403,6 +1425,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-review
       FIX_ARTIFACT: engineer-fix-1
@@ -1481,6 +1504,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-review
       FIX_ARTIFACT: engineer-fix-1
@@ -1559,6 +1583,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-1
       REREVIEW_ARTIFACT: engineer-rereview-1
@@ -1660,6 +1685,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-1
       REREVIEW_ARTIFACT: engineer-rereview-1
@@ -1761,6 +1787,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-1
       REREVIEW_ARTIFACT: engineer-rereview-1
@@ -1862,6 +1889,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-1
       REREVIEW_ARTIFACT: engineer-rereview-1
@@ -1962,6 +1990,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-rereview-1
       FIX_ARTIFACT: engineer-fix-2
@@ -1991,6 +2020,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-rereview-1
       FIX_ARTIFACT: engineer-fix-2
@@ -2020,6 +2050,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-rereview-1
       FIX_ARTIFACT: engineer-fix-2
@@ -2049,6 +2080,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-rereview-1
       FIX_ARTIFACT: engineer-fix-2
@@ -2079,6 +2111,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-2
       REREVIEW_ARTIFACT: engineer-rereview-2
@@ -2109,6 +2142,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-2
       REREVIEW_ARTIFACT: engineer-rereview-2
@@ -2139,6 +2173,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-2
       REREVIEW_ARTIFACT: engineer-rereview-2
@@ -2169,6 +2204,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-2
       REREVIEW_ARTIFACT: engineer-rereview-2
@@ -2199,6 +2235,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-rereview-2
       FIX_ARTIFACT: engineer-fix-3
@@ -2228,6 +2265,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-rereview-2
       FIX_ARTIFACT: engineer-fix-3
@@ -2257,6 +2295,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-rereview-2
       FIX_ARTIFACT: engineer-fix-3
@@ -2286,6 +2325,7 @@ jobs:
     permissions: {}
     outputs:
       fix_cycles_run: ${{ steps.fix-live.outputs.fix_cycles_run }}
+      failure_kind: ${{ steps.fix-live.outputs.failure_kind }}
     env:
       REVIEW_ARTIFACT: engineer-rereview-2
       FIX_ARTIFACT: engineer-fix-3
@@ -2316,6 +2356,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-3
       REREVIEW_ARTIFACT: engineer-rereview-3
@@ -2346,6 +2387,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-3
       REREVIEW_ARTIFACT: engineer-rereview-3
@@ -2376,6 +2418,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-3
       REREVIEW_ARTIFACT: engineer-rereview-3
@@ -2406,6 +2449,7 @@ jobs:
     outputs:
       needs_fix: ${{ steps.rereview.outputs.needs_fix }}
       approved: ${{ steps.rereview.outputs.approved }}
+      failure_kind: ${{ steps.rereview-live.outputs.failure_kind }}
     env:
       FIX_ARTIFACT: engineer-fix-3
       REREVIEW_ARTIFACT: engineer-rereview-3
@@ -2470,6 +2514,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
+    outputs:
+      failure_kind: ${{ steps.pr-writer-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -2493,6 +2539,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run PR Copywriter (live, Claude-only)
+        id: pr-writer-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -2579,6 +2626,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
+    outputs:
+      failure_kind: ${{ steps.pr-writer-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -2602,6 +2651,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run PR Copywriter (live, Codex-only)
+        id: pr-writer-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -2688,6 +2738,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
+    outputs:
+      failure_kind: ${{ steps.pr-writer-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -2711,6 +2763,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run PR Copywriter (live, Antigravity-only)
+        id: pr-writer-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
@@ -2797,6 +2850,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
+    outputs:
+      failure_kind: ${{ steps.pr-writer-live.outputs.failure_kind }}
     steps:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -2820,6 +2875,7 @@ jobs:
           INPUT_ARTIFACT-DIR: ${{ runner.temp }}/engineer-artifacts
         run: node "$RUNNER_TEMP/sandcastle-runner/action/index.js"
       - name: Run PR Copywriter (live, OpenCode-only)
+        id: pr-writer-live
         if: inputs.mode == 'live'
         env:
           INPUT_STAGE: engineer
